@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import lzma
 import os
+import struct
 import uuid
 import zipfile
+import zlib
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +22,7 @@ from ctxvault.db import AdapterBucket, ManifestDB, ManifestEntry, TriageRun
 from ctxvault.vault import resolve_vault_paths
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming buffer
+MIN_ZIP_BOMB_BYTES = 10 * 1024 * 1024  # 10 MiB floor before ratio check applies
 
 ANTHROPIC_EXPORT_FILENAMES: frozenset[str] = frozenset(
     {"conversations.json", "projects.json", "memories.json", "users.json"}
@@ -255,10 +259,17 @@ def _inspect_zip_file(
 
             total_uncompressed = sum(i.file_size for i in infos)
             total_compressed = sum(i.compress_size for i in infos)
-            ratio_exceeded = (
-                total_compressed > 0
-                and (total_uncompressed / total_compressed) > config.max_zip_ratio
-            ) or (total_compressed == 0 and total_uncompressed > 10 * 1024 * 1024)
+            max_stream_ratio_bytes = max(
+                MIN_ZIP_BOMB_BYTES,
+                int(max(total_compressed, 1) * config.max_zip_ratio),
+            )
+            ratio_exceeded = total_uncompressed > MIN_ZIP_BOMB_BYTES and (
+                (
+                    total_compressed > 0
+                    and (total_uncompressed / total_compressed) > config.max_zip_ratio
+                )
+                or total_compressed == 0
+            )
             if total_uncompressed > config.max_zip_uncompressed_bytes or ratio_exceeded:
                 return [
                     _RawRecord(
@@ -332,7 +343,10 @@ def _inspect_zip_file(
                         while chunk := stream.read(CHUNK_SIZE):
                             actual_size += len(chunk)
                             cumulative_read += len(chunk)
-                            if cumulative_read > config.max_zip_uncompressed_bytes:
+                            if (
+                                cumulative_read > config.max_zip_uncompressed_bytes
+                                or cumulative_read > max_stream_ratio_bytes
+                            ):
                                 raise OverflowError("zip_bomb")
                             hasher.update(chunk)
                     digest = hasher.hexdigest()
@@ -353,6 +367,24 @@ def _inspect_zip_file(
                             warning="zip_bomb",
                         )
                     ]
+                except NotImplementedError:
+                    records.append(
+                        _RawRecord(
+                            input_root=input_root,
+                            relpath=member_posix,
+                            container_relpath=relpath_posix,
+                            is_zip_member=True,
+                            extension=ext,
+                            size_bytes=info.file_size,
+                            sha256=None,
+                            mtime_iso=_zip_date_to_iso(info.date_time),
+                            adapter_bucket="unreadable",
+                            is_noise_dir=False,
+                            token_estimate=0,
+                            warning="other_warning",
+                        )
+                    )
+                    continue
                 except RuntimeError:
                     records.append(
                         _RawRecord(
@@ -371,7 +403,14 @@ def _inspect_zip_file(
                         )
                     )
                     continue
-                except (zipfile.BadZipFile, OSError):
+                except (
+                    zipfile.BadZipFile,
+                    OSError,
+                    zlib.error,
+                    EOFError,
+                    lzma.LZMAError,
+                    struct.error,
+                ):
                     records.append(
                         _RawRecord(
                             input_root=input_root,
@@ -414,7 +453,7 @@ def _inspect_zip_file(
                     )
                 )
             return records
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, EOFError, struct.error, ValueError):
         return [
             _RawRecord(
                 input_root=input_root,
@@ -525,12 +564,17 @@ def run_triage(
             effective_config = TriageConfig()
 
     noise_dirs_lower = frozenset(d.lower() for d in effective_config.noise_dirs)
-    resolved_inputs = [p.resolve() for p in input_paths]
-    for p in resolved_inputs:
-        if not p.exists():
-            raise FileNotFoundError(f"Input path does not exist: {p}")
+    resolved_inputs: list[Path] = []
+    for p in input_paths:
+        try:
+            rp = p.resolve()
+        except (OSError, RuntimeError):
+            rp = p.absolute()
+        if not rp.exists():
+            raise FileNotFoundError(f"Input path does not exist: {rp}")
+        resolved_inputs.append(rp)
 
-    # Discover candidate file tasks (strictly read-only, never following symlinks)
+    # Discover candidate file tasks (strictly read-only, skipping symlinks & NTFS junctions)
     work_items: list[tuple[Path, str, str]] = []
     walk_warnings: list[_RawRecord] = []
 
@@ -542,7 +586,12 @@ def run_triage(
 
         def _on_walk_error(err: OSError, _root: Path = root, _root_str: str = root_str) -> None:
             bad = getattr(err, "filename", None)
-            rel = Path(str(bad)).relative_to(_root).as_posix() if bad else "(dir)"
+            rel = "(unreadable_dir)"
+            if bad:
+                try:
+                    rel = Path(str(bad)).relative_to(_root).as_posix()
+                except ValueError:
+                    rel = "(unreadable_dir)"
             walk_warnings.append(
                 _RawRecord(
                     input_root=_root_str,
@@ -560,15 +609,79 @@ def run_triage(
                 )
             )
 
-        for dirpath, _dirnames, filenames in os.walk(
-            root, followlinks=False, onerror=_on_walk_error
+        visited_dirs: set[tuple[int, int]] = set()
+        for dirpath, dirnames, filenames in root.walk(
+            on_error=_on_walk_error, follow_symlinks=False
         ):
-            base = Path(dirpath)
-            for fname in filenames:
-                fpath = base / fname
-                if fpath.is_symlink():
+            try:
+                dir_stat = dirpath.stat()
+                if dir_stat.st_dev and dir_stat.st_ino:
+                    key = (dir_stat.st_dev, dir_stat.st_ino)
+                    if key in visited_dirs:
+                        dirnames.clear()
+                        continue
+                    visited_dirs.add(key)
+            except OSError:
+                pass
+
+            safe_dirs: list[str] = []
+            for dname in dirnames:
+                dpath = dirpath / dname
+                try:
+                    if dpath.is_symlink() or dpath.is_junction():
+                        continue
+                except OSError:
+                    try:
+                        drel = dpath.relative_to(root).as_posix()
+                    except ValueError:
+                        drel = "(unreadable_dir)"
+                    walk_warnings.append(
+                        _RawRecord(
+                            input_root=root_str,
+                            relpath=drel,
+                            container_relpath=None,
+                            is_zip_member=False,
+                            extension="(none)",
+                            size_bytes=0,
+                            sha256=None,
+                            mtime_iso=None,
+                            adapter_bucket="unreadable",
+                            is_noise_dir=False,
+                            token_estimate=0,
+                            warning="unreadable_io",
+                        )
+                    )
                     continue
-                rel_posix = fpath.relative_to(root).as_posix()
+                safe_dirs.append(dname)
+            dirnames[:] = safe_dirs
+
+            for fname in filenames:
+                fpath = dirpath / fname
+                try:
+                    rel_posix = fpath.relative_to(root).as_posix()
+                except ValueError:
+                    rel_posix = fname
+                try:
+                    if fpath.is_symlink() or fpath.is_junction():
+                        continue
+                except OSError:
+                    walk_warnings.append(
+                        _RawRecord(
+                            input_root=root_str,
+                            relpath=rel_posix,
+                            container_relpath=None,
+                            is_zip_member=False,
+                            extension=_extract_extension(rel_posix),
+                            size_bytes=0,
+                            sha256=None,
+                            mtime_iso=None,
+                            adapter_bucket="unreadable",
+                            is_noise_dir=False,
+                            token_estimate=0,
+                            warning="unreadable_io",
+                        )
+                    )
+                    continue
                 work_items.append((fpath, root_str, rel_posix))
 
     max_workers = workers if workers is not None else min(16, max(1, os.cpu_count() or 4))
@@ -589,8 +702,10 @@ def run_triage(
             for fut in futures:
                 raw_records.extend(fut.result())
 
-    # Deterministic ordering before assigning duplicate flags
-    raw_records.sort(key=lambda r: (r.input_root, r.container_relpath or "", r.relpath))
+    # Deterministic ordering: prefer non-noise copies as canonical unique entries
+    raw_records.sort(
+        key=lambda r: (r.is_noise_dir, r.input_root, r.container_relpath or "", r.relpath)
+    )
 
     db = ManifestDB(paths.manifest_db_path)
     try:

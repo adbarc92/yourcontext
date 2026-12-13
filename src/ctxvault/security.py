@@ -22,6 +22,12 @@ def validate_loopback_url(url: str) -> str:
         raise LoopbackError(f"Unsupported scheme {parsed.scheme!r}; only http/https allowed.")
     if parsed.username is not None or parsed.password is not None:
         raise LoopbackError("URL credentials are forbidden for loopback endpoints.")
+    if parsed.query or parsed.fragment:
+        raise LoopbackError("Query parameters and fragments are forbidden in base_url.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise LoopbackError(f"Invalid port in endpoint URL: {url!r}") from exc
     if not parsed.netloc or parsed.hostname is None:
         raise LoopbackError(f"Invalid endpoint URL: {url!r}")
     host = parsed.hostname.lower()

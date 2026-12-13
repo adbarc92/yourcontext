@@ -28,6 +28,9 @@ def test_validate_loopback_url_accepts_loopback(url: str) -> None:
         "http://192.168.1.10:1234/v1",
         "http://0.0.0.0:1234/v1",
         "ftp://127.0.0.1:1234/v1",
+        "http://127.0.0.1:notaport/v1",
+        "http://127.0.0.1:1234/v1?x=1",
+        "http://127.0.0.1:1234/v1#frag",
         "not-a-url",
     ],
 )

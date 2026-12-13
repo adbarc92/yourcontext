@@ -51,10 +51,10 @@ def init_cmd(
 ) -> None:
     """Initialize a private local context vault directory."""
     paths = init_vault(vault_dir, use_git=not no_git, raw_mode=raw_mode)
-    console.print(f"[green]Initialized vault at:[/green] {paths.root}")
-    console.print(f"  Config:      {paths.config_path}")
-    console.print(f"  Aliases:     {paths.aliases_path}")
-    console.print(f"  Resolutions: {paths.resolutions_path}")
+    console.print(f"[green]Initialized vault at:[/green] {paths.root}", soft_wrap=True)
+    console.print(f"  Config:      {paths.config_path}", soft_wrap=True)
+    console.print(f"  Aliases:     {paths.aliases_path}", soft_wrap=True)
+    console.print(f"  Resolutions: {paths.resolutions_path}", soft_wrap=True)
 
 
 @app.command("triage")
@@ -107,8 +107,8 @@ def triage_cmd(
     table.add_row("Non-zip / nested archives", f"{len(summary.non_zip_archives):,}")
     table.add_row("Warnings / unreadable", f"{summary.warning_count:,}")
     console.print(table)
-    console.print(f"\n[bold]Full local report (DO NOT share):[/bold] {full_path}")
-    console.print(f"[green]Redacted stats (safe to share):[/green]    {safe_path}")
+    console.print(f"\n[bold]Full local report (DO NOT share):[/bold] {full_path}", soft_wrap=True)
+    console.print(f"[green]Redacted stats (safe to share):[/green]    {safe_path}", soft_wrap=True)
 
 
 @app.command("doctor")
