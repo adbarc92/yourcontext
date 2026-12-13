@@ -3,10 +3,86 @@
 from __future__ import annotations
 
 import json
+import threading
 import zipfile
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
+
+
+@dataclass
+class MockOpenAIServer:
+    """In-process loopback OpenAI-compatible HTTP server for testing `doctor`."""
+
+    base_url: str
+    models_payload: dict[str, Any] = field(
+        default_factory=lambda: {"data": [{"id": "qwen3-14b"}]}
+    )
+    chat_payload: dict[str, Any] = field(
+        default_factory=lambda: {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": '{"status": "ok", "items": ["synthetic"]}'},
+                }
+            ],
+            "usage": {"completion_tokens": 24},
+        }
+    )
+    chat_status: int = 200
+    models_status: int = 200
+
+
+@pytest.fixture
+def mock_openai_server() -> Iterator[MockOpenAIServer]:
+    state = MockOpenAIServer(base_url="")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.rstrip("/") == "/v1/models":
+                body = json.dumps(state.models_payload).encode("utf-8")
+                self.send_response(state.models_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                _ = self.rfile.read(length)
+            if self.path.rstrip("/") == "/v1/chat/completions":
+                body = json.dumps(state.chat_payload).encode("utf-8")
+                self.send_response(state.chat_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    state.base_url = f"http://127.0.0.1:{port}/v1"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
 
 
 @pytest.fixture
