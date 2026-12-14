@@ -25,7 +25,10 @@ You don't need to know any commands beyond the one that starts the wizard. Insta
 
 **Option 1: in your web browser (`ctxvault ui`).** Opens a visual, step-by-step wizard in
 your browser, served only on `127.0.0.1` (this computer). It has click-to-choose folder
-pickers and the export instructions for each AI service built in.
+pickers, the export instructions for each AI service, and built-in **Local AI setup cards**
+(LM Studio / Ollama, plus which model fits your computer). A visual **Review & Conflict
+Resolver** tab lets you settle conflicting or low-confidence facts with a click instead of
+editing YAML.
 
 ```bash
 uvx --from git+https://github.com/ctxvault/ctxvault ctxvault ui
@@ -51,8 +54,11 @@ Both wizards walk you through the same steps:
    get a warning if the folder is synced to OneDrive, Dropbox, iCloud, or Google Drive.
 4. **Local AI is detected automatically.** If LM Studio, Ollama, or llama-server is running
    with a model loaded, ctxvault offers to use it to write your context files. If none is
-   running, you still get a fully organized archive right away (organize-only mode), and
-   you can add the AI step later by running the wizard again.
+   running, the wizard offers step-by-step instructions for setting up a free local AI, and
+   you still get a fully organized archive right away (organize-only mode). You can add the
+   AI step later by running the wizard again. Print the setup instructions any time with
+   `ctxvault guides llm` (or `ctxvault guides lmstudio`, `ctxvault guides ollama`); the
+   full version is in [docs/llm-setup.md](docs/llm-setup.md).
 5. **Done.** You get a summary, and ctxvault can open the vault folder for you.
 
 Your privacy, the whole way through:
@@ -193,7 +199,7 @@ Prefer full control? Every stage is its own command and can be re-run independen
 | --- | --- | --- | --- |
 | `ctxvault ui [--port 0] [--no-browser]` | 0–4 | Visual wizard in your browser (served on `127.0.0.1` only) | Optional |
 | `ctxvault start` | 0–4 | Plain-English terminal wizard with folder pickers and local-AI auto-detect | Optional |
-| `ctxvault guides [provider]` | — | Print export instructions (`claude`, `chatgpt`, `gemini`, `claude_code`, `local_docs`) | No |
+| `ctxvault guides [provider]` | — | Print export instructions (`claude`, `chatgpt`, `gemini`, `claude_code`, `local_docs`) or Local AI setup steps (`llm`, `lmstudio`, `ollama`, `llama-server`) | No |
 | `ctxvault init <vault>` | — | Create the vault folders, config, and Git repo | No |
 | `ctxvault triage <paths...> --vault <vault>` | 0 | Read-only scan: SHA-256 dedupe, classify, zip-safety checks, reports | No |
 | `ctxvault doctor --vault <vault>` | — | Check the local LLM endpoint: reachability, JSON compliance, tokens/sec | Yes |
@@ -245,6 +251,10 @@ ctxvault export --vault $Vault --format all
 ---
 
 ## Recommended local models
+
+> 🆕 **Never set up a local AI before?** [docs/llm-setup.md](docs/llm-setup.md) walks you
+> through LM Studio, Ollama, and llama-server click by click, with a plain-English "Which
+> model fits my computer?" table. Run `ctxvault guides llm` to print it in your terminal.
 
 ctxvault talks to any **OpenAI-compatible** server on loopback. Claim extraction needs a
 model that reliably follows a JSON schema. Instruction-tuned models from 8B parameters up
