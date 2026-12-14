@@ -17,13 +17,14 @@ from ctxvault.models import (
     parse_frontmatter_doc,
     render_frontmatter_doc,
 )
+from ctxvault.progress import ProgressCallback
 from ctxvault.vault import resolve_vault_paths
 
 _TIER_A_SOURCE_TYPES: frozenset[str] = frozenset(
     {"anthropic_memory", "anthropic_project", "claude_code_rules", "claude_code_memory"}
 )
 _TIER_B_SOURCE_TYPES: frozenset[str] = frozenset(
-    {"anthropic_chat", "claude_code_session", "document"}
+    {"anthropic_chat", "chatgpt_chat", "claude_code_session", "document"}
 )
 
 _MIN_TIER_B_TOKENS = 20
@@ -179,6 +180,7 @@ def run_tier(
     *,
     near_dedupe: bool = False,
     threshold: float | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> TierSummary:
     """Assign deterministic Signal Tiers (A/B/C) across `10_archive/` and sync SQLite."""
     paths = resolve_vault_paths(vault_dir)
@@ -195,6 +197,7 @@ def run_tier(
     nd_candidates: list[tuple[str, str, frozenset[int]]] = []
 
     archive_files = sorted(paths.archive_dir.rglob("*.md"))
+    total_files = len(archive_files)
     seen_doc_ids: set[str] = set()
     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -204,7 +207,9 @@ def run_tier(
         existing_rows = {row.doc_id: row for row in db.list_archive_docs()}
         pending_ops = 0
 
-        for md_path in archive_files:
+        for idx, md_path in enumerate(archive_files, start=1):
+            if on_progress is not None and (idx == 1 or idx % 50 == 0 or idx == total_files):
+                on_progress(idx, total_files, md_path.name)
             raw = md_path.read_text(encoding="utf-8")
             meta, body = parse_frontmatter_doc(raw)
             if not meta or "id" not in meta:

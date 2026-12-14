@@ -23,6 +23,7 @@ from ctxvault.models import (
     deterministic_claim_id,
     parse_frontmatter_doc,
 )
+from ctxvault.progress import ProgressCallback
 from ctxvault.security import validate_loopback_url
 from ctxvault.vault import resolve_vault_paths
 
@@ -175,8 +176,14 @@ def run_extract(
     force: bool = False,
     base_url: str | None = None,
     model: str | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> ExtractSummary:
-    """Run Stage 3a checkpointed claim extraction against the local loopback LLM server."""
+    """Run Stage 3a checkpointed claim extraction against the local loopback LLM server.
+
+    *on_progress* (if given) is called as `(completed_docs, total_docs, label)` while working
+    through the selected docs (with per-chunk label updates), ending with `(total, total, ...)`
+    whenever any docs were selected.
+    """
     paths = resolve_vault_paths(vault_dir)
     if not paths.config_path.is_file():
         raise FileNotFoundError(
@@ -239,19 +246,28 @@ def run_extract(
 
             docs_selected = len(selected_docs)
 
-            for doc in selected_docs:
+            def _report(done_docs: int, label: str) -> None:
+                if on_progress is not None:
+                    on_progress(done_docs, docs_selected, label)
+
+            for doc_idx, doc in enumerate(selected_docs):
+                doc_label = doc.title or doc.doc_id
                 archive_path = paths.archive_dir / doc.archive_relpath
                 if not archive_path.is_file():
+                    _report(doc_idx + 1, doc_label)
                     continue
                 meta, body = parse_frontmatter_doc(archive_path.read_text(encoding="utf-8"))
                 chunks = chunk_text(body, max_chunk_tokens=max_chunk_tokens)
                 if not chunks:
+                    _report(doc_idx + 1, doc_label)
                     continue
 
                 raw_valid = str(meta.get("updated_at") or meta.get("created_at") or "")[:10]
                 default_valid_from: str | None = _normalize_valid_from(raw_valid, None)
 
                 for chunk_idx, chunk in enumerate(chunks):
+                    if len(chunks) > 1:
+                        _report(doc_idx, f"{doc_label} [{chunk_idx + 1}/{len(chunks)}]")
                     if not force:
                         cp = state_db.get_checkpoint(
                             doc.doc_id, chunk_idx, EXTRACT_PROMPT_VERSION, model_id
@@ -337,6 +353,8 @@ def run_extract(
                     )
                     chunks_processed += 1
                     claims_extracted += len(chunk_claims)
+
+                _report(doc_idx + 1, doc_label)
 
         # Compact once at end of run when forced chunks were replaced or new claims were appended
         if replaced_chunks or fresh_claims:
