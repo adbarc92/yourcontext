@@ -12,13 +12,14 @@ import zipfile
 import zlib
 from collections import defaultdict
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from ctxvault.config import TriageConfig, load_config
 from ctxvault.db import AdapterBucket, ManifestDB, ManifestEntry, TriageRun
+from ctxvault.progress import ProgressCallback
 from ctxvault.vault import resolve_vault_paths
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming buffer
@@ -576,8 +577,13 @@ def run_triage(
     config: TriageConfig | None = None,
     *,
     workers: int | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> TriageSummary:
-    """Scan *input_paths* read-only, deduplicate by SHA-256, and populate `manifest.sqlite`."""
+    """Scan *input_paths* read-only, deduplicate by SHA-256, and populate `manifest.sqlite`.
+
+    *on_progress* (if given) is called as `(completed, total, relpath)` after each discovered
+    file finishes scanning, ending with `(total, total, ...)` whenever any files were found.
+    """
     paths = resolve_vault_paths(vault_dir)
     effective_config = config
     if effective_config is None:
@@ -710,8 +716,10 @@ def run_triage(
     max_workers = workers if workers is not None else min(16, max(1, os.cpu_count() or 4))
     raw_records: list[_RawRecord] = list(walk_warnings)
     if work_items:
+        total_items = len(work_items)
+        completed_items = 0
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [
+            future_labels: dict[Future[list[_RawRecord]], str] = {
                 pool.submit(
                     _scan_single_file,
                     fpath,
@@ -719,11 +727,16 @@ def run_triage(
                     rel_posix,
                     effective_config,
                     noise_dirs_lower,
-                )
+                ): rel_posix
                 for fpath, root_str, rel_posix in work_items
-            ]
-            for fut in futures:
+            }
+            # Records are re-sorted deterministically below, so completion order is irrelevant.
+            # as_completed yields every future exactly once, so the last call is (total, total).
+            for fut in as_completed(future_labels):
                 raw_records.extend(fut.result())
+                completed_items += 1
+                if on_progress is not None:
+                    on_progress(completed_items, total_items, future_labels[fut])
 
     # Deterministic ordering: prefer non-noise copies as canonical unique entries
     raw_records.sort(
