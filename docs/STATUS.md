@@ -6,15 +6,17 @@
 
 - **Updated:** 2026-12-13
 - **Branch:** `main`
-- **Focus:** v0.1 public-ready release (Claude, Claude Code, ChatGPT, PDF/DOCX/MD pipeline + offline demo + guided CLI + cross-platform CI)
+- **Focus:** v0.1 public-ready release with non-technical visual browser UI (`ctxvault ui`), interactive terminal wizard (`ctxvault start`), provider export guides, native OS folder picker, and Claude + Claude Code + ChatGPT + Google Gemini Takeout support
 - **Next steps:**
-  - Real-world dogfooding run against a local vault and local LLM server (`ctxvault doctor` / `ctxvault run`)
+  - Real-world dogfooding run against a local vault and local LLM server (`ctxvault ui`, `ctxvault doctor`, or `ctxvault run`)
   - Set real GitHub repository URL in `README.md` and `pyproject.toml` before publishing publicly
-  - Optional: publish clean orphan initial commit to public GitHub remote (so old local development commits are not exposed)
+  - Optional: publish clean orphan initial commit to public GitHub remote (so pre-scrub local commits are not exposed)
 
 ## Session log
-### 2026-12-13 — Public readiness, ChatGPT adapter, and UX upgrades
-- Added `ChatGPTExportAdapter` (tree-mapping branch traversal, coexistence with Anthropic `conversations.json`, logical-ID dedupe, Tier B)
-- Added TTY-safe live Rich progress bars across Stages 0–3a, 30-second offline `ctxvault demo`, `ctxvault status` dashboard, and one-command guided `ctxvault run`
-- Added MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md`, cross-platform public `README.md`, PyPI/packaging metadata, and Linux/macOS/Windows GitHub Actions CI
-- Removed internal session handoff/plan docs from tracked files so working tree contains zero personal references
+### 2026-12-13 — Non-technical UX, local browser UI, and Gemini Takeout support
+- Added `GeminiTakeoutAdapter` (`MyActivity.json` and `MyActivity.html`, cross-format UTC logical-ID dedupe, Tier B)
+- Added provider-by-provider export instructions (`src/ctxvault/guides.py`, `docs/export-guides.md`, `ctxvault guides`), native OS folder/file picker (`src/ctxvault/picker.py`) with cloud-sync path warnings, and loopback local LLM auto-detector (`src/ctxvault/detect.py`)
+- Added security-hardened loopback-only local browser app (`ctxvault ui`, `127.0.0.1`, per-launch CSRF token, strict CSP, zero external CDNs, live progress polling, safe export preview) and plain-English interactive terminal wizard (`ctxvault start`)
+
+### 2026-12-13 — Public readiness, ChatGPT adapter, and CLI UX upgrades
+- Added `ChatGPTExportAdapter`, TTY-safe live Rich progress bars, 30-second offline `ctxvault demo`, `ctxvault status` dashboard, guided `ctxvault run`, MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md`, public `README.md`, and cross-platform GitHub Actions CI

@@ -19,6 +19,7 @@ from ctxvault.adapters.anthropic import AnthropicExportAdapter
 from ctxvault.adapters.chatgpt import ChatGPTExportAdapter
 from ctxvault.adapters.claude_code import ClaudeCodeAdapter
 from ctxvault.adapters.documents import DocumentArtifactAdapter
+from ctxvault.adapters.gemini import GeminiTakeoutAdapter
 from ctxvault.config import RawMode, load_config
 from ctxvault.db import ArchiveDocRow, ManifestDB, ManifestEntry
 from ctxvault.models import ArchiveFrontmatter, estimate_tokens_text, render_frontmatter_doc
@@ -30,6 +31,7 @@ DEFAULT_ADAPTERS: tuple[SourceAdapter, ...] = (
     AnthropicExportAdapter(),
     ClaudeCodeAdapter(),
     ChatGPTExportAdapter(),
+    GeminiTakeoutAdapter(),
     DocumentArtifactAdapter(),
 )
 
