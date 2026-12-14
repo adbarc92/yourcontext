@@ -153,5 +153,6 @@ def test_ctxvault_run_guided_pipeline_cpu_only_and_full(
         ],
     )
     assert r_full.exit_code == 0, r_full.output
-    assert (vault_full / "30_exports" / "CLAUDE.md").is_file()
-    assert "concise" in (vault_full / "30_exports" / "CLAUDE.md").read_text(encoding="utf-8").lower()
+    claude_md = vault_full / "30_exports" / "CLAUDE.md"
+    assert claude_md.is_file()
+    assert "concise" in claude_md.read_text(encoding="utf-8").lower()

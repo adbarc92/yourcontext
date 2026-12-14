@@ -1,12 +1,13 @@
-"""Typer CLI entrypoint for ctxvault (Stage 0-4 pipeline and doctor)."""
+"""Typer CLI entrypoint for ctxvault (Stage 0-4 pipeline, guided run, demo, status, doctor)."""
 
 from __future__ import annotations
 
 import sqlite3
 import subprocess
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 
 import typer
 import yaml
@@ -16,18 +17,20 @@ from rich.table import Table
 
 from ctxvault.config import RawMode
 from ctxvault.db import ManifestDB
+from ctxvault.demo import run_demo
 from ctxvault.doctor import run_doctor
 from ctxvault.export import ExportFormat, run_export
 from ctxvault.extract import run_extract
 from ctxvault.ingest import run_ingest
 from ctxvault.llm import LlmClientError
 from ctxvault.models import SignalTier
+from ctxvault.progress import create_progress_reporter
 from ctxvault.reports import write_triage_reports
 from ctxvault.security import LoopbackError
 from ctxvault.synthesize import DirtyContextError, run_synthesize
 from ctxvault.tier import run_tier
 from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault, resolve_vault_paths
+from ctxvault.vault import VaultPaths, init_vault, resolve_vault_paths
 
 app = typer.Typer(
     name="ctxvault",
@@ -72,6 +75,28 @@ def _handle_common_error(exc: Exception) -> None:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
     raise exc
+
+
+def _parse_tiers(tiers: str) -> list[SignalTier]:
+    """Parse a comma-separated `--tiers` value, exiting with code 1 on invalid input."""
+    parsed_tiers: list[SignalTier] = []
+    invalid_tiers: list[str] = []
+    for part in tiers.split(","):
+        cleaned = part.strip().upper()
+        if not cleaned:
+            continue
+        if cleaned in {"A", "B", "C"}:
+            parsed_tiers.append(cast(SignalTier, cleaned))
+        else:
+            invalid_tiers.append(cleaned)
+    if invalid_tiers or not parsed_tiers:
+        bad = ", ".join(invalid_tiers)
+        msg = f"Invalid --tiers value ({bad}); allowed tiers are A, B, C." if bad else (
+            "--tiers must specify at least one of A, B, C."
+        )
+        console.print(f"[red]{msg}[/red]")
+        raise typer.Exit(code=1)
+    return parsed_tiers
 
 
 @app.command("init")
@@ -125,7 +150,10 @@ def triage_cmd(
         raise typer.Exit(code=1)
 
     try:
-        summary = run_triage(input_paths, vault, workers=workers)
+        with create_progress_reporter("Stage 0 triage") as reporter:
+            summary = run_triage(
+                input_paths, vault, workers=workers, on_progress=reporter.callback
+            )
     except Exception as exc:
         _handle_common_error(exc)
         return
@@ -311,33 +339,19 @@ def extract_cmd(
     ] = None,
 ) -> None:
     """Stage 3a checkpointed claim extraction into `.ctxvault/claims.jsonl`."""
-    parsed_tiers: list[SignalTier] = []
-    invalid_tiers: list[str] = []
-    for part in tiers.split(","):
-        cleaned = part.strip().upper()
-        if not cleaned:
-            continue
-        if cleaned in {"A", "B", "C"}:
-            parsed_tiers.append(cast(SignalTier, cleaned))
-        else:
-            invalid_tiers.append(cleaned)
-    if invalid_tiers or not parsed_tiers:
-        bad = ", ".join(invalid_tiers)
-        msg = f"Invalid --tiers value ({bad}); allowed tiers are A, B, C." if bad else (
-            "--tiers must specify at least one of A, B, C."
-        )
-        console.print(f"[red]{msg}[/red]")
-        raise typer.Exit(code=1)
+    parsed_tiers = _parse_tiers(tiers)
 
     try:
-        summary = run_extract(
-            vault,
-            tiers=parsed_tiers,
-            limit=limit,
-            force=force,
-            base_url=base_url,
-            model=model,
-        )
+        with create_progress_reporter("Stage 3a extract") as reporter:
+            summary = run_extract(
+                vault,
+                tiers=parsed_tiers,
+                limit=limit,
+                force=force,
+                base_url=base_url,
+                model=model,
+                on_progress=reporter.callback,
+            )
     except Exception as exc:
         _handle_common_error(exc)
         return
@@ -439,3 +453,463 @@ def export_cmd(
             str(res.output_path),
         )
     console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# demo
+# ---------------------------------------------------------------------------
+
+
+@app.command("demo")
+def demo_cmd(
+    target_dir: Annotated[
+        Path | None,
+        typer.Argument(help="Directory for demo inputs + vault (default: ./ctxvault-demo)."),
+    ] = None,
+) -> None:
+    """Run a ~30-second fully offline demo of the whole pipeline on synthetic data."""
+    demo_dir = target_dir if target_dir is not None else Path("ctxvault-demo")
+    console.print(
+        "[bold]ctxvault demo[/bold]: synthetic data only, 100% offline, "
+        "no LLM server required.\n"
+    )
+    try:
+        summary = run_demo(
+            demo_dir,
+            on_stage=lambda msg: console.print(f"[cyan]>[/cyan] {msg}", soft_wrap=True),
+        )
+    except Exception as exc:
+        _handle_common_error(exc)
+        return
+
+    table = Table(title="Demo Summary")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    table.add_row("Archive docs", f"{summary.archive_docs:,}")
+    tiers = summary.tier_counts
+    table.add_row(
+        "Tiers (A / B / C)",
+        f"{tiers.get('A', 0):,} / {tiers.get('B', 0):,} / {tiers.get('C', 0):,}",
+    )
+    table.add_row("Claims extracted", f"{summary.claims_count:,}")
+    table.add_row("Context files", f"{summary.context_files:,}")
+    table.add_row("Unresolved conflicts", f"{summary.unresolved_conflicts:,}")
+    table.add_row("Exports written", f"{len(summary.exports_written):,}")
+    console.print()
+    console.print(table)
+
+    vault_root = summary.vault_dir
+    console.print(f"\n[green]Demo vault:[/green]    {vault_root}", soft_wrap=True)
+    console.print(f"[green]Sample inputs:[/green] {summary.sample_inputs_dir}", soft_wrap=True)
+    console.print("\n[bold]Next steps:[/bold]")
+    console.print(
+        f"  1. Open the compiled context: {vault_root / '30_exports' / 'CLAUDE.md'}",
+        soft_wrap=True,
+    )
+    console.print(
+        f"  2. Review dispositions/conflicts: {vault_root / '90_review'}", soft_wrap=True
+    )
+    console.print(
+        f"  3. Inspect the dashboard: ctxvault status --vault {vault_root}", soft_wrap=True
+    )
+    console.print(
+        "  4. Try it on your own data: ctxvault run <your-export-dirs> --vault <new-vault>",
+        soft_wrap=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+_EXPORT_FILENAMES: tuple[str, ...] = ("CLAUDE.md", "AGENTS.md", "context-bundle.md")
+
+
+def _sqlite_rows(db_path: Path, sql: str) -> list[tuple[Any, ...]]:
+    """Run a read-only query, returning [] if the DB or table does not exist yet."""
+    if not db_path.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(db_path)
+    except sqlite3.Error:
+        return []
+    try:
+        return [tuple(row) for row in conn.execute(sql).fetchall()]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _count_nonblank_lines(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    count = 0
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.strip():
+                count += 1
+    return count
+
+
+def _count_context_files(paths: VaultPaths) -> tuple[int, int]:
+    """Return (generated, manual) Markdown file counts under `20_context/`."""
+    if not paths.context_dir.is_dir():
+        return 0, 0
+    generated = 0
+    manual = 0
+    for md in paths.context_dir.rglob("*.md"):
+        rel_parts = md.relative_to(paths.context_dir).parts
+        if rel_parts and rel_parts[0] == paths.manual_context_dir.name:
+            manual += 1
+        else:
+            generated += 1
+    return generated, manual
+
+
+def _count_conflicts(conflicts_path: Path) -> int | None:
+    if not conflicts_path.is_file():
+        return None
+    text = conflicts_path.read_text(encoding="utf-8", errors="replace")
+    return sum(1 for line in text.splitlines() if line.startswith("## "))
+
+
+def _fmt_mtime(path: Path) -> str:
+    ts = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+    return ts.strftime("%Y-%m-%d %H:%M UTC")
+
+
+@app.command("status")
+def status_cmd(
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized ctxvault directory."),
+    ],
+) -> None:
+    """Show a dashboard of vault progress across triage, archive, claims, context, exports."""
+    paths = resolve_vault_paths(vault)
+    if not paths.config_path.is_file():
+        console.print(
+            f"[red]Vault not initialized at {paths.root}. "
+            "Run `ctxvault init` or `ctxvault run` first.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    run_rows = _sqlite_rows(
+        paths.manifest_db_path,
+        """
+        SELECT run_id, finished_at, total_entries, total_bytes, unique_bytes, duplicate_bytes
+        FROM triage_runs
+        WHERE finished_at IS NOT NULL
+        ORDER BY rowid DESC
+        LIMIT 1
+        """,
+    )
+    tier_rows = _sqlite_rows(
+        paths.manifest_db_path,
+        "SELECT signal_tier, COUNT(*) FROM archive_docs GROUP BY signal_tier",
+    )
+    checkpoint_rows = _sqlite_rows(
+        paths.state_db_path,
+        "SELECT status, COUNT(*) FROM extraction_checkpoints GROUP BY status",
+    )
+
+    tier_counts: dict[str, int] = {"A": 0, "B": 0, "C": 0}
+    for tier_value, tier_count in tier_rows:
+        tier_counts[str(tier_value)] = tier_counts.get(str(tier_value), 0) + int(tier_count)
+    archive_docs = sum(tier_counts.values())
+
+    checkpoint_counts: dict[str, int] = {str(s): int(n) for s, n in checkpoint_rows}
+    chunks_done = checkpoint_counts.get("done", 0)
+    chunks_failed = checkpoint_counts.get("failed", 0)
+    claims_count = _count_nonblank_lines(paths.claims_path)
+    generated_ctx, manual_ctx = _count_context_files(paths)
+    conflicts = _count_conflicts(paths.review_dir / "conflicts.md")
+
+    table = Table(title="ctxvault Status")
+    table.add_column("Stage", style="bold")
+    table.add_column("Metric")
+    table.add_column("Value", justify="right")
+
+    if run_rows:
+        run_id, finished_at, total_entries, total_bytes, unique_bytes, dup_bytes = run_rows[0]
+        finished = str(finished_at)[:16].replace("T", " ")
+        table.add_row("0 Triage", "Latest run", f"{run_id} ({finished})")
+        table.add_row("", "Entries scanned", f"{int(total_entries):,}")
+        table.add_row(
+            "",
+            "Unique size",
+            f"{_fmt_bytes(int(unique_bytes))} of {_fmt_bytes(int(total_bytes))}",
+        )
+        table.add_row("", "Duplicate savings", _fmt_bytes(int(dup_bytes)))
+    else:
+        table.add_row("0 Triage", "Latest run", "[yellow]not run yet[/yellow]")
+    table.add_section()
+
+    table.add_row("1 Archive", "Archive docs", f"{archive_docs:,}")
+    table.add_row("2 Tier", "Tier A (high signal)", f"{tier_counts['A']:,}")
+    table.add_row("", "Tier B (medium signal)", f"{tier_counts['B']:,}")
+    table.add_row("", "Tier C (archive only)", f"{tier_counts['C']:,}")
+    table.add_section()
+
+    table.add_row("3a Extract", "Claims extracted", f"{claims_count:,}")
+    failed_note = f", [red]{chunks_failed:,} failed[/red]" if chunks_failed else ""
+    table.add_row("", "Chunk checkpoints", f"{chunks_done:,} done{failed_note}")
+    table.add_section()
+
+    table.add_row("3b Context", "Context files", f"{generated_ctx:,}")
+    table.add_row("", "Manual files", f"{manual_ctx:,}")
+    if conflicts is None:
+        table.add_row("", "Unresolved conflicts", "[dim]not synthesized yet[/dim]")
+    elif conflicts:
+        table.add_row("", "Unresolved conflicts", f"[yellow]{conflicts:,}[/yellow]")
+    else:
+        table.add_row("", "Unresolved conflicts", "[green]0[/green]")
+    table.add_section()
+
+    exports_present = 0
+    for idx, name in enumerate(_EXPORT_FILENAMES):
+        export_path = paths.exports_dir / name
+        if export_path.is_file():
+            exports_present += 1
+            value = (
+                f"[green]{_fmt_bytes(export_path.stat().st_size)}[/green] "
+                f"({_fmt_mtime(export_path)})"
+            )
+        else:
+            value = "[yellow]missing[/yellow]"
+        table.add_row("4 Export" if idx == 0 else "", name, value)
+
+    console.print(f"[bold]Vault:[/bold] {paths.root}", soft_wrap=True)
+    console.print(table)
+
+    vault_arg = str(paths.root)
+    if not run_rows:
+        hint = f"ctxvault run <input_paths...> --vault {vault_arg}"
+    elif archive_docs == 0:
+        hint = f"ctxvault ingest --vault {vault_arg} && ctxvault tier --vault {vault_arg}"
+    elif claims_count == 0:
+        hint = f"ctxvault extract --vault {vault_arg}  (needs a local LLM server)"
+    elif generated_ctx == 0:
+        hint = f"ctxvault synthesize --vault {vault_arg}"
+    elif exports_present < len(_EXPORT_FILENAMES):
+        hint = f"ctxvault export --vault {vault_arg}"
+    else:
+        hint = f"review {paths.review_dir} and use {paths.exports_dir / 'CLAUDE.md'}"
+    console.print(f"\n[bold]Next step:[/bold] {hint}", soft_wrap=True)
+
+
+# ---------------------------------------------------------------------------
+# run (guided pipeline)
+# ---------------------------------------------------------------------------
+
+
+def _step(index: int, total: int, title: str) -> None:
+    console.print(f"\n[bold cyan][{index}/{total}][/bold cyan] [bold]{title}[/bold]")
+
+
+@app.command("run")
+def run_cmd(
+    input_paths: Annotated[
+        list[Path],
+        typer.Argument(help="One or more read-only source directories or files to process."),
+    ],
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Vault directory (auto-initialized if it does not exist)."),
+    ],
+    skip_llm: Annotated[
+        bool,
+        typer.Option("--skip-llm", help="CPU-only: stop after triage, ingest, and tier."),
+    ] = False,
+    no_git: Annotated[
+        bool,
+        typer.Option("--no-git", help="Skip `git init` when auto-initializing the vault."),
+    ] = False,
+    raw_mode: Annotated[
+        RawMode | None,
+        typer.Option("--raw-mode", help="Raw asset mode: hardlink, copy, or reference."),
+    ] = None,
+    near_dedupe: Annotated[
+        bool,
+        typer.Option("--near-dedupe", help="Generate `90_review/near-duplicates.md`."),
+    ] = False,
+    tiers: Annotated[
+        str,
+        typer.Option("--tiers", help="Comma-separated signal tiers to extract (e.g. A,B)."),
+    ] = "A,B",
+    limit: Annotated[
+        int | None,
+        typer.Option("--limit", min=1, help="Maximum number of archive documents to extract."),
+    ] = None,
+    no_synth_llm: Annotated[
+        bool,
+        typer.Option("--no-synth-llm", help="Synthesize deterministically (no LLM polish)."),
+    ] = False,
+    allow_dirty: Annotated[
+        bool,
+        typer.Option("--allow-dirty", help="Allow synthesis even if `20_context/` is dirty."),
+    ] = False,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override local model ID (or 'auto')."),
+    ] = None,
+) -> None:
+    """Guided one-command pipeline: init, triage, ingest, tier, extract, synthesize, export."""
+    parsed_tiers = _parse_tiers(tiers)
+    paths = resolve_vault_paths(vault)
+    total_steps = 3 if skip_llm else 6
+
+    created_vault = False
+    if not paths.config_path.is_file():
+        try:
+            init_vault(vault, use_git=not no_git, raw_mode=raw_mode or "hardlink")
+        except Exception as exc:
+            _handle_common_error(exc)
+            return
+        created_vault = True
+        console.print(f"[green]Initialized new vault:[/green] {paths.root}", soft_wrap=True)
+    else:
+        console.print(f"[bold]Using existing vault:[/bold] {paths.root}", soft_wrap=True)
+
+    # Stage 0: triage
+    _step(1, total_steps, "Stage 0 triage (read-only hashing, dedupe, zip inspection)")
+    try:
+        with create_progress_reporter("Triage") as reporter:
+            triage_summary = run_triage(input_paths, vault, on_progress=reporter.callback)
+        manifest_db = ManifestDB(paths.manifest_db_path)
+        try:
+            _full_report, safe_report = write_triage_reports(manifest_db, vault, triage_summary)
+        finally:
+            manifest_db.close()
+    except Exception as exc:
+        _handle_common_error(exc)
+        return
+    console.print(
+        f"  {triage_summary.total_entries:,} entries, "
+        f"{_fmt_bytes(triage_summary.unique_bytes)} unique of "
+        f"{_fmt_bytes(triage_summary.total_bytes)} "
+        f"({triage_summary.duplicate_count:,} duplicates, "
+        f"{triage_summary.warning_count:,} warnings)"
+    )
+    console.print(f"  Redacted stats: {safe_report}", soft_wrap=True)
+
+    # Stage 1: ingest
+    _step(2, total_steps, "Stage 1 ingest (normalize into 10_archive/)")
+    try:
+        ingest_summary = run_ingest(vault, raw_mode=raw_mode, run_id=triage_summary.run_id)
+    except Exception as exc:
+        _handle_common_error(exc)
+        return
+    console.print(
+        f"  {ingest_summary.docs_written:,} archive docs written, "
+        f"{ingest_summary.superseded_count:,} superseded, {ingest_summary.errors:,} errors"
+    )
+
+    # Stage 2: tier
+    _step(3, total_steps, "Stage 2 tier (deterministic signal tiers A/B/C)")
+    try:
+        tier_summary = run_tier(vault, near_dedupe=near_dedupe)
+    except Exception as exc:
+        _handle_common_error(exc)
+        return
+    console.print(
+        f"  Tier A: {tier_summary.tier_counts['A']:,}  "
+        f"Tier B: {tier_summary.tier_counts['B']:,}  "
+        f"Tier C: {tier_summary.tier_counts['C']:,}"
+    )
+    if tier_summary.near_duplicate_report is not None:
+        console.print(
+            f"  Near-duplicates ({tier_summary.near_duplicate_pairs:,} pairs): "
+            f"{tier_summary.near_duplicate_report}",
+            soft_wrap=True,
+        )
+
+    if skip_llm:
+        console.print("\n[green]CPU-only stages complete (--skip-llm).[/green]")
+        console.print("[bold]Next steps:[/bold]")
+        console.print(
+            f"  1. Check your local LLM server: ctxvault doctor --vault {paths.root}",
+            soft_wrap=True,
+        )
+        console.print(
+            "  2. Re-run without --skip-llm (completed stages are idempotent), or run "
+            f"`ctxvault extract --vault {paths.root}`",
+            soft_wrap=True,
+        )
+        console.print(f"  3. Dashboard: ctxvault status --vault {paths.root}", soft_wrap=True)
+        return
+
+    # Stage 3a: extract
+    _step(4, total_steps, "Stage 3a extract (local loopback LLM, checkpointed)")
+    try:
+        with create_progress_reporter("Extract") as reporter:
+            extract_summary = run_extract(
+                vault,
+                tiers=parsed_tiers,
+                limit=limit,
+                base_url=base_url,
+                model=model,
+                on_progress=reporter.callback,
+            )
+    except Exception as exc:
+        if isinstance(exc, LlmClientError):
+            console.print(
+                "[yellow]Hint:[/yellow] start your local OpenAI-compatible server "
+                "(verify with `ctxvault doctor`) or re-run with --skip-llm."
+            )
+        _handle_common_error(exc)
+        return
+    console.print(
+        f"  Model {extract_summary.model_id}: {extract_summary.docs_selected:,} docs, "
+        f"{extract_summary.chunks_processed:,} chunks processed "
+        f"({extract_summary.chunks_skipped:,} cached, {extract_summary.chunks_failed:,} failed), "
+        f"{extract_summary.claims_extracted:,} new claims"
+    )
+
+    # Stage 3b: synthesize. A vault created by this very command has no human edits in
+    # `20_context/` to protect, so the Git-clean guard is only enforced on pre-existing vaults.
+    _step(5, total_steps, "Stage 3b synthesize (20_context/ + 90_review/)")
+    try:
+        synth_summary = run_synthesize(
+            vault,
+            allow_dirty=allow_dirty or created_vault,
+            use_llm=not no_synth_llm,
+            base_url=base_url,
+            model=model,
+        )
+    except Exception as exc:
+        _handle_common_error(exc)
+        return
+    console.print(
+        f"  {synth_summary.claims_included:,} of {synth_summary.claims_total:,} claims included, "
+        f"{synth_summary.files_updated:,} context files updated, "
+        f"{synth_summary.unresolved_conflicts:,} unresolved conflicts"
+    )
+
+    # Stage 4: export
+    _step(6, total_steps, "Stage 4 export (30_exports/)")
+    try:
+        export_results = run_export(vault, fmt="all")
+    except Exception as exc:
+        _handle_common_error(exc)
+        return
+    for res in export_results:
+        console.print(
+            f"  {res.output_path.name}: {res.bytes_written:,} / {res.budget_bytes:,} bytes, "
+            f"{res.included_count:,} included, {res.overflow_count:,} overflow"
+        )
+
+    console.print("\n[green]Pipeline complete.[/green]")
+    console.print("[bold]Next steps:[/bold]")
+    console.print(
+        f"  1. Use your compiled context: {paths.exports_dir / 'CLAUDE.md'}", soft_wrap=True
+    )
+    console.print(
+        f"  2. Resolve conflicts / review dispositions in: {paths.review_dir}", soft_wrap=True
+    )
+    console.print(f"  3. Dashboard: ctxvault status --vault {paths.root}", soft_wrap=True)
