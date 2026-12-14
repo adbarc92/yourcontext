@@ -1,7 +1,8 @@
-"""Typer CLI entrypoint for ctxvault (Stage 0-4 pipeline, guided run, demo, status, doctor)."""
+"""Typer CLI entrypoint for ctxvault (Stage 0-4 pipeline, wizards, demo, status, doctor)."""
 
 from __future__ import annotations
 
+import importlib
 import sqlite3
 import subprocess
 import tomllib
@@ -13,6 +14,7 @@ import typer
 import yaml
 from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from ctxvault.config import RawMode
@@ -21,6 +23,7 @@ from ctxvault.demo import run_demo
 from ctxvault.doctor import run_doctor
 from ctxvault.export import ExportFormat, run_export
 from ctxvault.extract import run_extract
+from ctxvault.guides import PROVIDER_GUIDES
 from ctxvault.ingest import run_ingest
 from ctxvault.llm import LlmClientError
 from ctxvault.models import SignalTier
@@ -31,6 +34,12 @@ from ctxvault.synthesize import DirtyContextError, run_synthesize
 from ctxvault.tier import run_tier
 from ctxvault.triage import run_triage
 from ctxvault.vault import VaultPaths, init_vault, resolve_vault_paths
+from ctxvault.wizard import (
+    find_provider_guide,
+    print_all_guides,
+    print_provider_guide,
+    run_wizard,
+)
 
 app = typer.Typer(
     name="ctxvault",
@@ -462,6 +471,88 @@ def export_cmd(
             str(res.output_path),
         )
     console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# start / guides / ui (friendly entry points for non-technical users)
+# ---------------------------------------------------------------------------
+
+
+@app.command("start")
+def start_cmd(
+    no_git: Annotated[
+        bool,
+        typer.Option("--no-git", help="Skip `git init` when creating a new vault."),
+    ] = False,
+) -> None:
+    """Friendly step-by-step terminal wizard: pick folders, auto-detect local AI, build a vault."""
+    try:
+        run_wizard(console=console, use_git=not no_git)
+    except typer.Abort:
+        raise
+    except Exception as exc:
+        _handle_common_error(exc)
+
+
+@app.command("guides")
+def guides_cmd(
+    provider: Annotated[
+        str | None,
+        typer.Argument(
+            help="Optional provider: claude, chatgpt, gemini, claude_code, or local_docs.",
+        ),
+    ] = None,
+) -> None:
+    """Show plain-English instructions for downloading your AI chat history."""
+    if provider is None:
+        print_all_guides(console)
+        return
+    guide = find_provider_guide(provider)
+    if guide is None:
+        valid = ", ".join(g.id for g in PROVIDER_GUIDES)
+        console.print(f"[red]Unknown provider '{escape(provider)}'.[/red] Choose one of: {valid}")
+        raise typer.Exit(code=1)
+    print_provider_guide(console, guide)
+    console.print(
+        "\nPut the downloaded file in your single exports folder, then run "
+        "[bold]ctxvault start[/bold] or [bold]ctxvault ui[/bold]."
+    )
+
+
+@app.command("ui")
+def ui_cmd(
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port",
+            min=0,
+            max=65535,
+            help="Local port for the browser UI (0 picks a free port).",
+        ),
+    ] = 0,
+    no_browser: Annotated[
+        bool,
+        typer.Option("--no-browser", help="Don't open a browser window automatically."),
+    ] = False,
+) -> None:
+    """Open the visual wizard in your web browser (served only on 127.0.0.1)."""
+    # Imported dynamically: the browser UI module ships separately and may be absent.
+    try:
+        ui_module = importlib.import_module("ctxvault.ui")
+    except ImportError as exc:
+        console.print(
+            f"[red]The browser UI isn't available in this installation ({escape(str(exc))}).[/red]"
+            "\nTry [bold]ctxvault start[/bold] for the terminal wizard instead."
+        )
+        raise typer.Exit(code=1) from exc
+    launch_ui = getattr(ui_module, "launch_ui", None)
+    if not callable(launch_ui):
+        console.print("[red]The browser UI module is missing `launch_ui`.[/red]")
+        raise typer.Exit(code=1)
+    try:
+        launch_ui(port=port, open_browser=not no_browser)
+    except Exception as exc:
+        _handle_common_error(exc)
 
 
 # ---------------------------------------------------------------------------
