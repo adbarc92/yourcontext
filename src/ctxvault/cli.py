@@ -6,6 +6,8 @@ import importlib
 import sqlite3
 import subprocess
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -27,6 +29,7 @@ from ctxvault.guides import PROVIDER_GUIDES
 from ctxvault.ingest import run_ingest
 from ctxvault.llm import LlmClientError
 from ctxvault.llm_guides import get_llm_setup_guide
+from ctxvault.logging_utils import LogOnlySession, emit_safe_metrics
 from ctxvault.models import SignalTier
 from ctxvault.progress import create_progress_reporter
 from ctxvault.reports import write_triage_reports
@@ -50,6 +53,39 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+_GLOBAL_LOG_ONLY: bool = False
+
+
+@app.callback()
+def _main_callback(
+    log_only: Annotated[
+        bool,
+        typer.Option(
+            "--log-only",
+            help="Write detailed output/errors to `.ctxvault/logs/` only; emit safe numeric JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Configure global CLI options."""
+    global _GLOBAL_LOG_ONLY
+    _GLOBAL_LOG_ONLY = log_only
+
+
+@contextmanager
+def _command_output(
+    command: str,
+    vault_dir: Path | None,
+    log_only: bool,
+) -> Iterator[tuple[Console, LogOnlySession | None]]:
+    """Yield `(active_console, log_session)`; routes all Rich output to log file if `--log-only`."""
+    if not (log_only or _GLOBAL_LOG_ONLY):
+        yield console, None
+        return
+    session = LogOnlySession(vault_dir, command)
+    try:
+        yield session.file_console, session
+    finally:
+        session.close()
 
 
 def _fmt_bytes(num_bytes: int) -> str:
@@ -61,7 +97,18 @@ def _fmt_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def _handle_common_error(exc: Exception) -> None:
+def _handle_common_error(
+    exc: Exception,
+    *,
+    command: str = "ctxvault",
+    session: LogOnlySession | None = None,
+) -> None:
+    if session is not None:
+        session.write_exception(exc)
+        emit_safe_metrics(command, ok=False, metrics={"error_type": type(exc).__name__})
+        code = 2 if isinstance(exc, LoopbackError) else 1
+        raise typer.Exit(code=code) from exc
+
     if isinstance(exc, LoopbackError):
         console.print(f"[red]Loopback security guard refused endpoint:[/red] {exc}")
         raise typer.Exit(code=2) from exc
@@ -89,7 +136,12 @@ def _handle_common_error(exc: Exception) -> None:
     raise exc
 
 
-def _parse_tiers(tiers: str) -> list[SignalTier]:
+def _parse_tiers(
+    tiers: str,
+    *,
+    command: str = "extract",
+    session: LogOnlySession | None = None,
+) -> list[SignalTier]:
     """Parse a comma-separated `--tiers` value, exiting with code 1 on invalid input."""
     parsed_tiers: list[SignalTier] = []
     invalid_tiers: list[str] = []
@@ -106,7 +158,11 @@ def _parse_tiers(tiers: str) -> list[SignalTier]:
         msg = f"Invalid --tiers value ({bad}); allowed tiers are A, B, C." if bad else (
             "--tiers must specify at least one of A, B, C."
         )
-        console.print(f"[red]{msg}[/red]")
+        if session is not None:
+            session.write_line(msg)
+            emit_safe_metrics(command, ok=False, metrics={"error_type": "ValueError"})
+        else:
+            console.print(f"[red]{msg}[/red]")
         raise typer.Exit(code=1)
     return parsed_tiers
 
@@ -125,17 +181,24 @@ def init_cmd(
         RawMode,
         typer.Option("--raw-mode", help="Raw asset storage policy: hardlink, copy, or reference."),
     ] = "hardlink",
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Initialize a private local context vault directory."""
-    try:
-        paths = init_vault(vault_dir, use_git=not no_git, raw_mode=raw_mode)
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
-    console.print(f"[green]Initialized vault at:[/green] {paths.root}", soft_wrap=True)
-    console.print(f"  Config:      {paths.config_path}", soft_wrap=True)
-    console.print(f"  Aliases:     {paths.aliases_path}", soft_wrap=True)
-    console.print(f"  Resolutions: {paths.resolutions_path}", soft_wrap=True)
+    with _command_output("init", vault_dir, log_only) as (out, session):
+        try:
+            paths = init_vault(vault_dir, use_git=not no_git, raw_mode=raw_mode)
+        except Exception as exc:
+            _handle_common_error(exc, command="init", session=session)
+            return
+        out.print(f"[green]Initialized vault at:[/green] {paths.root}", soft_wrap=True)
+        out.print(f"  Config:      {paths.config_path}", soft_wrap=True)
+        out.print(f"  Aliases:     {paths.aliases_path}", soft_wrap=True)
+        out.print(f"  Resolutions: {paths.resolutions_path}", soft_wrap=True)
+        if session is not None:
+            emit_safe_metrics("init", ok=True, metrics={"git": not no_git, "raw_mode": raw_mode})
 
 
 @app.command("triage")
@@ -152,47 +215,66 @@ def triage_cmd(
         int | None,
         typer.Option("--workers", min=1, help="Parallel hashing worker count."),
     ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Stage 0 read-only triage: hash-dedupe, inspect zips, and write local + redacted reports."""
     paths = resolve_vault_paths(vault)
-    if not paths.config_path.is_file():
-        console.print(
-            f"[red]Vault not initialized at {paths.root}. Run `ctxvault init` first.[/red]"
-        )
-        raise typer.Exit(code=1)
-
-    try:
-        with create_progress_reporter("Stage 0 triage") as reporter:
-            summary = run_triage(
-                input_paths, vault, workers=workers, on_progress=reporter.callback
+    with _command_output("triage", vault, log_only) as (out, session):
+        if not paths.config_path.is_file():
+            err = FileNotFoundError(
+                f"Vault not initialized at {paths.root}. Run `ctxvault init` first."
             )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
+            _handle_common_error(err, command="triage", session=session)
+            return
 
-    db = ManifestDB(paths.manifest_db_path)
-    try:
-        full_path, safe_path = write_triage_reports(db, vault, summary)
-    finally:
-        db.close()
+        try:
+            progress_enabled = False if session is not None else None
+            with create_progress_reporter("Stage 0 triage", enabled=progress_enabled) as reporter:
+                summary = run_triage(
+                    input_paths, vault, workers=workers, on_progress=reporter.callback
+                )
+            db = ManifestDB(paths.manifest_db_path)
+            try:
+                full_path, safe_path = write_triage_reports(db, vault, summary)
+            finally:
+                db.close()
+        except Exception as exc:
+            _handle_common_error(exc, command="triage", session=session)
+            return
 
-    table = Table(title=f"Stage 0 Triage Summary ({summary.run_id})")
-    table.add_column("Metric", style="bold")
-    table.add_column("Value", justify="right")
-    table.add_row("Total entries", f"{summary.total_entries:,}")
-    table.add_row("Total size", _fmt_bytes(summary.total_bytes))
-    table.add_row("Unique size", _fmt_bytes(summary.unique_bytes))
-    table.add_row(
-        "Duplicate savings",
-        f"{_fmt_bytes(summary.duplicate_bytes)} ({summary.duplicate_count:,} entries)",
-    )
-    table.add_row("Noise directory bytes", _fmt_bytes(summary.noise_dir_bytes))
-    table.add_row("Estimated unique text tokens", f"{summary.estimated_text_tokens:,}")
-    table.add_row("Non-zip / nested archives", f"{len(summary.non_zip_archives):,}")
-    table.add_row("Warnings / unreadable", f"{summary.warning_count:,}")
-    console.print(table)
-    console.print(f"\n[bold]Full local report (DO NOT share):[/bold] {full_path}", soft_wrap=True)
-    console.print(f"[green]Redacted stats (safe to share):[/green]    {safe_path}", soft_wrap=True)
+        table = Table(title=f"Stage 0 Triage Summary ({summary.run_id})")
+        table.add_column("Metric", style="bold")
+        table.add_column("Value", justify="right")
+        table.add_row("Total entries", f"{summary.total_entries:,}")
+        table.add_row("Total size", _fmt_bytes(summary.total_bytes))
+        table.add_row("Unique size", _fmt_bytes(summary.unique_bytes))
+        table.add_row(
+            "Duplicate savings",
+            f"{_fmt_bytes(summary.duplicate_bytes)} ({summary.duplicate_count:,} entries)",
+        )
+        table.add_row("Noise directory bytes", _fmt_bytes(summary.noise_dir_bytes))
+        table.add_row("Estimated unique text tokens", f"{summary.estimated_text_tokens:,}")
+        table.add_row("Non-zip / nested archives", f"{len(summary.non_zip_archives):,}")
+        table.add_row("Warnings / unreadable", f"{summary.warning_count:,}")
+        out.print(table)
+        out.print(f"\n[bold]Full local report (DO NOT share):[/bold] {full_path}", soft_wrap=True)
+        out.print(f"[green]Redacted stats (safe to share):[/green]    {safe_path}", soft_wrap=True)
+        if session is not None:
+            emit_safe_metrics(
+                "triage",
+                ok=True,
+                metrics={
+                    "total_entries": summary.total_entries,
+                    "total_bytes": summary.total_bytes,
+                    "unique_bytes": summary.unique_bytes,
+                    "duplicate_count": summary.duplicate_count,
+                    "warning_count": summary.warning_count,
+                    "estimated_text_tokens": summary.estimated_text_tokens,
+                },
+            )
 
 
 @app.command("doctor")
@@ -213,42 +295,67 @@ def doctor_cmd(
         float | None,
         typer.Option("--timeout", min=1.0, help="HTTP request timeout in seconds."),
     ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Verify loopback-only local LLM reachability, JSON compliance, and throughput."""
-    try:
-        report = run_doctor(
-            vault_dir=vault,
-            base_url=base_url,
-            model=model,
-            timeout_seconds=timeout,
-        )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
+    with _command_output("doctor", vault, log_only) as (out, session):
+        try:
+            report = run_doctor(
+                vault_dir=vault,
+                base_url=base_url,
+                model=model,
+                timeout_seconds=timeout,
+            )
+        except Exception as exc:
+            _handle_common_error(exc, command="doctor", session=session)
+            return
 
-    table = Table(title="Local LLM Doctor Report")
-    table.add_column("Check", style="bold")
-    table.add_column("Result")
-    table.add_row("Endpoint", report.base_url)
-    table.add_row("Status", "[green]OK[/green]" if report.ok else "[red]FAILED[/red]")
-    table.add_row("Loaded models", ", ".join(report.available_models) or "(none)")
-    table.add_row("Selected model", report.selected_model or "(none)")
-    table.add_row("JSON probe valid", "yes" if report.json_valid else "no")
-    if report.latency_seconds is not None:
-        table.add_row("Latency", f"{report.latency_seconds:.2f} s")
-    if report.tokens_per_second is not None:
-        table.add_row("Throughput", f"{report.tokens_per_second:.1f} tok/s")
-    if report.finish_reason is not None:
-        table.add_row("Finish reason", report.finish_reason)
-    console.print(table)
+        table = Table(title="Local LLM Doctor Report")
+        table.add_column("Check", style="bold")
+        table.add_column("Result")
+        table.add_row("Endpoint", report.base_url)
+        table.add_row("Status", "[green]OK[/green]" if report.ok else "[red]FAILED[/red]")
+        table.add_row("Loaded models", ", ".join(report.available_models) or "(none)")
+        table.add_row("Selected model", report.selected_model or "(none)")
+        table.add_row("JSON probe valid", "yes" if report.json_valid else "no")
+        if report.latency_seconds is not None:
+            table.add_row("Latency", f"{report.latency_seconds:.2f} s")
+        if report.tokens_per_second is not None:
+            table.add_row("Throughput", f"{report.tokens_per_second:.1f} tok/s")
+        if report.finish_reason is not None:
+            table.add_row("Finish reason", report.finish_reason)
+        out.print(table)
 
-    for warning in report.warnings:
-        console.print(f"[yellow]Warning:[/yellow] {warning}")
+        for warning in report.warnings:
+            out.print(f"[yellow]Warning:[/yellow] {warning}")
 
-    if not report.ok:
-        if report.error:
-            console.print(f"[red]Error:[/red] {report.error}")
-        raise typer.Exit(code=1)
+        if not report.ok and report.error:
+            out.print(f"[red]Error:[/red] {report.error}")
+
+        if session is not None:
+            emit_safe_metrics(
+                "doctor",
+                ok=report.ok,
+                metrics={
+                    "models_loaded": len(report.available_models),
+                    "json_valid": report.json_valid,
+                    "latency_seconds": (
+                        round(report.latency_seconds, 2)
+                        if report.latency_seconds is not None
+                        else None
+                    ),
+                    "tokens_per_second": (
+                        round(report.tokens_per_second, 1)
+                        if report.tokens_per_second is not None
+                        else None
+                    ),
+                },
+            )
+        if not report.ok:
+            raise typer.Exit(code=1)
 
 
 @app.command("ingest")
@@ -265,27 +372,46 @@ def ingest_cmd(
         str | None,
         typer.Option("--run-id", help="Specific triage run ID (defaults to latest completed run)."),
     ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Stage 1 ingest: streaming adapters, logical-ID dedupe, and `10_archive/` output."""
-    try:
-        with create_progress_reporter("Ingest") as reporter:
-            summary = run_ingest(
-                vault, raw_mode=raw_mode, run_id=run_id, on_progress=reporter.callback
-            )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
+    with _command_output("ingest", vault, log_only) as (out, session):
+        try:
+            progress_enabled = False if session is not None else None
+            with create_progress_reporter("Ingest", enabled=progress_enabled) as reporter:
+                summary = run_ingest(
+                    vault, raw_mode=raw_mode, run_id=run_id, on_progress=reporter.callback
+                )
+        except Exception as exc:
+            _handle_common_error(exc, command="ingest", session=session)
+            return
 
-    table = Table(title=f"Stage 1 Ingest Summary ({summary.run_id})")
-    table.add_column("Metric", style="bold")
-    table.add_column("Value", justify="right")
-    table.add_row("Entries scanned", f"{summary.entries_scanned:,}")
-    table.add_row("Archive docs written", f"{summary.docs_written:,}")
-    table.add_row("Superseded snapshots", f"{summary.superseded_count:,}")
-    table.add_row("Raw assets stored", f"{summary.assets_stored:,}")
-    table.add_row("Skipped (noise/dup)", f"{summary.skipped_entries:,}")
-    table.add_row("Errors", f"{summary.errors:,}")
-    console.print(table)
+        table = Table(title=f"Stage 1 Ingest Summary ({summary.run_id})")
+        table.add_column("Metric", style="bold")
+        table.add_column("Value", justify="right")
+        table.add_row("Entries scanned", f"{summary.entries_scanned:,}")
+        table.add_row("Archive docs written", f"{summary.docs_written:,}")
+        table.add_row("Superseded snapshots", f"{summary.superseded_count:,}")
+        table.add_row("Raw assets stored", f"{summary.assets_stored:,}")
+        table.add_row("Skipped (noise/dup)", f"{summary.skipped_entries:,}")
+        table.add_row("Errors", f"{summary.errors:,}")
+        out.print(table)
+        if session is not None:
+            emit_safe_metrics(
+                "ingest",
+                ok=True,
+                metrics={
+                    "entries_scanned": summary.entries_scanned,
+                    "docs_written": summary.docs_written,
+                    "superseded_count": summary.superseded_count,
+                    "assets_stored": summary.assets_stored,
+                    "skipped_entries": summary.skipped_entries,
+                    "errors": summary.errors,
+                },
+            )
 
 
 @app.command("tier")
@@ -302,34 +428,54 @@ def tier_cmd(
         float | None,
         typer.Option("--threshold", min=0.1, max=1.0, help="Jaccard near-duplicate threshold."),
     ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Stage 2 deterministic tiering (Tier A/B/C) and optional near-duplicate report."""
-    try:
-        with create_progress_reporter("Tier") as reporter:
-            summary = run_tier(
-                vault,
-                near_dedupe=near_dedupe,
-                threshold=threshold,
-                on_progress=reporter.callback,
-            )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
+    with _command_output("tier", vault, log_only) as (out, session):
+        try:
+            progress_enabled = False if session is not None else None
+            with create_progress_reporter("Tier", enabled=progress_enabled) as reporter:
+                summary = run_tier(
+                    vault,
+                    near_dedupe=near_dedupe,
+                    threshold=threshold,
+                    on_progress=reporter.callback,
+                )
+        except Exception as exc:
+            _handle_common_error(exc, command="tier", session=session)
+            return
 
-    table = Table(title="Stage 2 Signal Tiering Summary")
-    table.add_column("Tier", style="bold")
-    table.add_column("Docs", justify="right")
-    table.add_column("Est. Tokens", justify="right")
-    for tier_key in ("A", "B", "C"):
-        t: SignalTier = tier_key
-        table.add_row(t, f"{summary.tier_counts[t]:,}", f"{summary.tier_tokens[t]:,}")
-    console.print(table)
-    if summary.near_duplicate_report is not None:
-        console.print(
-            f"[green]Near-duplicates ({summary.near_duplicate_pairs:,} pairs):[/green] "
-            f"{summary.near_duplicate_report}",
-            soft_wrap=True,
-        )
+        table = Table(title="Stage 2 Signal Tiering Summary")
+        table.add_column("Tier", style="bold")
+        table.add_column("Docs", justify="right")
+        table.add_column("Est. Tokens", justify="right")
+        for tier_key in ("A", "B", "C"):
+            t: SignalTier = tier_key
+            table.add_row(t, f"{summary.tier_counts[t]:,}", f"{summary.tier_tokens[t]:,}")
+        out.print(table)
+        if summary.near_duplicate_report is not None:
+            out.print(
+                f"[green]Near-duplicates ({summary.near_duplicate_pairs:,} pairs):[/green] "
+                f"{summary.near_duplicate_report}",
+                soft_wrap=True,
+            )
+        if session is not None:
+            emit_safe_metrics(
+                "tier",
+                ok=True,
+                metrics={
+                    "total_docs": summary.total_docs,
+                    "tier_a_docs": summary.tier_counts["A"],
+                    "tier_b_docs": summary.tier_counts["B"],
+                    "tier_c_docs": summary.tier_counts["C"],
+                    "tier_a_tokens": summary.tier_tokens["A"],
+                    "tier_b_tokens": summary.tier_tokens["B"],
+                    "near_duplicate_pairs": summary.near_duplicate_pairs,
+                },
+            )
 
 
 @app.command("extract")
@@ -358,35 +504,52 @@ def extract_cmd(
         str | None,
         typer.Option("--model", help="Override local model ID (or 'auto')."),
     ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Stage 3a checkpointed claim extraction into `.ctxvault/claims.jsonl`."""
-    parsed_tiers = _parse_tiers(tiers)
+    with _command_output("extract", vault, log_only) as (out, session):
+        parsed_tiers = _parse_tiers(tiers, command="extract", session=session)
+        try:
+            progress_enabled = False if session is not None else None
+            with create_progress_reporter("Stage 3a extract", enabled=progress_enabled) as reporter:
+                summary = run_extract(
+                    vault,
+                    tiers=parsed_tiers,
+                    limit=limit,
+                    force=force,
+                    base_url=base_url,
+                    model=model,
+                    on_progress=reporter.callback,
+                )
+        except Exception as exc:
+            _handle_common_error(exc, command="extract", session=session)
+            return
 
-    try:
-        with create_progress_reporter("Stage 3a extract") as reporter:
-            summary = run_extract(
-                vault,
-                tiers=parsed_tiers,
-                limit=limit,
-                force=force,
-                base_url=base_url,
-                model=model,
-                on_progress=reporter.callback,
+        table = Table(title=f"Stage 3a Extract Summary ({summary.model_id})")
+        table.add_column("Metric", style="bold")
+        table.add_column("Value", justify="right")
+        table.add_row("Prompt version", summary.prompt_version)
+        table.add_row("Docs selected", f"{summary.docs_selected:,}")
+        table.add_row("Chunks processed", f"{summary.chunks_processed:,}")
+        table.add_row("Chunks skipped (cached)", f"{summary.chunks_skipped:,}")
+        table.add_row("Chunks failed", f"{summary.chunks_failed:,}")
+        table.add_row("Claims extracted", f"{summary.claims_extracted:,}")
+        out.print(table)
+        if session is not None:
+            emit_safe_metrics(
+                "extract",
+                ok=True,
+                metrics={
+                    "docs_selected": summary.docs_selected,
+                    "chunks_processed": summary.chunks_processed,
+                    "chunks_skipped": summary.chunks_skipped,
+                    "chunks_failed": summary.chunks_failed,
+                    "claims_extracted": summary.claims_extracted,
+                },
             )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
-
-    table = Table(title=f"Stage 3a Extract Summary ({summary.model_id})")
-    table.add_column("Metric", style="bold")
-    table.add_column("Value", justify="right")
-    table.add_row("Prompt version", summary.prompt_version)
-    table.add_row("Docs selected", f"{summary.docs_selected:,}")
-    table.add_row("Chunks processed", f"{summary.chunks_processed:,}")
-    table.add_row("Chunks skipped (cached)", f"{summary.chunks_skipped:,}")
-    table.add_row("Chunks failed", f"{summary.chunks_failed:,}")
-    table.add_row("Claims extracted", f"{summary.claims_extracted:,}")
-    console.print(table)
 
 
 @app.command("synthesize")
@@ -411,32 +574,52 @@ def synthesize_cmd(
         str | None,
         typer.Option("--model", help="Override local model ID (or 'auto')."),
     ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Stage 3b split-ownership synthesis into `20_context/` and `90_review/`."""
-    try:
-        summary = run_synthesize(
-            vault,
-            allow_dirty=allow_dirty,
-            use_llm=not no_llm,
-            base_url=base_url,
-            model=model,
-        )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
+    with _command_output("synthesize", vault, log_only) as (out, session):
+        try:
+            summary = run_synthesize(
+                vault,
+                allow_dirty=allow_dirty,
+                use_llm=not no_llm,
+                base_url=base_url,
+                model=model,
+            )
+        except Exception as exc:
+            _handle_common_error(exc, command="synthesize", session=session)
+            return
 
-    table = Table(title="Stage 3b Synthesize Summary")
-    table.add_column("Metric", style="bold")
-    table.add_column("Value", justify="right")
-    table.add_row("Total claims", f"{summary.claims_total:,}")
-    table.add_row("Claims included", f"{summary.claims_included:,}")
-    table.add_row("Superseded (temporal)", f"{summary.claims_superseded:,}")
-    table.add_row("Low confidence", f"{summary.claims_low_confidence:,}")
-    table.add_row("Rejected by human", f"{summary.claims_rejected:,}")
-    table.add_row("Unresolved conflicts", f"{summary.unresolved_conflicts:,}")
-    table.add_row("Context files updated", f"{summary.files_updated:,}")
-    table.add_row("Alias suggestions", f"{summary.alias_suggestions:,}")
-    console.print(table)
+        table = Table(title="Stage 3b Synthesize Summary")
+        table.add_column("Metric", style="bold")
+        table.add_column("Value", justify="right")
+        table.add_row("Total claims", f"{summary.claims_total:,}")
+        table.add_row("Claims included", f"{summary.claims_included:,}")
+        table.add_row("Superseded (temporal)", f"{summary.claims_superseded:,}")
+        table.add_row("Low confidence", f"{summary.claims_low_confidence:,}")
+        table.add_row("Rejected by human", f"{summary.claims_rejected:,}")
+        table.add_row("Unresolved conflicts", f"{summary.unresolved_conflicts:,}")
+        table.add_row("Context files updated", f"{summary.files_updated:,}")
+        table.add_row("Alias suggestions", f"{summary.alias_suggestions:,}")
+        out.print(table)
+        if session is not None:
+            emit_safe_metrics(
+                "synthesize",
+                ok=True,
+                metrics={
+                    "claims_total": summary.claims_total,
+                    "claims_included": summary.claims_included,
+                    "claims_superseded": summary.claims_superseded,
+                    "claims_low_confidence": summary.claims_low_confidence,
+                    "claims_rejected": summary.claims_rejected,
+                    "unresolved_conflicts": summary.unresolved_conflicts,
+                    "files_updated": summary.files_updated,
+                    "alias_suggestions": summary.alias_suggestions,
+                },
+            )
 
 
 @app.command("export")
@@ -449,31 +632,46 @@ def export_cmd(
         ExportFormat,
         typer.Option("--format", help="Export target: claude, agents, bundle, or all."),
     ] = "all",
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Stage 4 deterministic budgeted compilation into `30_exports/`."""
-    try:
-        results = run_export(vault, fmt=fmt)
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
+    with _command_output("export", vault, log_only) as (out, session):
+        try:
+            results = run_export(vault, fmt=fmt)
+        except Exception as exc:
+            _handle_common_error(exc, command="export", session=session)
+            return
 
-    table = Table(title="Stage 4 Export Summary")
-    table.add_column("Target", style="bold")
-    table.add_column("Bytes", justify="right")
-    table.add_column("Budget", justify="right")
-    table.add_column("Included", justify="right")
-    table.add_column("Overflow", justify="right")
-    table.add_column("Output")
-    for res in results:
-        table.add_row(
-            res.target,
-            f"{res.bytes_written:,}",
-            f"{res.budget_bytes:,}",
-            f"{res.included_count:,}",
-            f"{res.overflow_count:,}",
-            str(res.output_path),
-        )
-    console.print(table)
+        table = Table(title="Stage 4 Export Summary")
+        table.add_column("Target", style="bold")
+        table.add_column("Bytes", justify="right")
+        table.add_column("Budget", justify="right")
+        table.add_column("Included", justify="right")
+        table.add_column("Overflow", justify="right")
+        table.add_column("Output")
+        for res in results:
+            table.add_row(
+                res.target,
+                f"{res.bytes_written:,}",
+                f"{res.budget_bytes:,}",
+                f"{res.included_count:,}",
+                f"{res.overflow_count:,}",
+                str(res.output_path),
+            )
+        out.print(table)
+        if session is not None:
+            emit_safe_metrics(
+                "export",
+                ok=True,
+                metrics={
+                    "exports_written": len(results),
+                    "total_bytes_written": sum(r.bytes_written for r in results),
+                    "total_overflow": sum(r.overflow_count for r in results),
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -712,118 +910,142 @@ def status_cmd(
         Path,
         typer.Option("--vault", help="Path to an initialized ctxvault directory."),
     ],
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Show a dashboard of vault progress across triage, archive, claims, context, exports."""
     paths = resolve_vault_paths(vault)
-    if not paths.config_path.is_file():
-        console.print(
-            f"[red]Vault not initialized at {paths.root}. "
-            "Run `ctxvault init` or `ctxvault run` first.[/red]"
-        )
-        raise typer.Exit(code=1)
-
-    run_rows = _sqlite_rows(
-        paths.manifest_db_path,
-        """
-        SELECT run_id, finished_at, total_entries, total_bytes, unique_bytes, duplicate_bytes
-        FROM triage_runs
-        WHERE finished_at IS NOT NULL
-        ORDER BY rowid DESC
-        LIMIT 1
-        """,
-    )
-    tier_rows = _sqlite_rows(
-        paths.manifest_db_path,
-        "SELECT signal_tier, COUNT(*) FROM archive_docs GROUP BY signal_tier",
-    )
-    checkpoint_rows = _sqlite_rows(
-        paths.state_db_path,
-        "SELECT status, COUNT(*) FROM extraction_checkpoints GROUP BY status",
-    )
-
-    tier_counts: dict[str, int] = {"A": 0, "B": 0, "C": 0}
-    for tier_value, tier_count in tier_rows:
-        tier_counts[str(tier_value)] = tier_counts.get(str(tier_value), 0) + int(tier_count)
-    archive_docs = sum(tier_counts.values())
-
-    checkpoint_counts: dict[str, int] = {str(s): int(n) for s, n in checkpoint_rows}
-    chunks_done = checkpoint_counts.get("done", 0)
-    chunks_failed = checkpoint_counts.get("failed", 0)
-    claims_count = _count_nonblank_lines(paths.claims_path)
-    generated_ctx, manual_ctx = _count_context_files(paths)
-    conflicts = _count_conflicts(paths.review_dir / "conflicts.md")
-
-    table = Table(title="ctxvault Status")
-    table.add_column("Stage", style="bold")
-    table.add_column("Metric")
-    table.add_column("Value", justify="right")
-
-    if run_rows:
-        run_id, finished_at, total_entries, total_bytes, unique_bytes, dup_bytes = run_rows[0]
-        finished = str(finished_at)[:16].replace("T", " ")
-        table.add_row("0 Triage", "Latest run", f"{run_id} ({finished})")
-        table.add_row("", "Entries scanned", f"{int(total_entries):,}")
-        table.add_row(
-            "",
-            "Unique size",
-            f"{_fmt_bytes(int(unique_bytes))} of {_fmt_bytes(int(total_bytes))}",
-        )
-        table.add_row("", "Duplicate savings", _fmt_bytes(int(dup_bytes)))
-    else:
-        table.add_row("0 Triage", "Latest run", "[yellow]not run yet[/yellow]")
-    table.add_section()
-
-    table.add_row("1 Archive", "Archive docs", f"{archive_docs:,}")
-    table.add_row("2 Tier", "Tier A (high signal)", f"{tier_counts['A']:,}")
-    table.add_row("", "Tier B (medium signal)", f"{tier_counts['B']:,}")
-    table.add_row("", "Tier C (archive only)", f"{tier_counts['C']:,}")
-    table.add_section()
-
-    table.add_row("3a Extract", "Claims extracted", f"{claims_count:,}")
-    failed_note = f", [red]{chunks_failed:,} failed[/red]" if chunks_failed else ""
-    table.add_row("", "Chunk checkpoints", f"{chunks_done:,} done{failed_note}")
-    table.add_section()
-
-    table.add_row("3b Context", "Context files", f"{generated_ctx:,}")
-    table.add_row("", "Manual files", f"{manual_ctx:,}")
-    if conflicts is None:
-        table.add_row("", "Unresolved conflicts", "[dim]not synthesized yet[/dim]")
-    elif conflicts:
-        table.add_row("", "Unresolved conflicts", f"[yellow]{conflicts:,}[/yellow]")
-    else:
-        table.add_row("", "Unresolved conflicts", "[green]0[/green]")
-    table.add_section()
-
-    exports_present = 0
-    for idx, name in enumerate(_EXPORT_FILENAMES):
-        export_path = paths.exports_dir / name
-        if export_path.is_file():
-            exports_present += 1
-            value = (
-                f"[green]{_fmt_bytes(export_path.stat().st_size)}[/green] "
-                f"({_fmt_mtime(export_path)})"
+    with _command_output("status", vault, log_only) as (out, session):
+        if not paths.config_path.is_file():
+            err = FileNotFoundError(
+                f"Vault not initialized at {paths.root}. "
+                "Run `ctxvault init` or `ctxvault run` first."
             )
+            _handle_common_error(err, command="status", session=session)
+            return
+
+        run_rows = _sqlite_rows(
+            paths.manifest_db_path,
+            """
+            SELECT run_id, finished_at, total_entries, total_bytes, unique_bytes, duplicate_bytes
+            FROM triage_runs
+            WHERE finished_at IS NOT NULL
+            ORDER BY rowid DESC
+            LIMIT 1
+            """,
+        )
+        tier_rows = _sqlite_rows(
+            paths.manifest_db_path,
+            "SELECT signal_tier, COUNT(*) FROM archive_docs GROUP BY signal_tier",
+        )
+        checkpoint_rows = _sqlite_rows(
+            paths.state_db_path,
+            "SELECT status, COUNT(*) FROM extraction_checkpoints GROUP BY status",
+        )
+
+        tier_counts: dict[str, int] = {"A": 0, "B": 0, "C": 0}
+        for tier_value, tier_count in tier_rows:
+            tier_counts[str(tier_value)] = tier_counts.get(str(tier_value), 0) + int(tier_count)
+        archive_docs = sum(tier_counts.values())
+
+        checkpoint_counts: dict[str, int] = {str(s): int(n) for s, n in checkpoint_rows}
+        chunks_done = checkpoint_counts.get("done", 0)
+        chunks_failed = checkpoint_counts.get("failed", 0)
+        claims_count = _count_nonblank_lines(paths.claims_path)
+        generated_ctx, manual_ctx = _count_context_files(paths)
+        conflicts = _count_conflicts(paths.review_dir / "conflicts.md")
+
+        table = Table(title="ctxvault Status")
+        table.add_column("Stage", style="bold")
+        table.add_column("Metric")
+        table.add_column("Value", justify="right")
+
+        if run_rows:
+            run_id, finished_at, total_entries, total_bytes, unique_bytes, dup_bytes = run_rows[0]
+            finished = str(finished_at)[:16].replace("T", " ")
+            table.add_row("0 Triage", "Latest run", f"{run_id} ({finished})")
+            table.add_row("", "Entries scanned", f"{int(total_entries):,}")
+            table.add_row(
+                "",
+                "Unique size",
+                f"{_fmt_bytes(int(unique_bytes))} of {_fmt_bytes(int(total_bytes))}",
+            )
+            table.add_row("", "Duplicate savings", _fmt_bytes(int(dup_bytes)))
         else:
-            value = "[yellow]missing[/yellow]"
-        table.add_row("4 Export" if idx == 0 else "", name, value)
+            table.add_row("0 Triage", "Latest run", "[yellow]not run yet[/yellow]")
+        table.add_section()
 
-    console.print(f"[bold]Vault:[/bold] {paths.root}", soft_wrap=True)
-    console.print(table)
+        table.add_row("1 Archive", "Archive docs", f"{archive_docs:,}")
+        table.add_row("2 Tier", "Tier A (high signal)", f"{tier_counts['A']:,}")
+        table.add_row("", "Tier B (medium signal)", f"{tier_counts['B']:,}")
+        table.add_row("", "Tier C (archive only)", f"{tier_counts['C']:,}")
+        table.add_section()
 
-    vault_arg = str(paths.root)
-    if not run_rows:
-        hint = f"ctxvault run <input_paths...> --vault {vault_arg}"
-    elif archive_docs == 0:
-        hint = f"ctxvault ingest --vault {vault_arg} && ctxvault tier --vault {vault_arg}"
-    elif claims_count == 0:
-        hint = f"ctxvault extract --vault {vault_arg}  (needs a local LLM server)"
-    elif generated_ctx == 0:
-        hint = f"ctxvault synthesize --vault {vault_arg}"
-    elif exports_present < len(_EXPORT_FILENAMES):
-        hint = f"ctxvault export --vault {vault_arg}"
-    else:
-        hint = f"review {paths.review_dir} and use {paths.exports_dir / 'CLAUDE.md'}"
-    console.print(f"\n[bold]Next step:[/bold] {hint}", soft_wrap=True)
+        table.add_row("3a Extract", "Claims extracted", f"{claims_count:,}")
+        failed_note = f", [red]{chunks_failed:,} failed[/red]" if chunks_failed else ""
+        table.add_row("", "Chunk checkpoints", f"{chunks_done:,} done{failed_note}")
+        table.add_section()
+
+        table.add_row("3b Context", "Context files", f"{generated_ctx:,}")
+        table.add_row("", "Manual files", f"{manual_ctx:,}")
+        if conflicts is None:
+            table.add_row("", "Unresolved conflicts", "[dim]not synthesized yet[/dim]")
+        elif conflicts:
+            table.add_row("", "Unresolved conflicts", f"[yellow]{conflicts:,}[/yellow]")
+        else:
+            table.add_row("", "Unresolved conflicts", "[green]0[/green]")
+        table.add_section()
+
+        exports_present = 0
+        for idx, name in enumerate(_EXPORT_FILENAMES):
+            export_path = paths.exports_dir / name
+            if export_path.is_file():
+                exports_present += 1
+                value = (
+                    f"[green]{_fmt_bytes(export_path.stat().st_size)}[/green] "
+                    f"({_fmt_mtime(export_path)})"
+                )
+            else:
+                value = "[yellow]missing[/yellow]"
+            table.add_row("4 Export" if idx == 0 else "", name, value)
+
+        out.print(f"[bold]Vault:[/bold] {paths.root}", soft_wrap=True)
+        out.print(table)
+
+        vault_arg = str(paths.root)
+        if not run_rows:
+            hint = f"ctxvault run <input_paths...> --vault {vault_arg}"
+        elif archive_docs == 0:
+            hint = f"ctxvault ingest --vault {vault_arg} && ctxvault tier --vault {vault_arg}"
+        elif claims_count == 0:
+            hint = f"ctxvault extract --vault {vault_arg}  (needs a local LLM server)"
+        elif generated_ctx == 0:
+            hint = f"ctxvault synthesize --vault {vault_arg}"
+        elif exports_present < len(_EXPORT_FILENAMES):
+            hint = f"ctxvault export --vault {vault_arg}"
+        else:
+            hint = f"review {paths.review_dir} and use {paths.exports_dir / 'CLAUDE.md'}"
+        out.print(f"\n[bold]Next step:[/bold] {hint}", soft_wrap=True)
+        if session is not None:
+            emit_safe_metrics(
+                "status",
+                ok=True,
+                metrics={
+                    "archive_docs": archive_docs,
+                    "tier_a": tier_counts["A"],
+                    "tier_b": tier_counts["B"],
+                    "tier_c": tier_counts["C"],
+                    "claims_count": claims_count,
+                    "chunks_done": chunks_done,
+                    "chunks_failed": chunks_failed,
+                    "context_files": generated_ctx,
+                    "manual_files": manual_ctx,
+                    "unresolved_conflicts": conflicts,
+                    "exports_present": exports_present,
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -831,8 +1053,8 @@ def status_cmd(
 # ---------------------------------------------------------------------------
 
 
-def _step(index: int, total: int, title: str) -> None:
-    console.print(f"\n[bold cyan][{index}/{total}][/bold cyan] [bold]{title}[/bold]")
+def _step(out: Console, index: int, total: int, title: str) -> None:
+    out.print(f"\n[bold cyan][{index}/{total}][/bold cyan] [bold]{title}[/bold]")
 
 
 @app.command("run")
@@ -885,167 +1107,203 @@ def run_cmd(
         str | None,
         typer.Option("--model", help="Override local model ID (or 'auto')."),
     ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option("--log-only", help="Log details to `.ctxvault/logs/` only; emit safe JSON."),
+    ] = False,
 ) -> None:
     """Guided one-command pipeline: init, triage, ingest, tier, extract, synthesize, export."""
-    parsed_tiers = _parse_tiers(tiers)
     paths = resolve_vault_paths(vault)
     total_steps = 3 if skip_llm else 6
 
-    created_vault = False
-    if not paths.config_path.is_file():
+    with _command_output("run", vault, log_only) as (out, session):
+        parsed_tiers = _parse_tiers(tiers, command="run", session=session)
+        progress_enabled = False if session is not None else None
+
+        created_vault = False
+        if not paths.config_path.is_file():
+            try:
+                init_vault(vault, use_git=not no_git, raw_mode=raw_mode or "hardlink")
+            except Exception as exc:
+                _handle_common_error(exc, command="run", session=session)
+                return
+            created_vault = True
+            out.print(f"[green]Initialized new vault:[/green] {paths.root}", soft_wrap=True)
+        else:
+            out.print(f"[bold]Using existing vault:[/bold] {paths.root}", soft_wrap=True)
+
+        # Stage 0: triage
+        _step(out, 1, total_steps, "Stage 0 triage (read-only hashing, dedupe, zip inspection)")
         try:
-            init_vault(vault, use_git=not no_git, raw_mode=raw_mode or "hardlink")
+            with create_progress_reporter("Triage", enabled=progress_enabled) as reporter:
+                triage_summary = run_triage(input_paths, vault, on_progress=reporter.callback)
+            manifest_db = ManifestDB(paths.manifest_db_path)
+            try:
+                _full_report, safe_report = write_triage_reports(
+                    manifest_db, vault, triage_summary
+                )
+            finally:
+                manifest_db.close()
         except Exception as exc:
-            _handle_common_error(exc)
+            _handle_common_error(exc, command="run", session=session)
             return
-        created_vault = True
-        console.print(f"[green]Initialized new vault:[/green] {paths.root}", soft_wrap=True)
-    else:
-        console.print(f"[bold]Using existing vault:[/bold] {paths.root}", soft_wrap=True)
+        out.print(
+            f"  {triage_summary.total_entries:,} entries, "
+            f"{_fmt_bytes(triage_summary.unique_bytes)} unique of "
+            f"{_fmt_bytes(triage_summary.total_bytes)} "
+            f"({triage_summary.duplicate_count:,} duplicates, "
+            f"{triage_summary.warning_count:,} warnings)"
+        )
+        out.print(f"  Redacted stats: {safe_report}", soft_wrap=True)
 
-    # Stage 0: triage
-    _step(1, total_steps, "Stage 0 triage (read-only hashing, dedupe, zip inspection)")
-    try:
-        with create_progress_reporter("Triage") as reporter:
-            triage_summary = run_triage(input_paths, vault, on_progress=reporter.callback)
-        manifest_db = ManifestDB(paths.manifest_db_path)
+        # Stage 1: ingest
+        _step(out, 2, total_steps, "Stage 1 ingest (normalize into 10_archive/)")
         try:
-            _full_report, safe_report = write_triage_reports(manifest_db, vault, triage_summary)
-        finally:
-            manifest_db.close()
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
-    console.print(
-        f"  {triage_summary.total_entries:,} entries, "
-        f"{_fmt_bytes(triage_summary.unique_bytes)} unique of "
-        f"{_fmt_bytes(triage_summary.total_bytes)} "
-        f"({triage_summary.duplicate_count:,} duplicates, "
-        f"{triage_summary.warning_count:,} warnings)"
-    )
-    console.print(f"  Redacted stats: {safe_report}", soft_wrap=True)
+            with create_progress_reporter("Ingest", enabled=progress_enabled) as reporter:
+                ingest_summary = run_ingest(
+                    vault,
+                    raw_mode=raw_mode,
+                    run_id=triage_summary.run_id,
+                    on_progress=reporter.callback,
+                )
+        except Exception as exc:
+            _handle_common_error(exc, command="run", session=session)
+            return
+        out.print(
+            f"  {ingest_summary.docs_written:,} archive docs written, "
+            f"{ingest_summary.superseded_count:,} superseded, {ingest_summary.errors:,} errors"
+        )
 
-    # Stage 1: ingest
-    _step(2, total_steps, "Stage 1 ingest (normalize into 10_archive/)")
-    try:
-        with create_progress_reporter("Ingest") as reporter:
-            ingest_summary = run_ingest(
-                vault,
-                raw_mode=raw_mode,
-                run_id=triage_summary.run_id,
-                on_progress=reporter.callback,
+        # Stage 2: tier
+        _step(out, 3, total_steps, "Stage 2 tier (deterministic signal tiers A/B/C)")
+        try:
+            with create_progress_reporter("Tier", enabled=progress_enabled) as reporter:
+                tier_summary = run_tier(
+                    vault, near_dedupe=near_dedupe, on_progress=reporter.callback
+                )
+        except Exception as exc:
+            _handle_common_error(exc, command="run", session=session)
+            return
+        out.print(
+            f"  Tier A: {tier_summary.tier_counts['A']:,}  "
+            f"Tier B: {tier_summary.tier_counts['B']:,}  "
+            f"Tier C: {tier_summary.tier_counts['C']:,}"
+        )
+        if tier_summary.near_duplicate_report is not None:
+            out.print(
+                f"  Near-duplicates ({tier_summary.near_duplicate_pairs:,} pairs): "
+                f"{tier_summary.near_duplicate_report}",
+                soft_wrap=True,
             )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
-    console.print(
-        f"  {ingest_summary.docs_written:,} archive docs written, "
-        f"{ingest_summary.superseded_count:,} superseded, {ingest_summary.errors:,} errors"
-    )
 
-    # Stage 2: tier
-    _step(3, total_steps, "Stage 2 tier (deterministic signal tiers A/B/C)")
-    try:
-        with create_progress_reporter("Tier") as reporter:
-            tier_summary = run_tier(
-                vault, near_dedupe=near_dedupe, on_progress=reporter.callback
+        if skip_llm:
+            out.print("\n[green]CPU-only stages complete (--skip-llm).[/green]")
+            out.print("[bold]Next steps:[/bold]")
+            out.print(
+                f"  1. Check your local LLM server: ctxvault doctor --vault {paths.root}",
+                soft_wrap=True,
             )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
-    console.print(
-        f"  Tier A: {tier_summary.tier_counts['A']:,}  "
-        f"Tier B: {tier_summary.tier_counts['B']:,}  "
-        f"Tier C: {tier_summary.tier_counts['C']:,}"
-    )
-    if tier_summary.near_duplicate_report is not None:
-        console.print(
-            f"  Near-duplicates ({tier_summary.near_duplicate_pairs:,} pairs): "
-            f"{tier_summary.near_duplicate_report}",
-            soft_wrap=True,
+            out.print(
+                "  2. Re-run without --skip-llm (completed stages are idempotent), or run "
+                f"`ctxvault extract --vault {paths.root}`",
+                soft_wrap=True,
+            )
+            out.print(f"  3. Dashboard: ctxvault status --vault {paths.root}", soft_wrap=True)
+            if session is not None:
+                emit_safe_metrics(
+                    "run",
+                    ok=True,
+                    metrics={
+                        "skip_llm": True,
+                        "total_entries": triage_summary.total_entries,
+                        "docs_written": ingest_summary.docs_written,
+                        "tier_a": tier_summary.tier_counts["A"],
+                        "tier_b": tier_summary.tier_counts["B"],
+                        "tier_c": tier_summary.tier_counts["C"],
+                    },
+                )
+            return
+
+        # Stage 3a: extract
+        _step(out, 4, total_steps, "Stage 3a extract (local loopback LLM, checkpointed)")
+        try:
+            with create_progress_reporter("Extract", enabled=progress_enabled) as reporter:
+                extract_summary = run_extract(
+                    vault,
+                    tiers=parsed_tiers,
+                    limit=limit,
+                    base_url=base_url,
+                    model=model,
+                    on_progress=reporter.callback,
+                )
+        except Exception as exc:
+            if isinstance(exc, LlmClientError) and session is None:
+                out.print(
+                    "[yellow]Hint:[/yellow] start your local OpenAI-compatible server "
+                    "(verify with `ctxvault doctor`) or re-run with --skip-llm."
+                )
+            _handle_common_error(exc, command="run", session=session)
+            return
+        out.print(
+            f"  Model {extract_summary.model_id}: {extract_summary.docs_selected:,} docs, "
+            f"{extract_summary.chunks_processed:,} chunks processed "
+            f"({extract_summary.chunks_skipped:,} cached, "
+            f"{extract_summary.chunks_failed:,} failed), "
+            f"{extract_summary.claims_extracted:,} new claims"
         )
 
-    if skip_llm:
-        console.print("\n[green]CPU-only stages complete (--skip-llm).[/green]")
-        console.print("[bold]Next steps:[/bold]")
-        console.print(
-            f"  1. Check your local LLM server: ctxvault doctor --vault {paths.root}",
-            soft_wrap=True,
-        )
-        console.print(
-            "  2. Re-run without --skip-llm (completed stages are idempotent), or run "
-            f"`ctxvault extract --vault {paths.root}`",
-            soft_wrap=True,
-        )
-        console.print(f"  3. Dashboard: ctxvault status --vault {paths.root}", soft_wrap=True)
-        return
-
-    # Stage 3a: extract
-    _step(4, total_steps, "Stage 3a extract (local loopback LLM, checkpointed)")
-    try:
-        with create_progress_reporter("Extract") as reporter:
-            extract_summary = run_extract(
+        # Stage 3b: synthesize
+        _step(out, 5, total_steps, "Stage 3b synthesize (20_context/ + 90_review/)")
+        try:
+            synth_summary = run_synthesize(
                 vault,
-                tiers=parsed_tiers,
-                limit=limit,
+                allow_dirty=allow_dirty or created_vault,
+                use_llm=not no_synth_llm,
                 base_url=base_url,
                 model=model,
-                on_progress=reporter.callback,
             )
-    except Exception as exc:
-        if isinstance(exc, LlmClientError):
-            console.print(
-                "[yellow]Hint:[/yellow] start your local OpenAI-compatible server "
-                "(verify with `ctxvault doctor`) or re-run with --skip-llm."
-            )
-        _handle_common_error(exc)
-        return
-    console.print(
-        f"  Model {extract_summary.model_id}: {extract_summary.docs_selected:,} docs, "
-        f"{extract_summary.chunks_processed:,} chunks processed "
-        f"({extract_summary.chunks_skipped:,} cached, {extract_summary.chunks_failed:,} failed), "
-        f"{extract_summary.claims_extracted:,} new claims"
-    )
-
-    # Stage 3b: synthesize. A vault created by this very command has no human edits in
-    # `20_context/` to protect, so the Git-clean guard is only enforced on pre-existing vaults.
-    _step(5, total_steps, "Stage 3b synthesize (20_context/ + 90_review/)")
-    try:
-        synth_summary = run_synthesize(
-            vault,
-            allow_dirty=allow_dirty or created_vault,
-            use_llm=not no_synth_llm,
-            base_url=base_url,
-            model=model,
-        )
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
-    console.print(
-        f"  {synth_summary.claims_included:,} of {synth_summary.claims_total:,} claims included, "
-        f"{synth_summary.files_updated:,} context files updated, "
-        f"{synth_summary.unresolved_conflicts:,} unresolved conflicts"
-    )
-
-    # Stage 4: export
-    _step(6, total_steps, "Stage 4 export (30_exports/)")
-    try:
-        export_results = run_export(vault, fmt="all")
-    except Exception as exc:
-        _handle_common_error(exc)
-        return
-    for res in export_results:
-        console.print(
-            f"  {res.output_path.name}: {res.bytes_written:,} / {res.budget_bytes:,} bytes, "
-            f"{res.included_count:,} included, {res.overflow_count:,} overflow"
+        except Exception as exc:
+            _handle_common_error(exc, command="run", session=session)
+            return
+        out.print(
+            f"  {synth_summary.claims_included:,} of {synth_summary.claims_total:,} "
+            f"claims included, "
+            f"{synth_summary.files_updated:,} context files updated, "
+            f"{synth_summary.unresolved_conflicts:,} unresolved conflicts"
         )
 
-    console.print("\n[green]Pipeline complete.[/green]")
-    console.print("[bold]Next steps:[/bold]")
-    console.print(
-        f"  1. Use your compiled context: {paths.exports_dir / 'CLAUDE.md'}", soft_wrap=True
-    )
-    console.print(
-        f"  2. Resolve conflicts / review dispositions in: {paths.review_dir}", soft_wrap=True
-    )
-    console.print(f"  3. Dashboard: ctxvault status --vault {paths.root}", soft_wrap=True)
+        # Stage 4: export
+        _step(out, 6, total_steps, "Stage 4 export (30_exports/)")
+        try:
+            export_results = run_export(vault, fmt="all")
+        except Exception as exc:
+            _handle_common_error(exc, command="run", session=session)
+            return
+        for res in export_results:
+            out.print(
+                f"  {res.output_path.name}: {res.bytes_written:,} / {res.budget_bytes:,} bytes, "
+                f"{res.included_count:,} included, {res.overflow_count:,} overflow"
+            )
+
+        out.print("\n[green]Pipeline complete.[/green]")
+        out.print("[bold]Next steps:[/bold]")
+        out.print(
+            f"  1. Use your compiled context: {paths.exports_dir / 'CLAUDE.md'}", soft_wrap=True
+        )
+        out.print(
+            f"  2. Resolve conflicts / review dispositions in: {paths.review_dir}", soft_wrap=True
+        )
+        out.print(f"  3. Dashboard: ctxvault status --vault {paths.root}", soft_wrap=True)
+        if session is not None:
+            emit_safe_metrics(
+                "run",
+                ok=True,
+                metrics={
+                    "skip_llm": False,
+                    "total_entries": triage_summary.total_entries,
+                    "docs_written": ingest_summary.docs_written,
+                    "claims_extracted": extract_summary.claims_extracted,
+                    "unresolved_conflicts": synth_summary.unresolved_conflicts,
+                    "exports_written": len(export_results),
+                },
+            )
