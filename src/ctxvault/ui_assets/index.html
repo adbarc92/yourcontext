@@ -1,0 +1,1302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="ctxvault-token" content="{{CTXVAULT_TOKEN}}">
+<title>ctxvault - Organize your AI context</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #faf6f0;
+    --card: #ffffff;
+    --ink: #2b2420;
+    --muted: #6f645b;
+    --line: #eadfd3;
+    --accent: #c8602f;
+    --accent-dark: #a34a1f;
+    --accent-soft: #fbeadf;
+    --green: #2e7d4f;
+    --green-soft: #e3f4e8;
+    --warn-bg: #fff6d8;
+    --warn-line: #e6b93f;
+    --warn-ink: #6b4e00;
+    --err-bg: #fde8e6;
+    --err-ink: #9b2c1f;
+    --radius: 16px;
+    --shadow: 0 1px 2px rgba(60, 40, 20, 0.06), 0 6px 20px rgba(60, 40, 20, 0.06);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
+      Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.55;
+  }
+  code, pre, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  code {
+    background: #f3ece4;
+    border-radius: 6px;
+    padding: 0.05em 0.35em;
+    font-size: 0.92em;
+  }
+  a { color: var(--accent-dark); }
+  [hidden] { display: none !important; }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 28px 20px 8px;
+  }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .logo {
+    width: 52px; height: 52px; border-radius: 14px;
+    display: grid; place-items: center;
+    background: linear-gradient(135deg, #e9874f, #c8602f);
+    color: #fff; font-size: 26px; box-shadow: var(--shadow);
+  }
+  .brand h1 { margin: 0; font-size: 1.6rem; letter-spacing: -0.01em; }
+  .brand p { margin: 0; color: var(--muted); }
+  .badge-local {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--green-soft); color: var(--green);
+    border: 1px solid #bfe2cb; border-radius: 999px;
+    padding: 8px 16px 8px 12px;
+  }
+  .badge-local strong { display: block; font-size: 0.95rem; }
+  .badge-local small { display: block; color: #3f6f52; font-size: 0.8rem; }
+  .badge-dot {
+    width: 12px; height: 12px; border-radius: 50%; background: var(--green);
+    box-shadow: 0 0 0 4px rgba(46, 125, 79, 0.18); flex: none;
+  }
+
+  main { max-width: 960px; margin: 0 auto; padding: 8px 20px 40px; }
+
+  /* Steps */
+  .step {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 24px;
+    margin: 20px 0;
+  }
+  .step-head { display: flex; gap: 16px; align-items: flex-start; margin-bottom: 16px; }
+  .step-num {
+    flex: none; width: 40px; height: 40px; border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--accent-soft); color: var(--accent-dark);
+    font-weight: 700; font-size: 1.15rem;
+  }
+  .step-head h2 { margin: 2px 0 2px; font-size: 1.3rem; }
+  .step-head p { margin: 0; color: var(--muted); }
+  .optional-tag {
+    font-size: 0.75rem; font-weight: 600; color: var(--muted);
+    background: #f3ece4; border-radius: 999px; padding: 2px 8px; margin-left: 6px;
+    vertical-align: middle;
+  }
+
+  /* Callouts */
+  .callout {
+    border-radius: 12px; padding: 12px 16px; margin: 12px 0;
+    border: 1px solid var(--line); background: #fdfaf6;
+  }
+  .callout-tip { background: var(--accent-soft); border-color: #f1cdb6; }
+  .callout-warn { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn-ink); }
+  .callout-error { background: var(--err-bg); border-color: #f2b8b0; color: var(--err-ink); }
+  .callout-ok { background: var(--green-soft); border-color: #bfe2cb; color: #245f3d; }
+
+  /* Tabs */
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tab {
+    border: 1px solid var(--line); background: #fff; color: var(--ink);
+    border-radius: 999px; padding: 8px 16px; font: inherit; font-weight: 600;
+    cursor: pointer;
+  }
+  .tab:hover { border-color: var(--accent); }
+  .tab[aria-selected="true"] {
+    background: var(--accent); border-color: var(--accent); color: #fff;
+  }
+  .tab .tab-missing { opacity: 0.6; font-weight: 400; }
+
+  .guide-panel {
+    margin-top: 14px; border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px 20px; background: #fffdfa;
+  }
+  .guide-panel h3 { margin: 0 0 6px; }
+  .guide-panel ol { padding-left: 22px; margin: 10px 0; }
+  .guide-panel li { margin: 6px 0; }
+  .guide-meta { color: var(--muted); margin: 8px 0; }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    border: 1px solid var(--line); background: #fff; color: var(--ink);
+    border-radius: 12px; padding: 10px 18px; font: inherit; font-weight: 600;
+    cursor: pointer; text-decoration: none; white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-accent { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-accent:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
+  .btn-big { font-size: 1.15rem; padding: 16px 32px; border-radius: 14px; }
+  .btn-link {
+    background: none; border: none; padding: 0; color: var(--accent-dark);
+    font: inherit; text-decoration: underline; cursor: pointer;
+  }
+  .btn:focus-visible, .tab:focus-visible, .btn-link:focus-visible, input:focus-visible,
+  select:focus-visible, summary:focus-visible {
+    outline: 3px solid rgba(200, 96, 47, 0.35); outline-offset: 2px;
+  }
+
+  /* Fields */
+  .field { margin: 18px 0; }
+  .field-label { display: block; font-weight: 700; font-size: 1.05rem; }
+  .field-help { color: var(--muted); margin: 2px 0 8px; }
+  .field-row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .field-row input[type="text"] {
+    flex: 1 1 320px; min-width: 0;
+    border: 1px solid var(--line); border-radius: 12px;
+    padding: 12px 14px; font: inherit; background: #fffdfa; color: var(--ink);
+  }
+  .field-row .btn { font-size: 1.02rem; padding: 12px 22px; }
+  .field-status { margin-top: 6px; font-size: 0.95rem; color: var(--muted); min-height: 1.4em; }
+  .field-status.ok { color: var(--green); }
+  .field-status.bad { color: var(--err-ink); }
+  .file-list { margin: 8px 0 0; padding-left: 20px; color: var(--muted); font-size: 0.92rem; }
+
+  /* AI choice */
+  .choice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  .choice {
+    display: block; border: 2px solid var(--line); border-radius: 14px;
+    padding: 16px 18px; cursor: pointer; background: #fffdfa;
+  }
+  .choice:hover { border-color: #e6b399; }
+  .choice.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .choice input { margin-right: 8px; accent-color: var(--accent); }
+  .choice strong { font-size: 1.05rem; }
+  .choice p { margin: 6px 0 0; color: var(--muted); }
+  .scan-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+  .runner-list { display: grid; gap: 10px; margin-top: 12px; }
+  .runner {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;
+    background: #fff;
+  }
+  .runner.selected { border-color: var(--green); background: var(--green-soft); }
+  .runner-name { font-weight: 700; }
+  .runner-url { color: var(--muted); font-size: 0.88rem; }
+  .runner select, .advanced select, .advanced input[type="number"] {
+    font: inherit; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line);
+    background: #fff; color: var(--ink);
+  }
+
+  details.advanced {
+    margin-top: 18px; border-top: 1px dashed var(--line); padding-top: 12px;
+  }
+  details.advanced summary { cursor: pointer; font-weight: 600; color: var(--muted); }
+  .adv-grid { display: grid; gap: 14px; margin-top: 12px; }
+  .adv-grid label { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; }
+  .adv-grid .muted { display: block; }
+
+  /* Run + progress */
+  .run-area { text-align: center; padding: 6px 0 4px; }
+  .run-hint { color: var(--muted); margin: 10px 0 0; }
+  .progress-box { margin-top: 20px; }
+  .progress-head { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; }
+  .bar {
+    height: 14px; border-radius: 999px; background: #f1e7dc; overflow: hidden; margin: 8px 0;
+  }
+  .bar-fill {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, #e9874f, #c8602f);
+    border-radius: 999px; transition: width 0.35s ease;
+  }
+  .muted { color: var(--muted); }
+  .stage-list { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 6px; }
+  .stage-list li { display: flex; gap: 10px; align-items: center; color: var(--muted); }
+  .stage-icon {
+    width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+    font-size: 0.8rem; border: 2px solid var(--line); flex: none; background: #fff;
+  }
+  .stage-list li.done { color: var(--ink); }
+  .stage-list li.done .stage-icon { background: var(--green); border-color: var(--green); color: #fff; }
+  .stage-list li.active { color: var(--ink); font-weight: 600; }
+  .stage-list li.active .stage-icon { border-color: var(--accent); }
+  .stage-list li.active .stage-icon::after {
+    content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+    animation: pulse 1s ease-in-out infinite alternate;
+  }
+  .stage-list li.failed .stage-icon { background: var(--err-ink); border-color: var(--err-ink); color: #fff; }
+  @keyframes pulse { from { opacity: 0.3; } to { opacity: 1; } }
+
+  .result-box { margin-top: 22px; }
+  .result-title { font-size: 1.25rem; font-weight: 700; margin: 0 0 4px; }
+  .summary-list { list-style: none; padding: 0; margin: 12px 0; display: grid; gap: 8px; }
+  .summary-list li {
+    background: #fffdfa; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px;
+  }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+
+  .preview { margin-top: 18px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .preview-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    flex-wrap: wrap; padding: 12px; background: #fdf7f0; border-bottom: 1px solid var(--line);
+  }
+  .preview pre {
+    margin: 0; padding: 16px; max-height: 460px; overflow: auto; white-space: pre-wrap;
+    word-break: break-word; background: #fff; font-size: 0.9rem; line-height: 1.5;
+  }
+  .preview-empty { padding: 18px; color: var(--muted); }
+
+  footer { text-align: center; color: var(--muted); font-size: 0.9rem; padding: 0 20px 32px; }
+
+  @media (max-width: 600px) {
+    .step { padding: 18px; }
+    .badge-local { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">&#128450;</div>
+    <div>
+      <h1>ctxvault</h1>
+      <p>Turn your AI chat history into organized, private context.</p>
+    </div>
+  </div>
+  <div class="badge-local" role="note"
+       title="This app runs only on 127.0.0.1 (your own computer). Nothing is uploaded.">
+    <span class="badge-dot" aria-hidden="true"></span>
+    <div>
+      <strong>&#128274; 100% Local &amp; Private</strong>
+      <small>127.0.0.1 only &mdash; nothing leaves your device.</small>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div id="tokenError" class="callout callout-error" role="alert" hidden>
+    This page needs to be opened by running <code>ctxvault ui</code> in a terminal.
+  </div>
+
+  <!-- Step 1 -->
+  <section class="step" aria-labelledby="step1Title">
+    <div class="step-head">
+      <span class="step-num" aria-hidden="true">1</span>
+      <div>
+        <h2 id="step1Title">Download Your AI Exports</h2>
+        <p>Pick each AI service you use and follow the steps to download your history.</p>
+      </div>
+    </div>
+    <div class="callout callout-tip">
+      <strong>&#128230; Tip:</strong> Drop all .zip files into one folder (for example
+      <code id="exportsFolderName">AI-Exports</code>). No need to unzip anything.
+    </div>
+    <div class="tabs" role="tablist" id="guideTabs" aria-label="AI providers"></div>
+    <div class="guide-panel" id="guidePanel" role="tabpanel">
+      <p class="muted">Loading export guides&hellip;</p>
+    </div>
+  </section>
+
+  <!-- Step 2 -->
+  <section class="step" aria-labelledby="step2Title">
+    <div class="step-head">
+      <span class="step-num" aria-hidden="true">2</span>
+      <div>
+        <h2 id="step2Title">Choose Your Folders</h2>
+        <p>Tell ctxvault where your downloads are and where to keep your organized vault.</p>
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="exportsPath">Exports Folder</label>
+      <p class="field-help">The folder holding your downloaded .zip files. It is only read, never changed.</p>
+      <div class="field-row">
+        <input type="text" id="exportsPath" autocomplete="off" spellcheck="false"
+               placeholder="e.g. C:\Users\you\AI-Exports">
+        <button type="button" class="btn btn-accent" id="exportsBrowse">&#128193; Browse&hellip;</button>
+      </div>
+      <div class="field-status" id="exportsStatus" aria-live="polite"></div>
+      <div id="pickedFilesBox" hidden>
+        <div class="muted">
+          Using <strong id="pickedFilesCount">0</strong> selected file(s)
+          (<button type="button" class="btn-link" id="clearPickedFiles">use a folder instead</button>):
+        </div>
+        <ul class="file-list" id="pickedFilesList"></ul>
+      </div>
+      <p class="muted" style="margin: 6px 0 0;">
+        <button type="button" class="btn-link" id="pickFilesBtn">Or choose individual files&hellip;</button>
+      </p>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="vaultPath">Organized Vault Folder</label>
+      <p class="field-help">Where your private, organized vault will live. We'll create it if it doesn't exist.</p>
+      <div class="field-row">
+        <input type="text" id="vaultPath" autocomplete="off" spellcheck="false"
+               placeholder="e.g. C:\Users\you\ctxvault-vault">
+        <button type="button" class="btn btn-accent" id="vaultBrowse">&#128193; Browse&hellip;</button>
+      </div>
+      <div class="field-status" id="vaultStatus" aria-live="polite"></div>
+      <div class="callout callout-warn" id="vaultWarning" role="alert" hidden></div>
+    </div>
+  </section>
+
+  <!-- Step 3 -->
+  <section class="step" aria-labelledby="step3Title">
+    <div class="step-head">
+      <span class="step-num" aria-hidden="true">3</span>
+      <div>
+        <h2 id="step3Title">Local AI Setup <span class="optional-tag">Optional</span></h2>
+        <p>Local AI turns your history into ready-to-use CLAUDE.md and AGENTS.md files.
+          It runs on this computer only. No AI? No problem &mdash; you can still organize everything.</p>
+      </div>
+    </div>
+
+    <div class="choice-grid" role="radiogroup" aria-label="How should ctxvault work?">
+      <label class="choice selected" id="choiceArchive">
+        <input type="radio" name="aiMode" value="archive" checked>
+        <strong>Organize &amp; Archive Only (No Local AI Needed)</strong>
+        <p>Finds, de-duplicates, and neatly archives all your conversations. Fast, and you can add Local AI later.</p>
+      </label>
+      <label class="choice" id="choiceAi">
+        <input type="radio" name="aiMode" value="ai">
+        <strong>Use Local AI</strong>
+        <p>Also builds CLAUDE.md, AGENTS.md, and a context bundle using LM Studio, Ollama, or llama-server.</p>
+      </label>
+    </div>
+
+    <div class="scan-row">
+      <button type="button" class="btn" id="scanBtn">&#128269; Scan for Local AI</button>
+      <span class="muted" id="scanStatus" aria-live="polite"></span>
+    </div>
+    <div class="runner-list" id="runnerList"></div>
+
+    <details class="advanced">
+      <summary>Advanced options</summary>
+      <div class="adv-grid">
+        <div>
+          <strong>Which conversations should Local AI read?</strong>
+          <span class="muted">Tier A = most useful, B = useful, C = everything else (slow).</span>
+          <label><input type="checkbox" class="tier-box" value="A" checked> Tier A</label>
+          <label><input type="checkbox" class="tier-box" value="B" checked> Tier B</label>
+          <label><input type="checkbox" class="tier-box" value="C"> Tier C</label>
+        </div>
+        <div>
+          <label for="limitInput"><strong>Only read the first</strong></label>
+          <input type="number" id="limitInput" min="1" step="1" placeholder="all"> conversations
+          <span class="muted">Handy for a quick test run.</span>
+        </div>
+        <div>
+          <label><input type="checkbox" id="polishBox" checked>
+            <strong>Polish context notes with Local AI</strong></label>
+          <span class="muted">Turn off for plain, deterministic notes.</span>
+        </div>
+        <div>
+          <label for="rawModeSelect"><strong>Keep original files by</strong></label>
+          <select id="rawModeSelect">
+            <option value="">Vault setting (default: hard links, saves space)</option>
+            <option value="hardlink">Hard links (saves disk space)</option>
+            <option value="copy">Full copies (safest, uses more space)</option>
+            <option value="reference">Referencing originals only (no copies)</option>
+          </select>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <!-- Step 4 -->
+  <section class="step" aria-labelledby="step4Title">
+    <div class="step-head">
+      <span class="step-num" aria-hidden="true">4</span>
+      <div>
+        <h2 id="step4Title">Organize My Context</h2>
+        <p>Everything happens on this computer. You can keep using it while ctxvault works.</p>
+      </div>
+    </div>
+
+    <div class="run-area">
+      <button type="button" class="btn btn-accent btn-big" id="runBtn">&#10024; Organize My Context</button>
+      <p class="run-hint" id="runHint"></p>
+    </div>
+    <div class="callout callout-error" id="formError" role="alert" hidden></div>
+
+    <div class="progress-box" id="progressBox" hidden>
+      <div class="progress-head">
+        <span id="stageLabel">Starting&hellip;</span>
+        <span id="progressPct">0%</span>
+      </div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar">
+        <div class="bar-fill" id="barFill"></div>
+      </div>
+      <div class="muted" id="progressDetail" aria-live="polite"></div>
+      <ol class="stage-list" id="stageList"></ol>
+    </div>
+
+    <div class="result-box" id="resultBox" hidden>
+      <p class="result-title" id="resultTitle"></p>
+      <div class="muted mono" id="resultVault"></div>
+      <ul class="summary-list" id="summaryList"></ul>
+      <div class="actions">
+        <button type="button" class="btn btn-accent" id="openVaultBtn">&#128194; Open Vault Folder</button>
+      </div>
+      <div class="callout" id="openVaultNote" hidden></div>
+
+      <div class="preview">
+        <div class="preview-head">
+          <div class="tabs" role="tablist" id="previewTabs" aria-label="Exported files"></div>
+          <button type="button" class="btn" id="copyBtn" disabled>&#128203; Copy</button>
+        </div>
+        <pre id="previewContent" hidden></pre>
+        <div class="preview-empty" id="previewEmpty">Choose a file above to preview it.</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  ctxvault runs entirely on your computer. To stop it, close this tab and press Ctrl+C in the terminal.
+</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  var tokenMeta = document.querySelector('meta[name="ctxvault-token"]');
+  var TOKEN = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
+  var PREVIEW_FILES = ["CLAUDE.md", "AGENTS.md", "context-bundle.md"];
+  var TAB_NAMES = {
+    claude: "Claude",
+    chatgpt: "ChatGPT",
+    gemini: "Google Gemini",
+    claude_code: "Claude Code",
+    local_docs: "Local Docs"
+  };
+  var TAB_ICONS = {
+    claude: "\uD83D\uDFE0",
+    chatgpt: "\uD83D\uDCAC",
+    gemini: "\u2728",
+    claude_code: "\uD83D\uDCBB",
+    local_docs: "\uD83D\uDCC4"
+  };
+
+  var state = {
+    guides: [],
+    pickedFiles: [],
+    runners: [],
+    selectedRunner: null,
+    selectedModel: null,
+    vaultTouched: false,
+    polling: null,
+    pollBusy: false,
+    lastVault: null,
+    exportsStatus: {},
+    activePreview: null,
+    previewText: ""
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) { node.removeChild(node.firstChild); }
+  }
+
+  function fmtNum(value) {
+    var n = Number(value || 0);
+    return isFinite(n) ? n.toLocaleString() : "0";
+  }
+
+  function fmtBytes(value) {
+    var n = Number(value || 0);
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    var i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+    return (i === 0 ? String(Math.round(n)) : n.toFixed(1)) + " " + units[i];
+  }
+
+  // Render guide text with **bold** and `code` safely (never via innerHTML).
+  function appendRich(parent, text) {
+    var re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    var last = 0;
+    var match;
+    text = String(text || "");
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > last) {
+        parent.appendChild(document.createTextNode(text.slice(last, match.index)));
+      }
+      var token = match[0];
+      if (token.charAt(0) === "*") {
+        parent.appendChild(el("strong", null, token.slice(2, -2)));
+      } else {
+        parent.appendChild(el("code", null, token.slice(1, -1)));
+      }
+      last = match.index + token.length;
+    }
+    if (last < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(last)));
+    }
+    return parent;
+  }
+
+  function api(path, options) {
+    options = options || {};
+    var init = {
+      method: options.method || "GET",
+      headers: { "X-CtxVault-Token": TOKEN },
+      cache: "no-store",
+      credentials: "same-origin",
+      redirect: "error"
+    };
+    if (options.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.text().then(function (raw) {
+        var data = {};
+        try { data = raw ? JSON.parse(raw) : {}; } catch (e) { data = {}; }
+        if (!res.ok) {
+          var err = new Error(data.error || ("Something went wrong (HTTP " + res.status + ")."));
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
+    }, function () {
+      throw new Error("Can't reach ctxvault. Is it still running in your terminal?");
+    });
+  }
+
+  function debounce(fn, wait) {
+    var timer = null;
+    return function () {
+      if (timer) { clearTimeout(timer); }
+      timer = setTimeout(fn, wait);
+    };
+  }
+
+  function showFormError(message) {
+    var box = $("formError");
+    if (!message) { box.hidden = true; box.textContent = ""; return; }
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  function setStatus(id, message, kind) {
+    var node = $(id);
+    node.textContent = message || "";
+    node.className = "field-status" + (kind ? " " + kind : "");
+  }
+
+  // ---------------------------------------------------------------- Step 1: guides
+
+  function renderGuide(guide) {
+    var panel = $("guidePanel");
+    clear(panel);
+    panel.setAttribute("aria-label", guide.name);
+    panel.appendChild(el("h3", null, guide.name));
+    if (guide.export_url && /^https:\/\//i.test(guide.export_url)) {
+      var link = el("a", "btn btn-accent", "Open the " + (TAB_NAMES[guide.id] || guide.name) +
+        " export page \u2197");
+      link.href = guide.export_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      var linkWrap = el("p");
+      linkWrap.appendChild(link);
+      panel.appendChild(linkWrap);
+    }
+    var list = el("ol");
+    (guide.steps || []).forEach(function (step) {
+      list.appendChild(appendRich(el("li"), step));
+    });
+    panel.appendChild(list);
+    var meta = el("p", "guide-meta");
+    meta.appendChild(el("strong", null, "What you'll get: "));
+    appendRich(meta, guide.output_hint);
+    panel.appendChild(meta);
+    var tip = el("div", "callout callout-tip");
+    tip.appendChild(el("strong", null, "Tip: "));
+    appendRich(tip, guide.tip);
+    panel.appendChild(tip);
+  }
+
+  function selectGuide(id) {
+    var tabs = $("guideTabs").querySelectorAll(".tab");
+    Array.prototype.forEach.call(tabs, function (tab) {
+      var on = tab.getAttribute("data-id") === id;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+    });
+    for (var i = 0; i < state.guides.length; i += 1) {
+      if (state.guides[i].id === id) { renderGuide(state.guides[i]); }
+    }
+  }
+
+  function loadGuides() {
+    return api("/api/guides").then(function (data) {
+      state.guides = data.guides || [];
+      if (data.exports_folder_name) {
+        $("exportsFolderName").textContent = data.exports_folder_name;
+      }
+      var tabs = $("guideTabs");
+      clear(tabs);
+      state.guides.forEach(function (guide) {
+        var tab = el("button", "tab", (TAB_ICONS[guide.id] ? TAB_ICONS[guide.id] + " " : "") +
+          (TAB_NAMES[guide.id] || guide.name));
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("data-id", guide.id);
+        tab.addEventListener("click", function () { selectGuide(guide.id); });
+        tabs.appendChild(tab);
+      });
+      if (state.guides.length) { selectGuide(state.guides[0].id); }
+    }).catch(function (err) {
+      var panel = $("guidePanel");
+      clear(panel);
+      panel.appendChild(el("p", "muted", "Couldn't load the export guides: " + err.message));
+    });
+  }
+
+  // ---------------------------------------------------------------- Step 2: folders
+
+  function renderPickedFiles() {
+    var box = $("pickedFilesBox");
+    var list = $("pickedFilesList");
+    clear(list);
+    if (!state.pickedFiles.length) {
+      box.hidden = true;
+      $("exportsPath").disabled = false;
+      return;
+    }
+    $("pickedFilesCount").textContent = String(state.pickedFiles.length);
+    state.pickedFiles.slice(0, 12).forEach(function (p) { list.appendChild(el("li", "mono", p)); });
+    if (state.pickedFiles.length > 12) {
+      list.appendChild(el("li", null, "\u2026and " + (state.pickedFiles.length - 12) + " more"));
+    }
+    box.hidden = false;
+    $("exportsPath").disabled = true;
+    setStatus("exportsStatus", "", "");
+  }
+
+  function checkExports() {
+    if (state.pickedFiles.length) { return Promise.resolve(); }
+    var path = $("exportsPath").value.trim();
+    if (!path) {
+      setStatus("exportsStatus", "", "");
+      return Promise.resolve();
+    }
+    return api("/api/check-path", { method: "POST", body: { path: path, kind: "source" } })
+      .then(function (data) {
+        if ($("exportsPath").value.trim() !== path) { return; }
+        if (!data.exists) {
+          setStatus("exportsStatus", "\u2717 We can't find this folder. Check the spelling or use Browse.", "bad");
+        } else if (data.is_dir) {
+          setStatus("exportsStatus", "\u2713 Folder found.", "ok");
+        } else {
+          setStatus("exportsStatus", "\u2713 File found (ctxvault will read just this file).", "ok");
+        }
+      })
+      .catch(function (err) { setStatus("exportsStatus", err.message, "bad"); });
+  }
+
+  function checkVault() {
+    var path = $("vaultPath").value.trim();
+    var warn = $("vaultWarning");
+    if (!path) {
+      setStatus("vaultStatus", "", "");
+      warn.hidden = true;
+      return Promise.resolve();
+    }
+    return api("/api/check-path", { method: "POST", body: { path: path, kind: "vault" } })
+      .then(function (data) {
+        if ($("vaultPath").value.trim() !== path) { return; }
+        showVaultWarning(data.cloud_warning);
+        if (data.exists && !data.is_dir) {
+          setStatus("vaultStatus", "\u2717 This is a file, not a folder. Please choose a folder.", "bad");
+        } else if (data.vault_initialized) {
+          setStatus("vaultStatus", "\u2713 Existing vault found. New exports will be added to it.", "ok");
+        } else if (data.exists) {
+          setStatus("vaultStatus", "\u2713 Folder found. ctxvault will set up your vault inside it.", "ok");
+        } else {
+          setStatus("vaultStatus", "\u2713 New folder. We'll create it for you.", "ok");
+        }
+      })
+      .catch(function (err) { setStatus("vaultStatus", err.message, "bad"); });
+  }
+
+  function showVaultWarning(message) {
+    var warn = $("vaultWarning");
+    clear(warn);
+    if (!message) { warn.hidden = true; return; }
+    warn.appendChild(el("strong", null, "\u26A0\uFE0F Cloud-synced folder. "));
+    warn.appendChild(document.createTextNode(message));
+    warn.hidden = false;
+  }
+
+  function browse(mode, kind, title) {
+    return api("/api/browse", { method: "POST", body: { mode: mode, kind: kind, title: title } });
+  }
+
+  function onBrowseExports() {
+    var btn = $("exportsBrowse");
+    btn.disabled = true;
+    setStatus("exportsStatus", "A folder chooser window is open (it may be behind this browser window)\u2026", "");
+    browse("folder", "source", "Choose the folder with your AI exports")
+      .then(function (data) {
+        if (data.path) {
+          state.pickedFiles = [];
+          renderPickedFiles();
+          $("exportsPath").value = data.path;
+          return checkExports();
+        }
+        setStatus("exportsStatus", "No folder chosen. You can also type or paste the path above.", "");
+        return checkExports();
+      })
+      .catch(function (err) { setStatus("exportsStatus", err.message, "bad"); })
+      .then(function () { btn.disabled = false; });
+  }
+
+  function onPickFiles() {
+    setStatus("exportsStatus", "A file chooser window is open (it may be behind this browser window)\u2026", "");
+    browse("files", "source", "Choose your AI export files")
+      .then(function (data) {
+        if (data.paths && data.paths.length) {
+          state.pickedFiles = data.paths.slice();
+          renderPickedFiles();
+        } else {
+          setStatus("exportsStatus", "No files chosen.", "");
+        }
+      })
+      .catch(function (err) { setStatus("exportsStatus", err.message, "bad"); });
+  }
+
+  function onBrowseVault() {
+    var btn = $("vaultBrowse");
+    btn.disabled = true;
+    setStatus("vaultStatus", "A folder chooser window is open (it may be behind this browser window)\u2026", "");
+    browse("folder", "vault", "Choose where to keep your organized vault")
+      .then(function (data) {
+        if (data.path) {
+          state.vaultTouched = true;
+          $("vaultPath").value = data.path;
+          showVaultWarning(data.cloud_warning);
+        }
+        return checkVault();
+      })
+      .catch(function (err) { setStatus("vaultStatus", err.message, "bad"); })
+      .then(function () { btn.disabled = false; });
+  }
+
+  function loadDefaults() {
+    return api("/api/defaults").then(function (data) {
+      if (!$("vaultPath").value.trim() && data.vault) {
+        $("vaultPath").value = data.vault;
+      }
+      if (!$("exportsPath").value.trim() && data.exports_exists && data.exports) {
+        $("exportsPath").value = data.exports;
+      }
+      checkExports();
+      checkVault();
+    }).catch(function () { /* defaults are a convenience only */ });
+  }
+
+  // ---------------------------------------------------------------- Step 3: local AI
+
+  function aiMode() {
+    var checked = document.querySelector('input[name="aiMode"]:checked');
+    return checked ? checked.value : "archive";
+  }
+
+  function setAiMode(mode) {
+    var radios = document.querySelectorAll('input[name="aiMode"]');
+    Array.prototype.forEach.call(radios, function (r) { r.checked = r.value === mode; });
+    syncAiMode();
+  }
+
+  function syncAiMode() {
+    var mode = aiMode();
+    $("choiceArchive").classList.toggle("selected", mode === "archive");
+    $("choiceAi").classList.toggle("selected", mode === "ai");
+    updateRunHint();
+  }
+
+  function renderRunners() {
+    var list = $("runnerList");
+    clear(list);
+    state.runners.forEach(function (runner) {
+      var row = el("label", "runner" + (state.selectedRunner === runner ? " selected" : ""));
+      var radio = el("input");
+      radio.type = "radio";
+      radio.name = "runnerPick";
+      radio.checked = state.selectedRunner === runner;
+      radio.addEventListener("change", function () {
+        state.selectedRunner = runner;
+        state.selectedModel = runner.default_model;
+        setAiMode("ai");
+        renderRunners();
+      });
+      row.appendChild(radio);
+      var info = el("div");
+      info.appendChild(el("div", "runner-name", runner.name));
+      info.appendChild(el("div", "runner-url mono", runner.base_url));
+      row.appendChild(info);
+      if (runner.models && runner.models.length) {
+        var select = el("select");
+        select.setAttribute("aria-label", "Model for " + runner.name);
+        runner.models.forEach(function (m) {
+          var opt = el("option", null, m);
+          opt.value = m;
+          select.appendChild(opt);
+        });
+        if (state.selectedRunner === runner && state.selectedModel) {
+          select.value = state.selectedModel;
+        }
+        select.addEventListener("change", function () {
+          state.selectedRunner = runner;
+          state.selectedModel = select.value;
+          setAiMode("ai");
+          renderRunners();
+        });
+        row.appendChild(select);
+      } else {
+        row.appendChild(el("span", "muted", "Running, but no model is loaded yet. Load one, then scan again."));
+      }
+      list.appendChild(row);
+    });
+  }
+
+  function onScan() {
+    var btn = $("scanBtn");
+    btn.disabled = true;
+    $("scanStatus").textContent = "Looking for LM Studio, Ollama, and llama-server on this computer\u2026";
+    api("/api/detect")
+      .then(function (data) {
+        state.runners = data.runners || [];
+        var usable = state.runners.filter(function (r) { return r.models && r.models.length; });
+        state.selectedRunner = usable.length ? usable[0] : null;
+        state.selectedModel = usable.length ? usable[0].default_model : null;
+        renderRunners();
+        if (usable.length) {
+          $("scanStatus").textContent = "\u2713 Found Local AI! We'll use " +
+            usable[0].name + " (" + state.selectedModel + ").";
+          setAiMode("ai");
+        } else if (state.runners.length) {
+          $("scanStatus").textContent = "Found a Local AI app, but no model is loaded yet.";
+        } else {
+          $("scanStatus").textContent = "No Local AI found. Start LM Studio, Ollama, or " +
+            "llama-server with a model loaded and scan again \u2014 or just use Organize & Archive Only.";
+          setAiMode("archive");
+        }
+      })
+      .catch(function (err) { $("scanStatus").textContent = err.message; })
+      .then(function () { btn.disabled = false; });
+  }
+
+  // ---------------------------------------------------------------- Step 4: run
+
+  function updateRunHint() {
+    var hint = aiMode() === "ai"
+      ? (state.selectedRunner
+        ? "Will organize your exports, then use " + state.selectedRunner.name +
+          " to build CLAUDE.md, AGENTS.md, and your context bundle."
+        : "Click \u201CScan for Local AI\u201D in Step 3 first, or choose Organize & Archive Only.")
+      : "Will organize and archive your exports. No AI needed.";
+    $("runHint").textContent = hint;
+  }
+
+  function collectRunPayload() {
+    var inputs = state.pickedFiles.length
+      ? state.pickedFiles.slice()
+      : [$("exportsPath").value.trim()].filter(function (v) { return v; });
+    if (!inputs.length) {
+      throw new Error("Please choose your Exports Folder in Step 2.");
+    }
+    var vault = $("vaultPath").value.trim();
+    if (!vault) {
+      throw new Error("Please choose your Organized Vault Folder in Step 2.");
+    }
+    var skip = aiMode() !== "ai";
+    var baseUrl = null;
+    var model = null;
+    if (!skip) {
+      if (!state.selectedRunner) {
+        throw new Error("Click \u201CScan for Local AI\u201D in Step 3 first, or choose " +
+          "\u201COrganize & Archive Only\u201D.");
+      }
+      baseUrl = state.selectedRunner.base_url;
+      model = state.selectedModel || null;
+    }
+    var tiers = [];
+    Array.prototype.forEach.call(document.querySelectorAll(".tier-box"), function (box) {
+      if (box.checked) { tiers.push(box.value); }
+    });
+    if (!tiers.length) {
+      if (!skip) { throw new Error("Advanced options: choose at least one tier (A, B, or C)."); }
+      tiers = ["A", "B"];
+    }
+    var limitRaw = $("limitInput").value.trim();
+    var limit = null;
+    if (limitRaw) {
+      limit = parseInt(limitRaw, 10);
+      if (!isFinite(limit) || limit < 1 || String(limit) !== limitRaw) {
+        throw new Error("Advanced options: the limit must be a whole number of 1 or more.");
+      }
+    }
+    var rawMode = $("rawModeSelect").value || null;
+    return {
+      inputs: inputs,
+      vault: vault,
+      skip_llm: skip,
+      base_url: baseUrl,
+      model: model,
+      tiers: tiers,
+      limit: limit,
+      no_synth_llm: !$("polishBox").checked,
+      raw_mode: rawMode
+    };
+  }
+
+  function onRun() {
+    showFormError("");
+    var payload;
+    try {
+      payload = collectRunPayload();
+    } catch (err) {
+      showFormError(err.message);
+      return;
+    }
+    $("runBtn").disabled = true;
+    $("resultBox").hidden = true;
+    api("/api/run", { method: "POST", body: payload })
+      .then(function () {
+        state.lastVault = payload.vault;
+        $("progressBox").hidden = false;
+        startPolling();
+      })
+      .catch(function (err) {
+        showFormError(err.message);
+        $("runBtn").disabled = false;
+        if (err.status === 409) { startPolling(); }
+      });
+  }
+
+  function startPolling() {
+    stopPolling();
+    $("progressBox").hidden = false;
+    pollOnce();
+    state.polling = setInterval(pollOnce, 700);
+  }
+
+  function stopPolling() {
+    if (state.polling) { clearInterval(state.polling); state.polling = null; }
+  }
+
+  function pollOnce() {
+    if (state.pollBusy) { return; }
+    state.pollBusy = true;
+    api("/api/job")
+      .then(function (job) {
+        renderJob(job);
+        if (job.status !== "running") {
+          stopPolling();
+          $("runBtn").disabled = false;
+          if (job.status === "done") {
+            showResult(job);
+          } else if (job.status === "error") {
+            showFormError("ctxvault stopped: " + (job.error || "unknown error"));
+          }
+        }
+      })
+      .catch(function (err) {
+        $("progressDetail").textContent = err.message;
+      })
+      .then(function () { state.pollBusy = false; });
+  }
+
+  function renderJob(job) {
+    if (job.status === "idle") { $("progressBox").hidden = true; return; }
+    var count = job.stage_count || 0;
+    var index = job.stage_index || 0;
+    var frac = job.total ? Math.min(1, (job.completed || 0) / job.total) : 0;
+    var pct = 0;
+    if (job.status === "done") {
+      pct = 100;
+    } else if (count) {
+      pct = Math.max(0, Math.min(99, Math.round(((index - 1 + frac) / count) * 100)));
+    }
+    $("barFill").style.width = pct + "%";
+    $("bar").setAttribute("aria-valuenow", String(pct));
+    $("progressPct").textContent = pct + "%";
+    if (job.status === "done") {
+      $("stageLabel").textContent = "\u2713 All done!";
+    } else if (job.status === "error") {
+      $("stageLabel").textContent = "Stopped during: " + (job.stage_label || "setup");
+    } else {
+      $("stageLabel").textContent = (index ? "Step " + index + " of " + count + ": " : "") +
+        (job.stage_label || "Starting\u2026");
+    }
+    var detail = "";
+    if (job.status === "running") {
+      if (job.total) {
+        detail = fmtNum(job.completed) + " of " + fmtNum(job.total);
+        if (job.label) { detail += " \u2014 " + job.label; }
+      } else {
+        detail = job.label || "Working\u2026";
+      }
+    }
+    $("progressDetail").textContent = detail;
+
+    var list = $("stageList");
+    clear(list);
+    (job.stages || []).forEach(function (stage, i) {
+      var pos = i + 1;
+      var cls = "";
+      var icon = "";
+      if (job.status === "done" || pos < index) { cls = "done"; icon = "\u2713"; }
+      else if (pos === index && job.status === "error") { cls = "failed"; icon = "!"; }
+      else if (pos === index) { cls = "active"; }
+      var li = el("li", cls);
+      li.appendChild(el("span", "stage-icon", icon));
+      li.appendChild(el("span", null, stage.label));
+      list.appendChild(li);
+    });
+  }
+
+  function summaryLines(s) {
+    var lines = [];
+    var tiers = s.tier_counts || {};
+    lines.push("\uD83D\uDD0E Looked through " + fmtNum(s.files_scanned) + " files (" +
+      fmtBytes(s.total_bytes) + ") and skipped " + fmtNum(s.duplicates_skipped) + " duplicates.");
+    lines.push("\uD83D\uDDC2\uFE0F Added " + fmtNum(s.archive_docs_written) +
+      " conversations and documents to your archive (" + fmtNum(s.total_docs) + " in total).");
+    lines.push("\u2B50 Sorted by importance: " + fmtNum(tiers.A) + " most useful, " +
+      fmtNum(tiers.B) + " useful, and " + fmtNum(tiers.C) + " kept for reference.");
+    if (s.skipped_llm) {
+      lines.push("\u2139\uFE0F Local AI was skipped, so CLAUDE.md and AGENTS.md were not built " +
+        "this time. Run again with Local AI whenever you like \u2014 finished work is reused.");
+    } else {
+      lines.push("\uD83E\uDDE0 Local AI" + (s.model ? " (" + s.model + ")" : "") + " found " +
+        fmtNum(s.claims_extracted) + " new facts about you and your work.");
+      var notes = "\uD83D\uDCDD Updated " + fmtNum(s.context_files_updated) + " context notes";
+      if (s.unresolved_conflicts) {
+        notes += " \u2014 " + fmtNum(s.unresolved_conflicts) +
+          " conflicting facts are waiting for you in 90_review/conflicts.md";
+      }
+      lines.push(notes + ".");
+      var names = (s.exports || []).map(function (e) { return e.name; });
+      if (names.length) { lines.push("\uD83D\uDCE6 Built " + names.join(", ") + "."); }
+    }
+    if (s.warnings) {
+      lines.push("\u26A0\uFE0F " + fmtNum(s.warnings) + " files couldn't be read. " +
+        "See 90_review/triage-report.md in your vault for details.");
+    }
+    if (s.ingest_errors) {
+      lines.push("\u26A0\uFE0F " + fmtNum(s.ingest_errors) + " items couldn't be organized.");
+    }
+    return lines;
+  }
+
+  function showResult(job) {
+    var s = job.summary || {};
+    state.lastVault = s.vault || job.vault || state.lastVault;
+    $("resultTitle").textContent = "\uD83C\uDF89 All done! Your vault is ready.";
+    $("resultVault").textContent = state.lastVault || "";
+    var list = $("summaryList");
+    clear(list);
+    summaryLines(s).forEach(function (line) { list.appendChild(el("li", null, line)); });
+    $("openVaultNote").hidden = true;
+    $("resultBox").hidden = false;
+    loadExportsStatus();
+  }
+
+  function loadExportsStatus() {
+    if (!state.lastVault) { return; }
+    api("/api/status?vault=" + encodeURIComponent(state.lastVault))
+      .then(function (status) {
+        var present = {};
+        (status.exports || []).forEach(function (e) { present[e.name] = !!e.exists; });
+        state.exportsStatus = present;
+        renderPreviewTabs();
+        var first = null;
+        PREVIEW_FILES.forEach(function (f) { if (!first && present[f]) { first = f; } });
+        loadPreview(first || "CLAUDE.md");
+      })
+      .catch(function () {
+        state.exportsStatus = {};
+        renderPreviewTabs();
+        loadPreview("CLAUDE.md");
+      });
+  }
+
+  function renderPreviewTabs() {
+    var tabs = $("previewTabs");
+    clear(tabs);
+    PREVIEW_FILES.forEach(function (name) {
+      var tab = el("button", "tab");
+      tab.type = "button";
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", state.activePreview === name ? "true" : "false");
+      tab.appendChild(document.createTextNode(name));
+      if (state.exportsStatus[name] === false) {
+        tab.appendChild(el("span", "tab-missing", " (not yet)"));
+      }
+      tab.addEventListener("click", function () { loadPreview(name); });
+      tabs.appendChild(tab);
+    });
+  }
+
+  function showPreviewMessage(message) {
+    state.previewText = "";
+    $("copyBtn").disabled = true;
+    $("previewContent").hidden = true;
+    $("previewEmpty").textContent = message;
+    $("previewEmpty").hidden = false;
+  }
+
+  function loadPreview(name) {
+    state.activePreview = name;
+    renderPreviewTabs();
+    if (!state.lastVault) { showPreviewMessage("Run ctxvault first to create this file."); return; }
+    if (state.exportsStatus[name] === false) {
+      showPreviewMessage(name + " hasn't been created yet. It is built when you run with " +
+        "Local AI (Step 3).");
+      return;
+    }
+    showPreviewMessage("Loading " + name + "\u2026");
+    api("/api/preview?vault=" + encodeURIComponent(state.lastVault) +
+        "&file=" + encodeURIComponent(name))
+      .then(function (data) {
+        if (state.activePreview !== name) { return; }
+        state.previewText = data.content || "";
+        var pre = $("previewContent");
+        pre.textContent = state.previewText || "(This file is empty.)";
+        pre.hidden = false;
+        $("previewEmpty").hidden = true;
+        $("copyBtn").disabled = !state.previewText;
+      })
+      .catch(function (err) {
+        if (state.activePreview === name) { showPreviewMessage(err.message); }
+      });
+  }
+
+  function fallbackCopy(text) {
+    var area = el("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(area);
+    return ok;
+  }
+
+  function onCopy() {
+    var btn = $("copyBtn");
+    var text = state.previewText;
+    if (!text) { return; }
+    var done = function (ok) {
+      btn.textContent = ok ? "\u2713 Copied!" : "Copy failed - select the text instead";
+      setTimeout(function () { btn.textContent = "\uD83D\uDCCB Copy"; }, 1800);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); },
+        function () { done(fallbackCopy(text)); });
+    } else {
+      done(fallbackCopy(text));
+    }
+  }
+
+  function onOpenVault() {
+    var note = $("openVaultNote");
+    if (!state.lastVault) { return; }
+    api("/api/open-folder", { method: "POST", body: { path: state.lastVault } })
+      .then(function (data) {
+        if (data.opened) { note.hidden = true; return; }
+        note.className = "callout";
+        note.textContent = "Couldn't open it automatically. Your vault is at: " + state.lastVault;
+        note.hidden = false;
+      })
+      .catch(function (err) {
+        note.className = "callout callout-error";
+        note.textContent = err.message;
+        note.hidden = false;
+      });
+  }
+
+  function resumeJob() {
+    return api("/api/job").then(function (job) {
+      if (job.status === "running") {
+        state.lastVault = job.vault;
+        $("runBtn").disabled = true;
+        startPolling();
+      } else if (job.status === "done") {
+        renderJob(job);
+        $("progressBox").hidden = false;
+        showResult(job);
+      }
+    }).catch(function () { /* nothing to resume */ });
+  }
+
+  // ---------------------------------------------------------------- wiring
+
+  function init() {
+    if (!TOKEN || TOKEN.indexOf("{{") === 0) {
+      $("tokenError").hidden = false;
+      return;
+    }
+    $("exportsBrowse").addEventListener("click", onBrowseExports);
+    $("pickFilesBtn").addEventListener("click", onPickFiles);
+    $("clearPickedFiles").addEventListener("click", function () {
+      state.pickedFiles = [];
+      renderPickedFiles();
+      checkExports();
+    });
+    $("vaultBrowse").addEventListener("click", onBrowseVault);
+    $("exportsPath").addEventListener("input", debounce(checkExports, 450));
+    $("vaultPath").addEventListener("input", debounce(function () {
+      state.vaultTouched = true;
+      checkVault();
+    }, 450));
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="aiMode"]'), function (r) {
+      r.addEventListener("change", syncAiMode);
+    });
+    $("scanBtn").addEventListener("click", onScan);
+    $("runBtn").addEventListener("click", onRun);
+    $("copyBtn").addEventListener("click", onCopy);
+    $("openVaultBtn").addEventListener("click", onOpenVault);
+
+    syncAiMode();
+    loadGuides();
+    loadDefaults();
+    resumeJob();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
