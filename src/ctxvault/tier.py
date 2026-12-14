@@ -24,7 +24,7 @@ _TIER_A_SOURCE_TYPES: frozenset[str] = frozenset(
     {"anthropic_memory", "anthropic_project", "claude_code_rules", "claude_code_memory"}
 )
 _TIER_B_SOURCE_TYPES: frozenset[str] = frozenset(
-    {"anthropic_chat", "chatgpt_chat", "claude_code_session", "document"}
+    {"anthropic_chat", "chatgpt_chat", "gemini_chat", "claude_code_session", "document"}
 )
 
 _MIN_TIER_B_TOKENS = 20

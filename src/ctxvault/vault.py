@@ -14,6 +14,7 @@ ARCHIVE_SUBDIRS: tuple[str, ...] = (
     "anthropic-projects",
     "anthropic-memories",
     "chatgpt-chats",
+    "gemini-chats",
     "claude-code",
     "documents",
     "artifacts",
