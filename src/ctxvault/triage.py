@@ -137,6 +137,7 @@ def _classify_path(
     is_zip_member: bool,
     zip_is_anthropic_export: bool,
     noise_dirs_lower: frozenset[str],
+    input_root_name_lower: str = "",
 ) -> tuple[AdapterBucket, bool]:
     if _in_noise_dir(relpath_posix, noise_dirs_lower):
         return ("noise_dir", True)
@@ -144,6 +145,8 @@ def _classify_path(
     filename = PurePosixPath(relpath_posix).name
     filename_lower = filename.lower()
     parts_lower = [p.lower() for p in PurePosixPath(relpath_posix).parts]
+    if input_root_name_lower:
+        parts_lower = [input_root_name_lower, *parts_lower]
 
     if is_zip_member and extension == ".zip":
         return ("archive_unpacked_later", False)
@@ -156,7 +159,7 @@ def _classify_path(
     ):
         return ("anthropic_export", False)
 
-    if filename == "CLAUDE.md" or (
+    if filename_lower == "claude.md" or (
         (".claude" in parts_lower or "memory" in parts_lower)
         and extension in {".md", ".jsonl"}
     ):
@@ -239,6 +242,24 @@ def _inspect_zip_file(
     try:
         with zipfile.ZipFile(path, "r") as zf:
             infos = [info for info in zf.infolist() if not info.is_dir()]
+            if not infos:
+                digest, actual_size, mtime_iso = _hash_file_streaming(path)
+                return [
+                    _RawRecord(
+                        input_root=input_root,
+                        relpath=relpath_posix,
+                        container_relpath=None,
+                        is_zip_member=False,
+                        extension=".zip",
+                        size_bytes=actual_size,
+                        sha256=digest,
+                        mtime_iso=mtime_iso,
+                        adapter_bucket="binary_asset",
+                        is_noise_dir=False,
+                        token_estimate=0,
+                        warning=None,
+                    )
+                ]
             if len(infos) > config.max_zip_members:
                 return [
                     _RawRecord(
@@ -435,6 +456,7 @@ def _inspect_zip_file(
                     is_zip_member=True,
                     zip_is_anthropic_export=zip_is_anthropic,
                     noise_dirs_lower=noise_dirs_lower,
+                    input_root_name_lower=Path(input_root).name.lower(),
                 )
                 records.append(
                     _RawRecord(
@@ -528,6 +550,7 @@ def _scan_single_file(
         is_zip_member=False,
         zip_is_anthropic_export=False,
         noise_dirs_lower=noise_dirs_lower,
+        input_root_name_lower=Path(input_root).name.lower(),
     )
     return [
         _RawRecord(

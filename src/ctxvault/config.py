@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 import tomli_w
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ctxvault.security import validate_loopback_url
 
@@ -39,6 +39,14 @@ class LlmConfig(BaseModel):
     def _check_loopback(cls, value: str) -> str:
         return validate_loopback_url(value)
 
+    @model_validator(mode="after")
+    def _check_context_budget(self) -> LlmConfig:
+        if self.output_reserve_tokens >= self.max_context_tokens - 512:
+            raise ValueError(
+                "output_reserve_tokens must leave at least 512 tokens inside max_context_tokens."
+            )
+        return self
+
 
 class TriageConfig(BaseModel):
     """Deterministic Stage 0 triage guardrails and noise filters."""
@@ -49,12 +57,27 @@ class TriageConfig(BaseModel):
     noise_dirs: list[str] = Field(default_factory=lambda: list(DEFAULT_NOISE_DIRS))
 
 
+class PipelineConfig(BaseModel):
+    """Stages 1-4 ingestion, tiering, extraction, synthesis, and export settings."""
+
+    max_inline_text_bytes: int = Field(default=5 * 1024 * 1024, ge=4096)
+    max_tool_result_chars: int = Field(default=1200, ge=100)
+    max_tier_b_tokens: int = Field(default=250_000, ge=1000)
+    min_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
+    min_claims_for_dedicated_file: int = Field(default=3, ge=1)
+    export_claude_budget_bytes: int = Field(default=6 * 1024, ge=512)
+    export_agents_budget_bytes: int = Field(default=6 * 1024, ge=512)
+    export_bundle_budget_bytes: int = Field(default=24 * 1024, ge=512)
+    near_dupe_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
+
+
 class VaultConfig(BaseModel):
     """Top-level configuration stored in `.ctxvault/config.toml`."""
 
     raw_mode: RawMode = "hardlink"
     llm: LlmConfig = Field(default_factory=LlmConfig)
     triage: TriageConfig = Field(default_factory=TriageConfig)
+    pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
 
 
 def load_config(path: Path) -> VaultConfig:

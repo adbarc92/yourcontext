@@ -60,6 +60,42 @@ class TriageRun:
     warning_count: int
 
 
+@dataclass(frozen=True)
+class ArchiveDocRow:
+    """Indexed metadata for a normalized Markdown document in `10_archive/`."""
+
+    doc_id: str
+    logical_id: str | None
+    source_type: str
+    archive_relpath: str
+    source_hash: str
+    source_relpath: str
+    created_at: str
+    updated_at: str
+    title: str
+    signal_tier: str
+    token_estimate: int
+    needs_ocr: bool
+    asset_ref: str | None
+    message_count: int
+    size_bytes: int
+    ingested_at: str
+
+
+@dataclass(frozen=True)
+class ExtractionCheckpoint:
+    """Resumable checkpoint row for one extracted chunk."""
+
+    doc_id: str
+    chunk_idx: int
+    prompt_version: str
+    model_id: str
+    status: str
+    claims_count: int
+    error_message: str | None
+    updated_at: str
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -82,6 +118,15 @@ class ManifestDB:
 
     def close(self) -> None:
         self._conn.close()
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def has_run(self, run_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM triage_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return row is not None
 
     def init_schema(self) -> None:
         self._conn.executescript(
@@ -130,6 +175,29 @@ class ManifestDB:
                 recorded_at TEXT NOT NULL,
                 PRIMARY KEY (logical_id, source_hash)
             );
+
+            CREATE TABLE IF NOT EXISTS archive_docs (
+                doc_id TEXT PRIMARY KEY,
+                logical_id TEXT,
+                source_type TEXT NOT NULL,
+                archive_relpath TEXT NOT NULL,
+                source_hash TEXT NOT NULL,
+                source_relpath TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                title TEXT NOT NULL,
+                signal_tier TEXT NOT NULL DEFAULT 'B',
+                token_estimate INTEGER NOT NULL DEFAULT 0,
+                needs_ocr INTEGER NOT NULL DEFAULT 0,
+                asset_ref TEXT,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                ingested_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_archive_logical_id ON archive_docs(logical_id);
+            CREATE INDEX IF NOT EXISTS idx_archive_tier ON archive_docs(signal_tier);
+            CREATE INDEX IF NOT EXISTS idx_archive_source_type ON archive_docs(source_type);
             """
         )
         self._conn.commit()
@@ -214,6 +282,7 @@ class ManifestDB:
             SELECT run_id, started_at, finished_at, input_roots_json,
                    total_entries, total_bytes, unique_bytes, duplicate_bytes, warning_count
             FROM triage_runs
+            WHERE finished_at IS NOT NULL
             ORDER BY rowid DESC
             LIMIT 1
             """
@@ -271,6 +340,173 @@ class ManifestDB:
             for r in rows
         ]
 
+    def upsert_archive_doc(self, doc: ArchiveDocRow, *, commit: bool = True) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO archive_docs (
+                doc_id, logical_id, source_type, archive_relpath, source_hash,
+                source_relpath, created_at, updated_at, title, signal_tier,
+                token_estimate, needs_ocr, asset_ref, message_count, size_bytes, ingested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+                logical_id = excluded.logical_id,
+                source_type = excluded.source_type,
+                archive_relpath = excluded.archive_relpath,
+                source_hash = excluded.source_hash,
+                source_relpath = excluded.source_relpath,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at,
+                title = excluded.title,
+                signal_tier = excluded.signal_tier,
+                token_estimate = excluded.token_estimate,
+                needs_ocr = excluded.needs_ocr,
+                asset_ref = excluded.asset_ref,
+                message_count = excluded.message_count,
+                size_bytes = excluded.size_bytes,
+                ingested_at = excluded.ingested_at
+            """,
+            (
+                doc.doc_id,
+                doc.logical_id,
+                doc.source_type,
+                doc.archive_relpath,
+                doc.source_hash,
+                doc.source_relpath,
+                doc.created_at,
+                doc.updated_at,
+                doc.title,
+                doc.signal_tier,
+                doc.token_estimate,
+                int(doc.needs_ocr),
+                doc.asset_ref,
+                doc.message_count,
+                doc.size_bytes,
+                doc.ingested_at,
+            ),
+        )
+        if commit:
+            self._conn.commit()
+
+    def update_archive_tier(
+        self, doc_id: str, signal_tier: str, token_estimate: int, *, commit: bool = True
+    ) -> None:
+        self._conn.execute(
+            """
+            UPDATE archive_docs
+            SET signal_tier = ?, token_estimate = ?
+            WHERE doc_id = ?
+            """,
+            (signal_tier, token_estimate, doc_id),
+        )
+        if commit:
+            self._conn.commit()
+
+    def delete_archive_docs_not_in(self, doc_ids: set[str], *, commit: bool = True) -> None:
+        existing_rows = self._conn.execute("SELECT doc_id FROM archive_docs").fetchall()
+        stale = [(str(r["doc_id"]),) for r in existing_rows if str(r["doc_id"]) not in doc_ids]
+        if stale:
+            self._conn.executemany("DELETE FROM archive_docs WHERE doc_id = ?", stale)
+            if commit:
+                self._conn.commit()
+
+    def list_archive_docs(self, *, tiers: Sequence[str] | None = None) -> list[ArchiveDocRow]:
+        if tiers:
+            placeholders = ",".join("?" for _ in tiers)
+            rows = self._conn.execute(
+                f"""
+                SELECT doc_id, logical_id, source_type, archive_relpath, source_hash,
+                       source_relpath, created_at, updated_at, title, signal_tier,
+                       token_estimate, needs_ocr, asset_ref, message_count, size_bytes, ingested_at
+                FROM archive_docs
+                WHERE signal_tier IN ({placeholders})
+                ORDER BY signal_tier ASC, doc_id ASC
+                """,
+                tuple(tiers),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT doc_id, logical_id, source_type, archive_relpath, source_hash,
+                       source_relpath, created_at, updated_at, title, signal_tier,
+                       token_estimate, needs_ocr, asset_ref, message_count, size_bytes, ingested_at
+                FROM archive_docs
+                ORDER BY signal_tier ASC, doc_id ASC
+                """
+            ).fetchall()
+        return [
+            ArchiveDocRow(
+                doc_id=str(r["doc_id"]),
+                logical_id=str(r["logical_id"]) if r["logical_id"] is not None else None,
+                source_type=str(r["source_type"]),
+                archive_relpath=str(r["archive_relpath"]),
+                source_hash=str(r["source_hash"]),
+                source_relpath=str(r["source_relpath"]),
+                created_at=str(r["created_at"]),
+                updated_at=str(r["updated_at"]),
+                title=str(r["title"]),
+                signal_tier=str(r["signal_tier"]),
+                token_estimate=int(r["token_estimate"]),
+                needs_ocr=bool(r["needs_ocr"]),
+                asset_ref=str(r["asset_ref"]) if r["asset_ref"] is not None else None,
+                message_count=int(r["message_count"]),
+                size_bytes=int(r["size_bytes"]),
+                ingested_at=str(r["ingested_at"]),
+            )
+            for r in rows
+        ]
+
+    def record_superseded_source(
+        self,
+        *,
+        logical_id: str,
+        canonical_doc_id: str,
+        source_hash: str,
+        source_relpath: str,
+        commit: bool = True,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO superseded_sources (
+                logical_id, canonical_doc_id, source_hash, source_relpath, recorded_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (logical_id, canonical_doc_id, source_hash, source_relpath, _utc_now_iso()),
+        )
+        if commit:
+            self._conn.commit()
+
+    def list_superseded_sources(
+        self, logical_id: str | None = None
+    ) -> list[tuple[str, str, str, str, str]]:
+        if logical_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT logical_id, canonical_doc_id, source_hash, source_relpath, recorded_at
+                FROM superseded_sources
+                WHERE logical_id = ?
+                ORDER BY recorded_at ASC
+                """,
+                (logical_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT logical_id, canonical_doc_id, source_hash, source_relpath, recorded_at
+                FROM superseded_sources
+                ORDER BY logical_id ASC, recorded_at ASC
+                """
+            ).fetchall()
+        return [
+            (
+                str(r["logical_id"]),
+                str(r["canonical_doc_id"]),
+                str(r["source_hash"]),
+                str(r["source_relpath"]),
+                str(r["recorded_at"]),
+            )
+            for r in rows
+        ]
+
 
 class StateDB:
     """Wrapper around `.ctxvault/state.sqlite` for resumable LLM checkpoints."""
@@ -281,6 +517,15 @@ class StateDB:
 
     def close(self) -> None:
         self._conn.close()
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def has_run(self, run_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM triage_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return row is not None
 
     def init_schema(self) -> None:
         self._conn.executescript(
@@ -307,5 +552,99 @@ class StateDB:
                 conflicts_count INTEGER NOT NULL DEFAULT 0
             );
             """
+        )
+        self._conn.commit()
+
+    def get_checkpoint(
+        self,
+        doc_id: str,
+        chunk_idx: int,
+        prompt_version: str,
+        model_id: str,
+    ) -> ExtractionCheckpoint | None:
+        row = self._conn.execute(
+            """
+            SELECT doc_id, chunk_idx, prompt_version, model_id, status,
+                   claims_count, error_message, updated_at
+            FROM extraction_checkpoints
+            WHERE doc_id = ? AND chunk_idx = ? AND prompt_version = ? AND model_id = ?
+            """,
+            (doc_id, chunk_idx, prompt_version, model_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return ExtractionCheckpoint(
+            doc_id=str(row["doc_id"]),
+            chunk_idx=int(row["chunk_idx"]),
+            prompt_version=str(row["prompt_version"]),
+            model_id=str(row["model_id"]),
+            status=str(row["status"]),
+            claims_count=int(row["claims_count"]),
+            error_message=str(row["error_message"]) if row["error_message"] is not None else None,
+            updated_at=str(row["updated_at"]),
+        )
+
+    def upsert_checkpoint(
+        self,
+        *,
+        doc_id: str,
+        chunk_idx: int,
+        prompt_version: str,
+        model_id: str,
+        status: str,
+        claims_count: int = 0,
+        error_message: str | None = None,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO extraction_checkpoints (
+                doc_id, chunk_idx, prompt_version, model_id, status,
+                claims_count, error_message, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(doc_id, chunk_idx, prompt_version, model_id) DO UPDATE SET
+                status = excluded.status,
+                claims_count = excluded.claims_count,
+                error_message = excluded.error_message,
+                updated_at = excluded.updated_at
+            """,
+            (
+                doc_id,
+                chunk_idx,
+                prompt_version,
+                model_id,
+                status,
+                claims_count,
+                error_message,
+                _utc_now_iso(),
+            ),
+        )
+        self._conn.commit()
+
+    def start_synthesis_run(self, *, model_id: str, prompt_version: str) -> str:
+        run_id = f"syn_{uuid.uuid4().hex[:12]}"
+        self._conn.execute(
+            """
+            INSERT INTO synthesis_runs (run_id, started_at, model_id, prompt_version)
+            VALUES (?, ?, ?, ?)
+            """,
+            (run_id, _utc_now_iso(), model_id, prompt_version),
+        )
+        self._conn.commit()
+        return run_id
+
+    def finish_synthesis_run(
+        self,
+        run_id: str,
+        *,
+        claims_processed: int,
+        conflicts_count: int,
+    ) -> None:
+        self._conn.execute(
+            """
+            UPDATE synthesis_runs
+            SET finished_at = ?, claims_processed = ?, conflicts_count = ?
+            WHERE run_id = ?
+            """,
+            (_utc_now_iso(), claims_processed, conflicts_count, run_id),
         )
         self._conn.commit()
