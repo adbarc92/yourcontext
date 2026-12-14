@@ -58,7 +58,9 @@ def test_public_docs_contain_zero_personal_references() -> None:
     for path in public_files:
         content_lower = path.read_text(encoding="utf-8").lower()
         for marker in FORBIDDEN_PERSONAL_MARKERS:
-            assert marker not in content_lower, f"Personal marker {marker!r} leaked into {path.name}"
+            assert marker not in content_lower, (
+                f"Personal marker {marker!r} leaked into {path.name}"
+            )
 
 
 def test_readme_covers_demo_guided_run_chatgpt_cross_platform_and_models() -> None:

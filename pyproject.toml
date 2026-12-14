@@ -5,9 +5,40 @@ build-backend = "hatchling.build"
 [project]
 name = "ctxvault"
 version = "0.1.0"
-description = "Local, loopback-only personal context vault triage and organization CLI"
+description = "Turn messy Claude, Claude Code, and ChatGPT exports into a private, local, Git-backed Markdown context vault and compiled CLAUDE.md / AGENTS.md"
 readme = "README.md"
 requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "ctxvault contributors" }]
+keywords = [
+    "llm",
+    "context",
+    "claude",
+    "claude-code",
+    "chatgpt",
+    "agents-md",
+    "claude-md",
+    "markdown",
+    "knowledge-base",
+    "local-llm",
+    "privacy",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Text Processing :: Markup :: Markdown",
+    "Topic :: Utilities",
+]
 dependencies = [
     "httpx>=0.27.0",
     "ijson>=3.6.0",
@@ -19,6 +50,13 @@ dependencies = [
     "tomli-w>=1.0.0",
     "typer>=0.12.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ctxvault/ctxvault"
+Repository = "https://github.com/ctxvault/ctxvault"
+Issues = "https://github.com/ctxvault/ctxvault/issues"
+Documentation = "https://github.com/ctxvault/ctxvault/blob/main/docs/architecture.md"
+Security = "https://github.com/ctxvault/ctxvault/blob/main/SECURITY.md"
 
 [project.scripts]
 ctxvault = "ctxvault.cli:app"
