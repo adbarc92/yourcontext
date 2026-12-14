@@ -22,6 +22,7 @@ from ctxvault.adapters.documents import DocumentArtifactAdapter
 from ctxvault.config import RawMode, load_config
 from ctxvault.db import ArchiveDocRow, ManifestDB, ManifestEntry
 from ctxvault.models import ArchiveFrontmatter, estimate_tokens_text, render_frontmatter_doc
+from ctxvault.progress import ProgressCallback
 from ctxvault.triage import _is_zip_slip
 from ctxvault.vault import VaultPaths, resolve_vault_paths
 
@@ -223,6 +224,7 @@ def run_ingest(
     raw_mode: RawMode | None = None,
     run_id: str | None = None,
     adapters: Sequence[SourceAdapter] = DEFAULT_ADAPTERS,
+    on_progress: ProgressCallback | None = None,
 ) -> IngestSummary:
     """Run Stage 1 streaming ingestion from triage into `10_archive/` and `00_raw/assets/`."""
     paths = resolve_vault_paths(vault_dir)
@@ -265,6 +267,7 @@ def run_ingest(
                 )
 
         entries = db.iter_entries(active_run_id)
+        total_entries = len(entries)
         now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
         entries_scanned = 0
@@ -275,7 +278,9 @@ def run_ingest(
         errors = 0
         pending_db_ops = 0
 
-        for entry in entries:
+        for idx, entry in enumerate(entries, start=1):
+            if on_progress is not None and (idx == 1 or idx % 50 == 0 or idx == total_entries):
+                on_progress(idx, total_entries, entry.relpath)
             if (
                 entry.is_noise_dir
                 or entry.is_duplicate

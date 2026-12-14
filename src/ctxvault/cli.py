@@ -256,7 +256,10 @@ def ingest_cmd(
 ) -> None:
     """Stage 1 ingest: streaming adapters, logical-ID dedupe, and `10_archive/` output."""
     try:
-        summary = run_ingest(vault, raw_mode=raw_mode, run_id=run_id)
+        with create_progress_reporter("Ingest") as reporter:
+            summary = run_ingest(
+                vault, raw_mode=raw_mode, run_id=run_id, on_progress=reporter.callback
+            )
     except Exception as exc:
         _handle_common_error(exc)
         return
@@ -290,7 +293,13 @@ def tier_cmd(
 ) -> None:
     """Stage 2 deterministic tiering (Tier A/B/C) and optional near-duplicate report."""
     try:
-        summary = run_tier(vault, near_dedupe=near_dedupe, threshold=threshold)
+        with create_progress_reporter("Tier") as reporter:
+            summary = run_tier(
+                vault,
+                near_dedupe=near_dedupe,
+                threshold=threshold,
+                on_progress=reporter.callback,
+            )
     except Exception as exc:
         _handle_common_error(exc)
         return
@@ -801,7 +810,13 @@ def run_cmd(
     # Stage 1: ingest
     _step(2, total_steps, "Stage 1 ingest (normalize into 10_archive/)")
     try:
-        ingest_summary = run_ingest(vault, raw_mode=raw_mode, run_id=triage_summary.run_id)
+        with create_progress_reporter("Ingest") as reporter:
+            ingest_summary = run_ingest(
+                vault,
+                raw_mode=raw_mode,
+                run_id=triage_summary.run_id,
+                on_progress=reporter.callback,
+            )
     except Exception as exc:
         _handle_common_error(exc)
         return
@@ -813,7 +828,10 @@ def run_cmd(
     # Stage 2: tier
     _step(3, total_steps, "Stage 2 tier (deterministic signal tiers A/B/C)")
     try:
-        tier_summary = run_tier(vault, near_dedupe=near_dedupe)
+        with create_progress_reporter("Tier") as reporter:
+            tier_summary = run_tier(
+                vault, near_dedupe=near_dedupe, on_progress=reporter.callback
+            )
     except Exception as exc:
         _handle_common_error(exc)
         return
