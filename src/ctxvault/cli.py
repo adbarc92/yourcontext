@@ -26,6 +26,7 @@ from ctxvault.extract import run_extract
 from ctxvault.guides import PROVIDER_GUIDES
 from ctxvault.ingest import run_ingest
 from ctxvault.llm import LlmClientError
+from ctxvault.llm_guides import get_llm_setup_guide
 from ctxvault.models import SignalTier
 from ctxvault.progress import create_progress_reporter
 from ctxvault.reports import write_triage_reports
@@ -37,7 +38,9 @@ from ctxvault.vault import VaultPaths, init_vault, resolve_vault_paths
 from ctxvault.wizard import (
     find_provider_guide,
     print_all_guides,
+    print_all_llm_guides,
     print_provider_guide,
+    print_single_llm_guide,
     run_wizard,
 )
 
@@ -494,23 +497,47 @@ def start_cmd(
         _handle_common_error(exc)
 
 
+_LLM_GUIDE_TOPICS: frozenset[str] = frozenset(
+    {"llm", "ai", "local-llm", "local-ai", "local_llm", "local_ai", "localllm", "localai"}
+)
+"""`ctxvault guides <topic>` names that print every Local AI setup guide."""
+
+
 @app.command("guides")
 def guides_cmd(
     provider: Annotated[
         str | None,
         typer.Argument(
-            help="Optional provider: claude, chatgpt, gemini, claude_code, or local_docs.",
+            help=(
+                "Optional topic. Export guides: claude, chatgpt, gemini, claude_code, or "
+                "local_docs. Local AI setup: llm (all), lmstudio, ollama, or llama-server."
+            ),
         ),
     ] = None,
 ) -> None:
-    """Show plain-English instructions for downloading your AI chat history."""
+    """Show plain-English guides: downloading your AI chat history, or setting up a local AI."""
     if provider is None:
         print_all_guides(console)
+        console.print(
+            "\n[bold]Want AI-written context files too?[/bold] Run "
+            "[bold]ctxvault guides llm[/bold] for free Local AI setup instructions "
+            "(LM Studio, Ollama, llama-server)."
+        )
+        return
+    if provider.strip().lower() in _LLM_GUIDE_TOPICS:
+        print_all_llm_guides(console)
+        return
+    llm_guide = get_llm_setup_guide(provider)
+    if llm_guide is not None:
+        print_single_llm_guide(console, llm_guide)
         return
     guide = find_provider_guide(provider)
     if guide is None:
         valid = ", ".join(g.id for g in PROVIDER_GUIDES)
-        console.print(f"[red]Unknown provider '{escape(provider)}'.[/red] Choose one of: {valid}")
+        console.print(
+            f"[red]Unknown guide '{escape(provider)}'.[/red] Export guides: {valid}. "
+            "Local AI setup: llm, lmstudio, ollama, llama-server."
+        )
         raise typer.Exit(code=1)
     print_provider_guide(console, guide)
     console.print(
