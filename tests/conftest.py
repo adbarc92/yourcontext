@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -35,6 +35,8 @@ class MockOpenAIServer:
     )
     chat_status: int = 200
     models_status: int = 200
+    chat_requests: list[dict[str, Any]] = field(default_factory=list)
+    chat_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 @pytest.fixture
@@ -56,10 +58,23 @@ def mock_openai_server() -> Iterator[MockOpenAIServer]:
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
-            if length:
-                _ = self.rfile.read(length)
+            raw_req = self.rfile.read(length) if length else b""
             if self.path.rstrip("/") == "/v1/chat/completions":
-                body = json.dumps(state.chat_payload).encode("utf-8")
+                req_json: dict[str, Any] = {}
+                if raw_req:
+                    try:
+                        parsed = json.loads(raw_req.decode("utf-8"))
+                        if isinstance(parsed, dict):
+                            req_json = parsed
+                    except json.JSONDecodeError:
+                        pass
+                state.chat_requests.append(req_json)
+                resp_obj = (
+                    state.chat_responder(req_json)
+                    if state.chat_responder is not None
+                    else state.chat_payload
+                )
+                body = json.dumps(resp_obj).encode("utf-8")
                 self.send_response(state.chat_status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
