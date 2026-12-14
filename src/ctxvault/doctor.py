@@ -79,8 +79,12 @@ def run_doctor(
     llm_cfg = LlmConfig()
     if vault_dir is not None:
         cfg_path = resolve_vault_paths(vault_dir).config_path
-        if cfg_path.is_file():
-            llm_cfg = load_config(cfg_path).llm
+        if not cfg_path.is_file():
+            raise FileNotFoundError(
+                f"Vault not initialized at {resolve_vault_paths(vault_dir).root}. "
+                "Run `ctxvault init` first."
+            )
+        llm_cfg = load_config(cfg_path).llm
 
     resolved_url = validate_loopback_url(base_url or llm_cfg.base_url)
     requested_model = model or llm_cfg.model
@@ -202,10 +206,12 @@ def run_doctor(
     usage = chat_json.get("usage") if isinstance(chat_json, dict) else None
     completion_tokens: int | None = None
     tokens_per_second: float | None = None
-    if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
-        completion_tokens = usage["completion_tokens"]
-        if completion_tokens > 0:
-            tokens_per_second = completion_tokens / elapsed
+    if isinstance(usage, dict):
+        raw_comp = usage.get("completion_tokens")
+        if isinstance(raw_comp, int) and not isinstance(raw_comp, bool):
+            completion_tokens = raw_comp
+            if completion_tokens > 0:
+                tokens_per_second = completion_tokens / elapsed
 
     if not json_valid:
         return DoctorReport(

@@ -48,3 +48,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["ijson", "ijson.*", "docx", "docx.*"]
+ignore_missing_imports = true
