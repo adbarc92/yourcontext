@@ -16,6 +16,7 @@ from typing import BinaryIO
 
 from ctxvault.adapters import NormalizedDoc, SourceAdapter
 from ctxvault.adapters.anthropic import AnthropicExportAdapter
+from ctxvault.adapters.chatgpt import ChatGPTExportAdapter
 from ctxvault.adapters.claude_code import ClaudeCodeAdapter
 from ctxvault.adapters.documents import DocumentArtifactAdapter
 from ctxvault.config import RawMode, load_config
@@ -27,6 +28,7 @@ from ctxvault.vault import VaultPaths, resolve_vault_paths
 DEFAULT_ADAPTERS: tuple[SourceAdapter, ...] = (
     AnthropicExportAdapter(),
     ClaudeCodeAdapter(),
+    ChatGPTExportAdapter(),
     DocumentArtifactAdapter(),
 )
 

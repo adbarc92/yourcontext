@@ -18,6 +18,7 @@ from ctxvault.adapters import (
     normalize_timestamp,
     truncate_blob,
 )
+from ctxvault.adapters.chatgpt import is_chatgpt_export_stream
 from ctxvault.config import PipelineConfig
 from ctxvault.db import ManifestEntry
 
@@ -147,7 +148,11 @@ class AnthropicExportAdapter:
     def can_handle(self, entry: ManifestEntry, stream: BinaryIO) -> bool:
         if entry.adapter_bucket != "anthropic_export":
             return False
-        return PurePosixPath(entry.relpath).name.lower() in _KNOWN_EXPORT_FILES
+        filename = PurePosixPath(entry.relpath).name.lower()
+        if filename not in _KNOWN_EXPORT_FILES:
+            return False
+        # ChatGPT also ships `conversations.json`; defer those (tree `mapping`) to its adapter.
+        return not (filename == "conversations.json" and is_chatgpt_export_stream(stream))
 
     def extract(
         self,

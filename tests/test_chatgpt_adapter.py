@@ -120,8 +120,12 @@ def test_chatgpt_export_tree_traversal_branch_selection_and_dedupe(tmp_path: Pat
     src = tmp_path / "inputs"
     src.mkdir()
 
-    older = [_build_chatgpt_conversation(conv_id="cgpt-001", title="Vault Design", extra_turn=False)]
-    newer = [_build_chatgpt_conversation(conv_id="cgpt-001", title="Vault Design", extra_turn=True)]
+    older = [
+        _build_chatgpt_conversation(conv_id="cgpt-001", title="Vault Design", extra_turn=False)
+    ]
+    newer = [
+        _build_chatgpt_conversation(conv_id="cgpt-001", title="Vault Design", extra_turn=True)
+    ]
 
     with zipfile.ZipFile(src / "chatgpt-old.zip", "w") as zf:
         zf.writestr("conversations.json", json.dumps(older))
