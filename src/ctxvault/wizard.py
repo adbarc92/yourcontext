@@ -32,6 +32,12 @@ from ctxvault.guides import (
 )
 from ctxvault.ingest import run_ingest
 from ctxvault.llm import LlmClientError
+from ctxvault.llm_guides import (
+    LLM_SETUP_GUIDES,
+    MODEL_RECOMMENDATIONS,
+    LlmSetupGuide,
+    get_llm_setup_guide,
+)
 from ctxvault.models import SignalTier
 from ctxvault.picker import open_in_file_manager, pick_folder
 from ctxvault.progress import create_progress_reporter
@@ -57,12 +63,13 @@ _MAX_ATTEMPTS = 5
 
 _NO_LLM_HINT = (
     "Optional extra: for AI-written context files (CLAUDE.md, AGENTS.md), install a free\n"
-    "local AI app. It runs on this computer only:\n"
-    "  - LM Studio (lmstudio.ai): download a model such as Qwen3 8B, load it, then switch on\n"
-    "    the local server in the Developer tab.\n"
-    "  - Ollama (ollama.com): install it, then run `ollama pull qwen3:8b`.\n"
-    "Then run `ctxvault start` again. Work that is already done is skipped."
+    "local AI app such as LM Studio or Ollama. It runs on this computer only.\n"
+    "Run `ctxvault guides llm` any time for step-by-step setup instructions, then run\n"
+    "`ctxvault start` again. Work that is already done is skipped."
 )
+
+_WIZARD_LLM_GUIDE_IDS: tuple[str, ...] = ("lmstudio", "ollama")
+"""Beginner-friendly runners shown inside the wizard (llama-server is for power users)."""
 
 
 @dataclass(frozen=True)
@@ -168,6 +175,97 @@ def print_all_guides(console: Console) -> None:
         "(terminal) or [bold]ctxvault ui[/bold] (browser). "
         "The same guide is in docs/export-guides.md."
     )
+
+
+# ---------------------------------------------------------------------------
+# Local AI setup guides (shared with `ctxvault guides llm`)
+# ---------------------------------------------------------------------------
+
+
+def print_model_recommendations(console: Console) -> None:
+    """Print the plain-English "Which model fits my computer?" table."""
+    table = Table(title="Which model fits my computer?", show_lines=True)
+    table.add_column("Your computer", style="bold")
+    table.add_column("Recommended model")
+    table.add_column("LM Studio search", style="cyan")
+    table.add_column("Ollama command", style="cyan")
+    table.add_column("Context", justify="right")
+    for rec in MODEL_RECOMMENDATIONS:
+        table.add_row(
+            f"{escape(rec.tier_label)}\n[dim]{escape(rec.memory_hint)}[/dim]",
+            f"{escape(rec.model_name)}\n[dim]{escape(rec.notes)}[/dim]",
+            escape(rec.lm_studio_search),
+            escape(rec.ollama_command),
+            f"{rec.context_tokens:,}",
+        )
+    console.print()
+    console.print(table)
+
+
+def print_llm_setup_guide(console: Console, guide: LlmSetupGuide) -> None:
+    """Print one local AI runner's click-by-click setup instructions."""
+    console.print(f"\n[bold underline cyan]{escape(guide.name)}[/bold underline cyan]")
+    console.print(f"  [bold]Download:[/bold] {escape(guide.download_url)}", soft_wrap=True)
+    console.print(f"  [bold]Best for:[/bold] {escape(guide.best_for)}")
+    console.print(
+        f"  [bold]Local address:[/bold] [cyan]{escape(guide.default_url)}[/cyan] "
+        "[dim](this computer only)[/dim]",
+        soft_wrap=True,
+    )
+    for index, step in enumerate(guide.steps, start=1):
+        console.print(f"  {index}. {_md_to_markup(step)}")
+    console.print(f"  [green]Tip:[/green] {_md_to_markup(guide.tip)}")
+
+
+def _print_llm_intro(console: Console) -> None:
+    console.print("[bold]How to set up a free, 100% local AI (optional)[/bold]")
+    console.print(
+        "ctxvault organizes and archives your exports with no AI at all. A free local AI "
+        "also lets it write CLAUDE.md, AGENTS.md, and context-bundle.md for you."
+    )
+    console.print(
+        "[green]Privacy:[/green] everything runs on [cyan]127.0.0.1[/cyan] (this computer "
+        "only). No cloud API key, no subscription, and nothing leaves your machine."
+    )
+
+
+def _print_llm_outro(console: Console) -> None:
+    console.print(
+        "\nOnce your local AI is running with a model loaded, run [bold]ctxvault start[/bold] "
+        "(or [bold]ctxvault ui[/bold]) and it will be found automatically. "
+        "The same guide is in docs/llm-setup.md."
+    )
+
+
+def print_all_llm_guides(console: Console) -> None:
+    """Print every local AI runner's setup guide plus the model recommendations table."""
+    _print_llm_intro(console)
+    print_model_recommendations(console)
+    for guide in LLM_SETUP_GUIDES:
+        print_llm_setup_guide(console, guide)
+    _print_llm_outro(console)
+
+
+def print_single_llm_guide(console: Console, guide: LlmSetupGuide) -> None:
+    """Print one runner's setup guide plus the model recommendations table."""
+    print_llm_setup_guide(console, guide)
+    print_model_recommendations(console)
+    _print_llm_outro(console)
+
+
+def _print_wizard_llm_guides(console: Console) -> None:
+    """Beginner subset shown inside the wizard: LM Studio and Ollama plus the model table."""
+    _print_llm_intro(console)
+    print_model_recommendations(console)
+    for runner_id in _WIZARD_LLM_GUIDE_IDS:
+        guide = get_llm_setup_guide(runner_id)
+        if guide is not None:
+            print_llm_setup_guide(console, guide)
+    console.print(
+        "\n[dim]Prefer open-source command-line tools? Run "
+        "`ctxvault guides llama-server`.[/dim]"
+    )
+    _print_llm_outro(console)
 
 
 # ---------------------------------------------------------------------------
@@ -392,8 +490,19 @@ def _choose_runner(
         "You can still get an organized, searchable archive of every conversation right now "
         "(organize-only mode)."
     )
-    console.print(f"[dim]{escape(_NO_LLM_HINT)}[/dim]")
-    if confirm_fn("Continue now in organize-only mode (no AI needed)?", True):
+    if confirm_fn(
+        "Would you like step-by-step instructions to set up a free local AI "
+        "(LM Studio / Ollama)?",
+        False,
+    ):
+        _print_wizard_llm_guides(console)
+        console.print(
+            "\nNo need to set it up right now: you can build your organized archive first "
+            "and add the AI step later."
+        )
+    else:
+        console.print(f"[dim]{escape(_NO_LLM_HINT)}[/dim]")
+    if confirm_fn("Continue now in organize-only mode (no Local AI needed)?", True):
         return None, True
     return None, False
 
@@ -527,7 +636,7 @@ def _print_summary(console: Console, vault_dir: Path, outcome: _PipelineOutcome)
     else:
         console.print(
             "  - Want AI-written context files? Start LM Studio or Ollama with a model "
-            "loaded, then run `ctxvault start` again."
+            "loaded, then run `ctxvault start` again (setup steps: `ctxvault guides llm`)."
         )
     console.print(
         f"  - Check progress any time: ctxvault status --vault {escape(str(paths.root))}",
@@ -556,8 +665,9 @@ def run_wizard(
     """Walk a non-technical user from raw exports to an organized vault, step by step.
 
     Asks (in order): show export guides? -> open picker for the exports folder? -> open
-    picker for the vault folder? -> use the detected local AI (or continue organize-only
-    if none is running)? -> open the vault folder when finished?
+    picker for the vault folder? -> use the detected local AI? (or, if none is ready: show
+    Local AI setup instructions? -> continue organize-only?) -> open the vault folder when
+    finished?
     """
     out = console if console is not None else Console()
     _print_welcome(out)

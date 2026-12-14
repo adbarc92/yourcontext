@@ -261,6 +261,91 @@
   }
   .preview-empty { padding: 18px; color: var(--muted); }
 
+  /* View navigation (Organize | Review & Resolve) */
+  .viewnav { max-width: 960px; margin: 0 auto; padding: 10px 20px 0; }
+  .viewnav .tab { font-size: 1.02rem; padding: 10px 20px; }
+  .nav-badge {
+    display: inline-grid; place-items: center; min-width: 22px; height: 22px;
+    padding: 0 7px; margin-left: 6px; border-radius: 999px;
+    background: var(--err-ink); color: #fff; font-size: 0.8rem; font-weight: 700;
+  }
+  .tab[aria-selected="true"] .nav-badge { background: #fff; color: var(--accent-dark); }
+
+  /* Step 3: built-in Local AI setup cards */
+  details.llm-help {
+    margin-top: 18px; border: 1px solid #f1cdb6; background: var(--accent-soft);
+    border-radius: 14px; padding: 12px 16px;
+  }
+  details.llm-help > summary {
+    cursor: pointer; font-weight: 700; color: var(--accent-dark); font-size: 1.05rem;
+  }
+  .llm-help-body { margin-top: 12px; }
+  .llm-help .guide-panel { background: #fff; }
+  .model-title { margin: 20px 0 4px; font-size: 1.1rem; }
+  .table-wrap {
+    overflow-x: auto; margin-top: 8px; border: 1px solid var(--line);
+    border-radius: 12px; background: #fff;
+  }
+  .model-table { width: 100%; border-collapse: collapse; font-size: 0.93rem; }
+  .model-table th, .model-table td {
+    text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top;
+  }
+  .model-table th { background: #fdf7f0; font-size: 0.85rem; color: var(--muted); }
+  .model-table tr:last-child td { border-bottom: none; }
+  .model-table small { display: block; color: var(--muted); margin-top: 2px; }
+
+  /* Review & Resolve */
+  .section-title { display: flex; align-items: center; gap: 10px; margin: 0 0 4px; font-size: 1.25rem; }
+  .count-pill {
+    background: var(--accent-soft); color: var(--accent-dark); border-radius: 999px;
+    padding: 1px 10px; font-size: 0.85rem; font-weight: 700;
+  }
+  .rv-stats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+  .review-list { display: grid; gap: 14px; margin-top: 14px; }
+  .review-card {
+    border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; background: #fffdfa;
+  }
+  .review-card.decided { border-color: #bfe2cb; background: #f6fbf7; }
+  .review-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .review-card-head h4 { margin: 0; font-size: 1.08rem; }
+  .review-card p { margin: 4px 0; }
+  .pill {
+    font-size: 0.78rem; font-weight: 600; border-radius: 999px; padding: 2px 10px;
+    background: #f3ece4; color: var(--muted);
+  }
+  .pill-ok { background: var(--green-soft); color: var(--green); }
+  .pill-no { background: var(--err-bg); color: var(--err-ink); }
+  .option {
+    display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    border: 2px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 10px 0;
+    background: #fff;
+  }
+  .option.chosen { border-color: var(--green); background: var(--green-soft); }
+  .option-body { flex: 1 1 360px; min-width: 0; }
+  .option-label {
+    font-size: 0.76rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    color: var(--muted);
+  }
+  .option-text { margin: 2px 0 4px; font-size: 1.03rem; }
+  .option-meta { color: var(--muted); font-size: 0.88rem; }
+  .evidence {
+    margin: 6px 0 0; padding: 2px 0 2px 12px; border-left: 3px solid var(--line);
+    color: var(--muted); font-style: italic; font-size: 0.9rem;
+  }
+  .btn-ok { background: var(--green); border-color: var(--green); color: #fff; }
+  .btn-ok:hover { background: #256840; border-color: #256840; }
+  .btn-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  details.own-rule { margin-top: 6px; }
+  details.own-rule summary { cursor: pointer; font-weight: 600; color: var(--accent-dark); }
+  details.own-rule .field-row { margin-top: 8px; }
+  .empty-state {
+    color: var(--muted); padding: 14px 16px; border: 1px dashed var(--line);
+    border-radius: 12px; background: #fffdfa;
+  }
+  .alias-names { font-size: 1.03rem; margin: 6px 0; }
+  .step.apply-card { border: 2px solid var(--accent); background: linear-gradient(180deg, #fff, #fff8f2); }
+  .apply-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
+
   footer { text-align: center; color: var(--muted); font-size: 0.9rem; padding: 0 20px 32px; }
 
   @media (max-width: 600px) {
@@ -288,11 +373,22 @@
   </div>
 </header>
 
+<nav class="viewnav" aria-label="Sections">
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab" role="tab" id="navOrganize" aria-controls="viewOrganize"
+            aria-selected="true">&#128450;&#65039; Organize</button>
+    <button type="button" class="tab" role="tab" id="navReview" aria-controls="viewReview"
+            aria-selected="false" tabindex="-1">&#129517; Review &amp; Resolve<span
+            class="nav-badge" id="reviewBadge" title="Items waiting for your decision" hidden>0</span></button>
+  </div>
+</nav>
+
 <main>
   <div id="tokenError" class="callout callout-error" role="alert" hidden>
     This page needs to be opened by running <code>ctxvault ui</code> in a terminal.
   </div>
 
+  <div id="viewOrganize" role="tabpanel" aria-labelledby="navOrganize">
   <!-- Step 1 -->
   <section class="step" aria-labelledby="step1Title">
     <div class="step-head">
@@ -386,6 +482,40 @@
     </div>
     <div class="runner-list" id="runnerList"></div>
 
+    <details class="llm-help" id="llmHelp">
+      <summary>&#128161; Need a free Local AI? Step-by-step setup</summary>
+      <div class="llm-help-body">
+        <p class="muted" style="margin-top: 0;">All three options are free and run only on this
+          computer (<code>127.0.0.1</code>) &mdash; no account, no API key, nothing uploaded.
+          New to this? Start with <strong>LM Studio</strong>: it's a normal point-and-click app.</p>
+        <div class="tabs" role="tablist" id="llmTabs" aria-label="Local AI apps"></div>
+        <div class="guide-panel" id="llmPanel" role="tabpanel">
+          <p class="muted">Loading Local AI setup guides (LM Studio, Ollama, llama-server)&hellip;</p>
+        </div>
+
+        <h3 class="model-title">Which model fits my computer?</h3>
+        <p class="muted" style="margin: 0;">Not sure? Pick the first row &mdash; it runs on most laptops.
+          &ldquo;VRAM&rdquo; is your graphics card's memory; on a Mac, use your total memory.</p>
+        <div class="table-wrap">
+          <table class="model-table">
+            <thead>
+              <tr>
+                <th scope="col">Your computer</th>
+                <th scope="col">Memory</th>
+                <th scope="col">Model to download</th>
+                <th scope="col">Search in LM Studio</th>
+                <th scope="col">Ollama command</th>
+                <th scope="col">Context length</th>
+              </tr>
+            </thead>
+            <tbody id="modelTableBody">
+              <tr><td colspan="6" class="muted">Loading recommendations&hellip;</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+
     <details class="advanced">
       <summary>Advanced options</summary>
       <div class="adv-grid">
@@ -451,6 +581,12 @@
       <p class="result-title" id="resultTitle"></p>
       <div class="muted mono" id="resultVault"></div>
       <ul class="summary-list" id="summaryList"></ul>
+      <div class="callout callout-warn" id="resultReview" hidden>
+        <strong>&#129517; <span id="resultReviewText">A few facts need a quick look.</span></strong>
+        <p style="margin: 4px 0 10px;">ctxvault found facts that disagree or that it wasn't sure
+          about. Settle them with one click each.</p>
+        <button type="button" class="btn btn-accent" id="resultReviewBtn">Review &amp; Resolve &rarr;</button>
+      </div>
       <div class="actions">
         <button type="button" class="btn btn-accent" id="openVaultBtn">&#128194; Open Vault Folder</button>
       </div>
@@ -466,6 +602,78 @@
       </div>
     </div>
   </section>
+  </div>
+
+  <!-- Review & Resolve view -->
+  <div id="viewReview" role="tabpanel" aria-labelledby="navReview" hidden>
+    <section class="step" aria-labelledby="rvTitle">
+      <div class="step-head">
+        <span class="step-num" aria-hidden="true">&#129517;</span>
+        <div>
+          <h2 id="rvTitle">Review &amp; Resolve</h2>
+          <p>ctxvault found a few things it wasn't sure about. Pick what's right with one click.
+            Your choices are saved in your vault (<code>20_context/resolutions.yaml</code> and
+            <code>20_context/aliases.yaml</code>), so they stick every time you rebuild.</p>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom: 0;">
+        <label class="field-label" for="rvVaultPath">Vault Folder</label>
+        <div class="field-row">
+          <input type="text" id="rvVaultPath" autocomplete="off" spellcheck="false"
+                 placeholder="e.g. ~/ctxvault-vault">
+          <button type="button" class="btn" id="rvLoadBtn">&#128260; Load</button>
+        </div>
+        <div class="field-status" id="rvStatus" aria-live="polite"></div>
+      </div>
+      <div class="rv-stats" id="rvStats"></div>
+      <div class="callout callout-error" id="rvError" role="alert" hidden></div>
+    </section>
+
+    <section class="step" aria-labelledby="rvConflictsTitle">
+      <h3 class="section-title" id="rvConflictsTitle">&#9878;&#65039; Unresolved Conflicts
+        <span class="count-pill" id="rvConflictsCount">0</span></h3>
+      <p class="muted" style="margin: 0;">These facts disagree with each other. Keep the one
+        that's right &mdash; or write your own rule in your own words.</p>
+      <div class="review-list" id="rvConflicts"></div>
+    </section>
+
+    <section class="step" aria-labelledby="rvLowTitle">
+      <h3 class="section-title" id="rvLowTitle">&#129300; Uncertain Facts (Low Confidence)
+        <span class="count-pill" id="rvLowCount">0</span></h3>
+      <p class="muted" style="margin: 0;">Local AI wasn't sure about these, so they're left out
+        for now. Keep the ones that are true; ignore the rest.</p>
+      <div class="review-list" id="rvLow"></div>
+    </section>
+
+    <section class="step" aria-labelledby="rvAliasTitle">
+      <h3 class="section-title" id="rvAliasTitle">&#128279; Duplicate Names (Alias Suggestions)
+        <span class="count-pill" id="rvAliasCount">0</span></h3>
+      <p class="muted" style="margin: 0;">These names look like the same thing written
+        differently. Merge them so your notes use one consistent name.</p>
+      <div class="review-list" id="rvAliases"></div>
+    </section>
+
+    <section class="step apply-card" aria-labelledby="rvApplyTitle">
+      <h3 class="section-title" id="rvApplyTitle">&#10024; Apply Changes &amp; Rebuild Exports</h3>
+      <p class="muted" style="margin: 0;" id="rvApplyHint">When you're done choosing, rebuild your
+        context notes and your CLAUDE.md, AGENTS.md, and context bundle.</p>
+      <div class="apply-row">
+        <button type="button" class="btn btn-accent btn-big" id="rvApplyBtn">&#10024; Apply Changes &amp; Rebuild Exports</button>
+        <label class="muted"><input type="checkbox" id="rvPolish" disabled>
+          <span id="rvPolishLabel">Polish with Local AI (scan for Local AI in Step 3 to enable)</span></label>
+      </div>
+      <div class="callout" id="rvApplyResult" role="status" hidden></div>
+
+      <div class="preview">
+        <div class="preview-head">
+          <div class="tabs" role="tablist" id="rvPreviewTabs" aria-label="Exported files"></div>
+          <button type="button" class="btn" id="rvCopyBtn" disabled>&#128203; Copy</button>
+        </div>
+        <pre id="rvPreviewContent" hidden></pre>
+        <div class="preview-empty" id="rvPreviewEmpty">Load your vault to preview its exports.</div>
+      </div>
+    </section>
+  </div>
 </main>
 
 <footer>
@@ -504,9 +712,17 @@
     polling: null,
     pollBusy: false,
     lastVault: null,
-    exportsStatus: {},
-    activePreview: null,
-    previewText: ""
+    llmGuides: [],
+    view: "organize",
+    review: null,
+    reviewVault: null,
+    reviewBusy: false,
+    rvTouched: false
+  };
+  var LLM_TAB_NAMES = {
+    lmstudio: "⭐ LM Studio (Recommended)",
+    ollama: "🦙 Ollama",
+    llama_server: "🛠️ llama-server"
   };
 
   function $(id) { return document.getElementById(id); }
@@ -736,6 +952,7 @@
           setStatus("vaultStatus", "\u2717 This is a file, not a folder. Please choose a folder.", "bad");
         } else if (data.vault_initialized) {
           setStatus("vaultStatus", "\u2713 Existing vault found. New exports will be added to it.", "ok");
+          autoReviewVault(path);
         } else if (data.exists) {
           setStatus("vaultStatus", "\u2713 Folder found. ctxvault will set up your vault inside it.", "ok");
         } else {
@@ -905,12 +1122,121 @@
           $("scanStatus").textContent = "Found a Local AI app, but no model is loaded yet.";
         } else {
           $("scanStatus").textContent = "No Local AI found. Start LM Studio, Ollama, or " +
-            "llama-server with a model loaded and scan again \u2014 or just use Organize & Archive Only.";
+            "llama-server with a model loaded and scan again (see the step-by-step setup below) " +
+            "\u2014 or just use Organize & Archive Only.";
+          $("llmHelp").open = true;
           setAiMode("archive");
         }
       })
       .catch(function (err) { $("scanStatus").textContent = err.message; })
       .then(function () { btn.disabled = false; });
+  }
+
+  function markSelectedTab(container, id) {
+    Array.prototype.forEach.call(container.querySelectorAll(".tab"), function (tab) {
+      var on = tab.getAttribute("data-id") === id;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+    });
+  }
+
+  function renderLlmGuide(guide) {
+    var panel = $("llmPanel");
+    clear(panel);
+    panel.setAttribute("aria-label", guide.name);
+    panel.appendChild(el("h3", null, guide.name));
+    if (guide.best_for) {
+      var best = el("p", "guide-meta");
+      best.appendChild(el("strong", null, "Best for: "));
+      appendRich(best, guide.best_for);
+      panel.appendChild(best);
+    }
+    if (guide.download_url && /^https:\/\//i.test(guide.download_url)) {
+      var short = (LLM_TAB_NAMES[guide.id] || guide.name).replace(/^[^A-Za-z]+/, "")
+        .replace(/\s*\(.*\)$/, "");
+      var link = el("a", "btn btn-accent", "Download " + short + " ↗");
+      link.href = guide.download_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      var wrap = el("p");
+      wrap.appendChild(link);
+      panel.appendChild(wrap);
+    }
+    var list = el("ol");
+    (guide.steps || []).forEach(function (step) {
+      list.appendChild(appendRich(el("li"), step));
+    });
+    panel.appendChild(list);
+    if (guide.default_url) {
+      var addr = el("p", "guide-meta");
+      addr.appendChild(el("strong", null, "Local address: "));
+      addr.appendChild(el("code", null, guide.default_url));
+      addr.appendChild(document.createTextNode(" (this computer only)"));
+      panel.appendChild(addr);
+    }
+    if (guide.tip) {
+      var tip = el("div", "callout callout-tip");
+      tip.appendChild(el("strong", null, "Tip: "));
+      appendRich(tip, guide.tip);
+      panel.appendChild(tip);
+    }
+  }
+
+  function selectLlmGuide(id) {
+    markSelectedTab($("llmTabs"), id);
+    state.llmGuides.forEach(function (g) { if (g.id === id) { renderLlmGuide(g); } });
+  }
+
+  function renderModelTable(models) {
+    var body = $("modelTableBody");
+    clear(body);
+    if (!models.length) {
+      var none = el("tr");
+      var cell = el("td", "muted", "No recommendations available.");
+      cell.colSpan = 6;
+      none.appendChild(cell);
+      body.appendChild(none);
+      return;
+    }
+    models.forEach(function (m) {
+      var row = el("tr");
+      var who = el("td");
+      who.appendChild(el("strong", null, m.tier_label));
+      if (m.notes) { who.appendChild(el("small", null, m.notes)); }
+      row.appendChild(who);
+      row.appendChild(el("td", null, m.memory_hint));
+      row.appendChild(el("td", null, m.model_name));
+      var search = el("td");
+      search.appendChild(el("code", null, m.lm_studio_search));
+      row.appendChild(search);
+      var cmd = el("td");
+      cmd.appendChild(el("code", null, m.ollama_command));
+      row.appendChild(cmd);
+      row.appendChild(el("td", null, fmtNum(m.context_tokens) + " tokens"));
+      body.appendChild(row);
+    });
+  }
+
+  function loadLlmGuides() {
+    return api("/api/llm-guides").then(function (data) {
+      state.llmGuides = data.guides || [];
+      var tabs = $("llmTabs");
+      clear(tabs);
+      state.llmGuides.forEach(function (guide) {
+        var tab = el("button", "tab", LLM_TAB_NAMES[guide.id] || guide.name);
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("data-id", guide.id);
+        tab.addEventListener("click", function () { selectLlmGuide(guide.id); });
+        tabs.appendChild(tab);
+      });
+      if (state.llmGuides.length) { selectLlmGuide(state.llmGuides[0].id); }
+      renderModelTable(data.models || []);
+    }).catch(function (err) {
+      var panel = $("llmPanel");
+      clear(panel);
+      panel.appendChild(el("p", "muted", "Couldn't load the Local AI guides: " + err.message));
+    });
   }
 
   // ---------------------------------------------------------------- Step 4: run
@@ -1101,7 +1427,7 @@
       var notes = "\uD83D\uDCDD Updated " + fmtNum(s.context_files_updated) + " context notes";
       if (s.unresolved_conflicts) {
         notes += " \u2014 " + fmtNum(s.unresolved_conflicts) +
-          " conflicting facts are waiting for you in 90_review/conflicts.md";
+          " conflicting facts are waiting for you in Review & Resolve";
       }
       lines.push(notes + ".");
       var names = (s.exports || []).map(function (e) { return e.name; });
@@ -1127,76 +1453,495 @@
     summaryLines(s).forEach(function (line) { list.appendChild(el("li", null, line)); });
     $("openVaultNote").hidden = true;
     $("resultBox").hidden = false;
-    loadExportsStatus();
+    mainPreview.refresh(state.lastVault);
+    updateReviewBadge();
+    autoReviewVault(state.lastVault);
   }
 
-  function loadExportsStatus() {
-    if (!state.lastVault) { return; }
-    api("/api/status?vault=" + encodeURIComponent(state.lastVault))
-      .then(function (status) {
-        var present = {};
-        (status.exports || []).forEach(function (e) { present[e.name] = !!e.exists; });
-        state.exportsStatus = present;
-        renderPreviewTabs();
-        var first = null;
-        PREVIEW_FILES.forEach(function (f) { if (!first && present[f]) { first = f; } });
-        loadPreview(first || "CLAUDE.md");
+  // A self-contained CLAUDE.md / AGENTS.md / context-bundle.md previewer (used twice).
+  function makePreview(ids) {
+    var p = { vault: null, present: {}, active: null, text: "" };
+
+    p.message = function (message) {
+      p.text = "";
+      $(ids.copy).disabled = true;
+      $(ids.content).hidden = true;
+      $(ids.empty).textContent = message;
+      $(ids.empty).hidden = false;
+    };
+
+    p.renderTabs = function () {
+      var tabs = $(ids.tabs);
+      clear(tabs);
+      PREVIEW_FILES.forEach(function (name) {
+        var tab = el("button", "tab");
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-selected", p.active === name ? "true" : "false");
+        tab.appendChild(document.createTextNode(name));
+        if (p.present[name] === false) {
+          tab.appendChild(el("span", "tab-missing", " (not yet)"));
+        }
+        tab.addEventListener("click", function () { p.load(name); });
+        tabs.appendChild(tab);
+      });
+    };
+
+    p.load = function (name) {
+      p.active = name;
+      p.renderTabs();
+      if (!p.vault) { p.message("Run ctxvault first to create this file."); return; }
+      if (p.present[name] === false) {
+        p.message(name + " hasn't been created yet. It is built when you run with " +
+          "Local AI (Step 3) or click \u201cApply Changes & Rebuild Exports\u201d.");
+        return;
+      }
+      var vault = p.vault;
+      p.message("Loading " + name + "\u2026");
+      api("/api/preview?vault=" + encodeURIComponent(vault) + "&file=" + encodeURIComponent(name))
+        .then(function (data) {
+          if (p.active !== name || p.vault !== vault) { return; }
+          p.text = data.content || "";
+          var pre = $(ids.content);
+          pre.textContent = p.text || "(This file is empty.)";
+          pre.hidden = false;
+          $(ids.empty).hidden = true;
+          $(ids.copy).disabled = !p.text;
+        })
+        .catch(function (err) {
+          if (p.active === name && p.vault === vault) { p.message(err.message); }
+        });
+    };
+
+    p.refresh = function (vault) {
+      if (!vault) { return; }
+      p.vault = vault;
+      api("/api/status?vault=" + encodeURIComponent(vault))
+        .then(function (status) {
+          if (p.vault !== vault) { return; }
+          var present = {};
+          (status.exports || []).forEach(function (e) { present[e.name] = !!e.exists; });
+          p.present = present;
+          var keep = p.active && present[p.active] ? p.active : null;
+          PREVIEW_FILES.forEach(function (f) { if (!keep && present[f]) { keep = f; } });
+          p.load(keep || "CLAUDE.md");
+        })
+        .catch(function () {
+          if (p.vault !== vault) { return; }
+          p.present = {};
+          p.load(p.active || "CLAUDE.md");
+        });
+    };
+
+    p.copy = function () {
+      var btn = $(ids.copy);
+      var text = p.text;
+      if (!text) { return; }
+      var done = function (ok) {
+        btn.textContent = ok ? "\u2713 Copied!" : "Copy failed - select the text instead";
+        setTimeout(function () { btn.textContent = "\ud83d\udccb Copy"; }, 1800);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); },
+          function () { done(fallbackCopy(text)); });
+      } else {
+        done(fallbackCopy(text));
+      }
+    };
+
+    return p;
+  }
+
+  var mainPreview = makePreview({
+    tabs: "previewTabs", content: "previewContent", empty: "previewEmpty", copy: "copyBtn"
+  });
+  var reviewPreview = makePreview({
+    tabs: "rvPreviewTabs", content: "rvPreviewContent", empty: "rvPreviewEmpty", copy: "rvCopyBtn"
+  });
+
+  // ---------------------------------------------------------------- Review & Resolve
+
+  function setView(view) {
+    state.view = view === "review" ? "review" : "organize";
+    var isReview = state.view === "review";
+    $("viewOrganize").hidden = isReview;
+    $("viewReview").hidden = !isReview;
+    $("navOrganize").setAttribute("aria-selected", isReview ? "false" : "true");
+    $("navReview").setAttribute("aria-selected", isReview ? "true" : "false");
+    $("navOrganize").tabIndex = isReview ? -1 : 0;
+    $("navReview").tabIndex = isReview ? 0 : -1;
+    if (isReview) {
+      syncPolishOption();
+      if (!$("rvVaultPath").value.trim()) {
+        $("rvVaultPath").value = state.lastVault || $("vaultPath").value.trim();
+      }
+      loadReview(false);
+    }
+    window.scrollTo(0, 0);
+  }
+
+  function showRvError(message) {
+    var box = $("rvError");
+    box.textContent = message || "";
+    box.hidden = !message;
+  }
+
+  function openCount(review) {
+    if (!review) { return 0; }
+    if (typeof review.open_count === "number") { return review.open_count; }
+    return (review.conflicts || []).filter(function (c) { return !c.resolution; }).length +
+      (review.low_confidence || []).filter(function (r) { return !r.decision; }).length +
+      (review.alias_suggestions || []).filter(function (a) { return !a.accepted; }).length;
+  }
+
+  function updateReviewBadge() {
+    var count = openCount(state.review);
+    var badge = $("reviewBadge");
+    badge.textContent = String(count);
+    badge.hidden = count === 0;
+    $("navReview").setAttribute("aria-label", "Review & Resolve" +
+      (count ? " (" + count + " item" + (count === 1 ? "" : "s") + " waiting)" : ""));
+    var showInResult = count > 0 && !!state.lastVault && state.reviewVault === state.lastVault;
+    $("resultReview").hidden = !showInResult;
+    if (showInResult) {
+      $("resultReviewText").textContent = count === 1
+        ? "1 item needs a quick look."
+        : count + " items need a quick look.";
+    }
+  }
+
+  // Quietly point Review & Resolve at a vault the user just used (unless they chose another).
+  function autoReviewVault(vault) {
+    if (!vault) { return; }
+    if (state.rvTouched && $("rvVaultPath").value.trim()) { return; }
+    $("rvVaultPath").value = vault;
+    loadReview(true);
+  }
+
+  function loadReview(quiet) {
+    var vault = $("rvVaultPath").value.trim();
+    if (!vault) {
+      if (!quiet) {
+        setStatus("rvStatus", "Choose your vault folder (the one from Step 2), then click Load.", "bad");
+      }
+      return Promise.resolve();
+    }
+    if (!quiet) {
+      showRvError("");
+      setStatus("rvStatus", "Loading items to review\u2026", "");
+    }
+    return api("/api/review?vault=" + encodeURIComponent(vault))
+      .then(function (data) {
+        if ($("rvVaultPath").value.trim() !== vault) { return; }
+        state.reviewVault = vault;
+        setReview(data);
+        var count = openCount(data);
+        setStatus("rvStatus", count
+          ? "\u2713 Loaded. " + count + " item" + (count === 1 ? "" : "s") + " waiting for you."
+          : "\u2713 Loaded. Nothing waiting \u2014 you're all caught up! \ud83c\udf89", "ok");
+        if (!quiet || state.view === "review") { reviewPreview.refresh(vault); }
       })
-      .catch(function () {
-        state.exportsStatus = {};
-        renderPreviewTabs();
-        loadPreview("CLAUDE.md");
+      .catch(function (err) {
+        if (quiet) { return; }
+        state.reviewVault = null;
+        setReview(null);
+        setStatus("rvStatus", err.message, "bad");
       });
   }
 
-  function renderPreviewTabs() {
-    var tabs = $("previewTabs");
-    clear(tabs);
-    PREVIEW_FILES.forEach(function (name) {
-      var tab = el("button", "tab");
-      tab.type = "button";
-      tab.setAttribute("role", "tab");
-      tab.setAttribute("aria-selected", state.activePreview === name ? "true" : "false");
-      tab.appendChild(document.createTextNode(name));
-      if (state.exportsStatus[name] === false) {
-        tab.appendChild(el("span", "tab-missing", " (not yet)"));
-      }
-      tab.addEventListener("click", function () { loadPreview(name); });
-      tabs.appendChild(tab);
+  function setReview(review) {
+    state.review = review;
+    renderReview();
+    updateReviewBadge();
+  }
+
+  function setReviewBusy(on) {
+    state.reviewBusy = on;
+    Array.prototype.forEach.call($("viewReview").querySelectorAll("button, input"), function (n) {
+      // The polish box and Copy button manage their own enabled state.
+      if (n.id !== "rvPolish" && n.id !== "rvCopyBtn") { n.disabled = on; }
     });
+    syncPolishOption();
   }
 
-  function showPreviewMessage(message) {
-    state.previewText = "";
-    $("copyBtn").disabled = true;
-    $("previewContent").hidden = true;
-    $("previewEmpty").textContent = message;
-    $("previewEmpty").hidden = false;
-  }
-
-  function loadPreview(name) {
-    state.activePreview = name;
-    renderPreviewTabs();
-    if (!state.lastVault) { showPreviewMessage("Run ctxvault first to create this file."); return; }
-    if (state.exportsStatus[name] === false) {
-      showPreviewMessage(name + " hasn't been created yet. It is built when you run with " +
-        "Local AI (Step 3).");
+  function reviewAction(path, payload, doneMessage) {
+    if (state.reviewBusy) { return; }
+    if (!state.reviewVault) {
+      showRvError("Load your vault first (enter its folder above and click Load).");
       return;
     }
-    showPreviewMessage("Loading " + name + "\u2026");
-    api("/api/preview?vault=" + encodeURIComponent(state.lastVault) +
-        "&file=" + encodeURIComponent(name))
+    payload.vault = state.reviewVault;
+    showRvError("");
+    setReviewBusy(true);
+    api(path, { method: "POST", body: payload })
       .then(function (data) {
-        if (state.activePreview !== name) { return; }
-        state.previewText = data.content || "";
-        var pre = $("previewContent");
-        pre.textContent = state.previewText || "(This file is empty.)";
-        pre.hidden = false;
-        $("previewEmpty").hidden = true;
-        $("copyBtn").disabled = !state.previewText;
+        setReview(data.review);
+        setStatus("rvStatus", "\u2713 " + doneMessage +
+          " Click \u201cApply Changes & Rebuild Exports\u201d when you're ready.", "ok");
+      })
+      .catch(function (err) { showRvError(err.message); })
+      .then(function () { setReviewBusy(false); });
+  }
+
+  function pct(value) {
+    var n = Number(value || 0);
+    return Math.round(Math.max(0, Math.min(1, n)) * 100) + "%";
+  }
+
+  function baseName(path) {
+    var parts = String(path || "").split(/[\\/]/);
+    return parts[parts.length - 1] || "";
+  }
+
+  function emptyState(text) {
+    return el("div", "empty-state", text);
+  }
+
+  function actionButton(label, chosen, onClick) {
+    var btn = el("button", "btn " + (chosen ? "btn-ok" : "btn-accent"), label);
+    btn.type = "button";
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function renderConflict(c) {
+    var resolution = c.resolution || null;
+    var winners = resolution ? (resolution.winner_claim_ids || []) : [];
+    var override = resolution ? resolution.override_statement : null;
+    var card = el("article", "review-card" + (resolution ? " decided" : ""));
+    var head = el("div", "review-card-head");
+    head.appendChild(el("h4", null, c.subject || "Conflicting facts"));
+    if (c.kind) { head.appendChild(el("span", "pill", c.kind)); }
+    if (resolution) {
+      head.appendChild(el("span", "pill pill-ok", "\u2713 Decided \u2014 applies when you rebuild"));
+    }
+    card.appendChild(head);
+    card.appendChild(el("p", "muted", "Which one is right?"));
+
+    (c.claims || []).forEach(function (claim, idx) {
+      var letter = String.fromCharCode(65 + (idx % 26));
+      var chosen = !override && winners.indexOf(claim.id) !== -1;
+      var opt = el("div", "option" + (chosen ? " chosen" : ""));
+      var body = el("div", "option-body");
+      body.appendChild(el("div", "option-label", "Option " + letter));
+      body.appendChild(el("p", "option-text", claim.statement));
+      var meta = [claim.valid_from ? "Since " + claim.valid_from : "Undated",
+        pct(claim.confidence) + " sure"];
+      if (claim.source_archive) { meta.push("From " + baseName(claim.source_archive)); }
+      body.appendChild(el("div", "option-meta", meta.join(" \u00b7 ")));
+      if (claim.evidence_quote && claim.evidence_quote !== claim.statement) {
+        body.appendChild(el("blockquote", "evidence", "\u201c" + claim.evidence_quote + "\u201d"));
+      }
+      opt.appendChild(body);
+      opt.appendChild(actionButton(chosen ? "\u2713 Keeping this one" : "Keep this one", chosen,
+        function () {
+          reviewAction("/api/review/resolve",
+            { conflict_id: c.id, winner_claim_ids: [claim.id] },
+            "Saved: keeping option " + letter + " for \u201c" + (c.subject || c.id) + "\u201d.");
+        }));
+      card.appendChild(opt);
+    });
+
+    var own = el("details", "own-rule");
+    own.open = !!override;
+    own.appendChild(el("summary", null, override
+      ? "\u2713 Using my own rule (edit)"
+      : "\u270d\ufe0f None of these? Write my own rule"));
+    var row = el("div", "field-row");
+    var input = el("input");
+    input.type = "text";
+    input.maxLength = 4000;
+    input.placeholder = "e.g. Keep answers short unless I ask for detail.";
+    input.setAttribute("aria-label", "Your own rule for " + (c.subject || c.id));
+    input.value = override || "";
+    var save = actionButton("Use my rule", !!override, function () {
+      var text = input.value.trim();
+      if (!text) {
+        showRvError("Type your rule first, or pick one of the options above.");
+        input.focus();
+        return;
+      }
+      reviewAction("/api/review/resolve", { conflict_id: c.id, override_statement: text },
+        "Saved your own rule for \u201c" + (c.subject || c.id) + "\u201d.");
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); save.click(); }
+    });
+    row.appendChild(input);
+    row.appendChild(save);
+    own.appendChild(row);
+    card.appendChild(own);
+    return card;
+  }
+
+  function renderLowConfidence(item) {
+    var decision = item.decision || null;
+    var card = el("article", "review-card" + (decision ? " decided" : ""));
+    var head = el("div", "review-card-head");
+    head.appendChild(el("h4", null, item.subject || "Uncertain fact"));
+    head.appendChild(el("span", "pill", pct(item.confidence) + " sure"));
+    if (decision === "promoted") {
+      head.appendChild(el("span", "pill pill-ok", "\u2713 Keeping \u2014 applies when you rebuild"));
+    } else if (decision === "rejected") {
+      head.appendChild(el("span", "pill pill-no", "\u2717 Ignoring \u2014 applies when you rebuild"));
+    }
+    card.appendChild(head);
+    card.appendChild(el("p", "option-text", item.statement));
+    if (item.source_archive) {
+      card.appendChild(el("div", "option-meta", "From " + baseName(item.source_archive)));
+    }
+    var buttons = el("div", "btn-row");
+    buttons.appendChild(actionButton(
+      decision === "promoted" ? "\u2713 Kept" : "\ud83d\udc4d Keep (Promote)",
+      decision === "promoted",
+      function () {
+        reviewAction("/api/review/promote", { claim_id: item.id }, "Saved: keeping this fact.");
+      }));
+    var ignore = el("button", "btn" + (decision === "rejected" ? " btn-ok" : ""),
+      decision === "rejected" ? "\u2713 Ignored" : "\ud83d\uddd1\ufe0f Ignore (Reject)");
+    ignore.type = "button";
+    ignore.addEventListener("click", function () {
+      reviewAction("/api/review/reject", { claim_id: item.id, reason: "Ignored in Review & Resolve" },
+        "Saved: ignoring this fact.");
+    });
+    buttons.appendChild(ignore);
+    card.appendChild(buttons);
+    return card;
+  }
+
+  function renderAlias(s) {
+    var accepted = !!s.accepted;
+    var card = el("article", "review-card" + (accepted ? " decided" : ""));
+    var head = el("div", "review-card-head");
+    head.appendChild(el("h4", null, s.canonical));
+    if (accepted) {
+      head.appendChild(el("span", "pill pill-ok", "\u2713 Merged \u2014 applies when you rebuild"));
+    }
+    card.appendChild(head);
+    var names = el("p", "alias-names");
+    names.appendChild(document.createTextNode("Also written as: "));
+    (s.aliases || []).forEach(function (a, i) {
+      if (i) { names.appendChild(document.createTextNode(", ")); }
+      names.appendChild(el("code", null, a));
+    });
+    card.appendChild(names);
+    card.appendChild(el("p", "muted", "Merging means your notes will always say \u201c" +
+      s.canonical + "\u201d."));
+    var buttons = el("div", "btn-row");
+    buttons.appendChild(actionButton(accepted ? "\u2713 Merged" : "\ud83d\udd17 Merge Alias", accepted,
+      function () {
+        reviewAction("/api/review/alias", { canonical: s.canonical, aliases: s.aliases || [] },
+          "Saved: merged into \u201c" + s.canonical + "\u201d.");
+      }));
+    card.appendChild(buttons);
+    return card;
+  }
+
+  function renderReview() {
+    var r = state.review;
+    var conflicts = r ? r.conflicts || [] : [];
+    var low = r ? r.low_confidence || [] : [];
+    var aliases = r ? r.alias_suggestions || [] : [];
+    var notLoaded = "Load your vault above to see what needs reviewing.";
+
+    $("rvConflictsCount").textContent = String(conflicts.length);
+    $("rvLowCount").textContent = String(low.length);
+    $("rvAliasCount").textContent = String(aliases.length);
+
+    var cBox = $("rvConflicts");
+    clear(cBox);
+    if (!r) { cBox.appendChild(emptyState(notLoaded)); }
+    else if (!conflicts.length) { cBox.appendChild(emptyState("\ud83c\udf89 No conflicting facts. Nice!")); }
+    else { conflicts.forEach(function (c) { cBox.appendChild(renderConflict(c)); }); }
+
+    var lBox = $("rvLow");
+    clear(lBox);
+    if (!r) { lBox.appendChild(emptyState(notLoaded)); }
+    else if (!low.length) { lBox.appendChild(emptyState("\ud83c\udf89 No uncertain facts.")); }
+    else { low.forEach(function (item) { lBox.appendChild(renderLowConfidence(item)); }); }
+
+    var aBox = $("rvAliases");
+    clear(aBox);
+    if (!r) { aBox.appendChild(emptyState(notLoaded)); }
+    else if (!aliases.length) { aBox.appendChild(emptyState("\ud83c\udf89 No duplicate names found.")); }
+    else { aliases.forEach(function (s) { aBox.appendChild(renderAlias(s)); }); }
+
+    var stats = $("rvStats");
+    clear(stats);
+    if (r) {
+      stats.appendChild(el("span", "pill", "\u2696\ufe0f " + conflicts.length + " conflicts"));
+      stats.appendChild(el("span", "pill", "\ud83e\udd14 " + low.length + " uncertain facts"));
+      stats.appendChild(el("span", "pill", "\ud83d\udd17 " + aliases.length + " duplicate names"));
+      stats.appendChild(el("span", "pill pill-ok", "Saved so far: " + fmtNum(r.resolved_count) +
+        " resolved, " + fmtNum(r.promoted_count) + " kept, " + fmtNum(r.rejected_count) + " ignored"));
+    }
+
+    var pending = r && typeof r.pending_count === "number" ? r.pending_count : 0;
+    $("rvApplyHint").textContent = pending
+      ? "You have " + pending + " decision" + (pending === 1 ? "" : "s") + " waiting to be applied. " +
+        "Rebuild now to update your context notes and your CLAUDE.md, AGENTS.md, and context bundle."
+      : "When you're done choosing, rebuild your context notes and your CLAUDE.md, AGENTS.md, " +
+        "and context bundle.";
+  }
+
+  function syncPolishOption() {
+    var box = $("rvPolish");
+    var label = $("rvPolishLabel");
+    if (state.selectedRunner && aiMode() === "ai") {
+      box.disabled = state.reviewBusy;
+      label.textContent = "Polish with Local AI (" + state.selectedRunner.name +
+        (state.selectedModel ? ", " + state.selectedModel : "") + ")";
+    } else {
+      box.checked = false;
+      box.disabled = true;
+      label.textContent = "Polish with Local AI (scan for Local AI in Step 3 to enable)";
+    }
+  }
+
+  function onApply() {
+    if (state.reviewBusy) { return; }
+    var vault = state.reviewVault || $("rvVaultPath").value.trim();
+    if (!vault) {
+      showRvError("Choose your vault folder above and click Load first.");
+      return;
+    }
+    var useAi = $("rvPolish").checked && !!state.selectedRunner && aiMode() === "ai";
+    var payload = {
+      vault: vault,
+      no_synth_llm: !useAi,
+      base_url: useAi ? state.selectedRunner.base_url : null,
+      model: useAi ? (state.selectedModel || null) : null
+    };
+    var result = $("rvApplyResult");
+    result.hidden = true;
+    showRvError("");
+    setReviewBusy(true);
+    $("rvApplyBtn").textContent = "\u23f3 Rebuilding\u2026";
+    api("/api/review/apply", { method: "POST", body: payload })
+      .then(function (data) {
+        state.reviewVault = vault;
+        setReview(data.review);
+        var names = (data.exports || []).map(function (e) { return e.name; });
+        var msg = "\u2713 Done! Updated " + fmtNum(data.files_updated) + " context notes" +
+          (names.length ? " and rebuilt " + names.join(", ") : "") + ". ";
+        msg += data.unresolved_conflicts
+          ? fmtNum(data.unresolved_conflicts) + " conflict" +
+            (data.unresolved_conflicts === 1 ? " still needs" : "s still need") + " a decision."
+          : "No conflicts left \ud83c\udf89";
+        result.className = "callout callout-ok";
+        result.textContent = msg;
+        result.hidden = false;
+        reviewPreview.refresh(vault);
+        if (state.lastVault === vault && !$("resultBox").hidden) { mainPreview.refresh(vault); }
       })
       .catch(function (err) {
-        if (state.activePreview === name) { showPreviewMessage(err.message); }
+        result.className = "callout callout-error";
+        result.textContent = err.message;
+        result.hidden = false;
+      })
+      .then(function () {
+        $("rvApplyBtn").textContent = "\u2728 Apply Changes & Rebuild Exports";
+        setReviewBusy(false);
       });
   }
 
@@ -1212,22 +1957,6 @@
     try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
     document.body.removeChild(area);
     return ok;
-  }
-
-  function onCopy() {
-    var btn = $("copyBtn");
-    var text = state.previewText;
-    if (!text) { return; }
-    var done = function (ok) {
-      btn.textContent = ok ? "\u2713 Copied!" : "Copy failed - select the text instead";
-      setTimeout(function () { btn.textContent = "\uD83D\uDCCB Copy"; }, 1800);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function () { done(true); },
-        function () { done(fallbackCopy(text)); });
-    } else {
-      done(fallbackCopy(text));
-    }
   }
 
   function onOpenVault() {
@@ -1286,11 +2015,27 @@
     });
     $("scanBtn").addEventListener("click", onScan);
     $("runBtn").addEventListener("click", onRun);
-    $("copyBtn").addEventListener("click", onCopy);
+    $("copyBtn").addEventListener("click", function () { mainPreview.copy(); });
     $("openVaultBtn").addEventListener("click", onOpenVault);
 
+    $("navOrganize").addEventListener("click", function () { setView("organize"); });
+    $("navReview").addEventListener("click", function () { setView("review"); });
+    $("resultReviewBtn").addEventListener("click", function () {
+      if (state.lastVault) { $("rvVaultPath").value = state.lastVault; }
+      setView("review");
+    });
+    $("rvLoadBtn").addEventListener("click", function () { loadReview(false); });
+    $("rvVaultPath").addEventListener("input", function () { state.rvTouched = true; });
+    $("rvVaultPath").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); loadReview(false); }
+    });
+    $("rvApplyBtn").addEventListener("click", onApply);
+    $("rvCopyBtn").addEventListener("click", function () { reviewPreview.copy(); });
+
     syncAiMode();
+    renderReview();
     loadGuides();
+    loadLlmGuides();
     loadDefaults();
     resumeJob();
   }

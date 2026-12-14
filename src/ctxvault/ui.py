@@ -28,7 +28,7 @@ import subprocess
 import threading
 import time
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -42,14 +42,23 @@ from urllib.parse import parse_qs, urlsplit
 from ctxvault.config import RawMode
 from ctxvault.db import ManifestDB
 from ctxvault.detect import detect_local_runners
-from ctxvault.export import run_export
+from ctxvault.export import ExportResult, run_export
 from ctxvault.extract import run_extract
 from ctxvault.guides import EXPORTS_FOLDER_NAME, PROVIDER_GUIDES, check_cloud_sync_path
 from ctxvault.ingest import run_ingest
 from ctxvault.llm import LlmClientError
+from ctxvault.llm_guides import LLM_SETUP_GUIDES, MODEL_RECOMMENDATIONS
 from ctxvault.models import SignalTier
 from ctxvault.picker import open_in_file_manager, pick_files, pick_folder
 from ctxvault.reports import write_triage_reports
+from ctxvault.review_api import (
+    ReviewError,
+    accept_alias,
+    load_review_state,
+    promote_claim,
+    reject_claim,
+    resolve_conflict,
+)
 from ctxvault.security import LoopbackError, validate_loopback_url
 from ctxvault.synthesize import DirtyContextError, run_synthesize
 from ctxvault.tier import run_tier
@@ -83,8 +92,14 @@ _VALID_TIERS: tuple[SignalTier, ...] = ("A", "B", "C")
 _VALID_RAW_MODES: tuple[RawMode, ...] = ("hardlink", "copy", "reference")
 _DEFAULT_VAULT_NAME = "ctxvault-vault"
 
+_MAX_REVIEW_IDS = 64
+_MAX_RULE_CHARS = 4000
+_MAX_NOTE_CHARS = 1000
+
 # Native dialogs are modal; never let two of them stack up from concurrent requests.
 _PICKER_LOCK = threading.Lock()
+# Only one "Apply Changes & Rebuild Exports" may run at a time (it rewrites 20_context/).
+_APPLY_LOCK = threading.Lock()
 
 _Json = dict[str, Any]
 _Response = tuple[int, _Json]
@@ -545,19 +560,23 @@ def _run_pipeline(request: _RunRequest, job: _JobManager) -> _Json:
             "chunks_failed": extract_summary.chunks_failed,
             "context_files_updated": synth_summary.files_updated,
             "unresolved_conflicts": synth_summary.unresolved_conflicts,
-            "exports": [
-                {
-                    "name": res.output_path.name,
-                    "bytes": res.bytes_written,
-                    "budget_bytes": res.budget_bytes,
-                    "included": res.included_count,
-                    "overflow": res.overflow_count,
-                }
-                for res in export_results
-            ],
+            "exports": _export_rows(export_results),
         }
     )
     return summary
+
+
+def _export_rows(export_results: Sequence[ExportResult]) -> list[_Json]:
+    return [
+        {
+            "name": res.output_path.name,
+            "bytes": res.bytes_written,
+            "budget_bytes": res.budget_bytes,
+            "included": res.included_count,
+            "overflow": res.overflow_count,
+        }
+        for res in export_results
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +693,19 @@ def _api_open_folder(app: LocalUiServer, req: _ApiRequest) -> _Response:
     return HTTPStatus.OK, {"opened": opened, "path": str(path.absolute())}
 
 
+def _optional_loopback_url(body: _Json) -> str | None:
+    base_url = _optional_str(body, "base_url")
+    if base_url is None:
+        return None
+    try:
+        return validate_loopback_url(base_url)
+    except LoopbackError as exc:
+        raise _ApiError(
+            HTTPStatus.BAD_REQUEST,
+            f"For your privacy, only AI running on this computer can be used: {exc}",
+        ) from exc
+
+
 def _parse_run_request(body: _Json) -> _RunRequest:
     raw_inputs = body.get("inputs")
     if isinstance(raw_inputs, str):
@@ -713,15 +745,7 @@ def _parse_run_request(body: _Json) -> _RunRequest:
     except OSError as exc:
         raise _ApiError(HTTPStatus.BAD_REQUEST, f"Can't use that folder: {exc}") from exc
 
-    base_url = _optional_str(body, "base_url")
-    if base_url is not None:
-        try:
-            base_url = validate_loopback_url(base_url)
-        except LoopbackError as exc:
-            raise _ApiError(
-                HTTPStatus.BAD_REQUEST,
-                f"For your privacy, only AI running on this computer can be used: {exc}",
-            ) from exc
+    base_url = _optional_loopback_url(body)
 
     raw_tiers = body.get("tiers")
     tiers: list[SignalTier] = []
@@ -775,6 +799,11 @@ def _api_run(app: LocalUiServer, req: _ApiRequest) -> _Response:
             HTTPStatus.CONFLICT,
             "ctxvault is already organizing your files. Please wait for it to finish.",
         )
+    if _APPLY_LOCK.locked():
+        raise _ApiError(
+            HTTPStatus.CONFLICT,
+            "ctxvault is rebuilding your exports from your review choices. Please wait.",
+        )
     run_request = _parse_run_request(req.body)
     job_id = app.jobs.start(run_request)
     return HTTPStatus.ACCEPTED, {"job_id": job_id, "status": "running"}
@@ -824,6 +853,178 @@ def _api_preview(app: LocalUiServer, req: _ApiRequest) -> _Response:
     return HTTPStatus.OK, {"file": filename, "content": content, "bytes": size}
 
 
+def _api_llm_guides(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    guides = [
+        {
+            "id": guide.id,
+            "name": guide.name,
+            "download_url": guide.download_url,
+            "best_for": guide.best_for,
+            "default_url": guide.default_url,
+            "steps": list(guide.steps),
+            "tip": guide.tip,
+        }
+        for guide in LLM_SETUP_GUIDES
+    ]
+    models = [
+        {
+            "tier_label": rec.tier_label,
+            "memory_hint": rec.memory_hint,
+            "model_name": rec.model_name,
+            "lm_studio_search": rec.lm_studio_search,
+            "ollama_command": rec.ollama_command,
+            "context_tokens": rec.context_tokens,
+            "notes": rec.notes,
+        }
+        for rec in MODEL_RECOMMENDATIONS
+    ]
+    return HTTPStatus.OK, {"guides": guides, "models": models}
+
+
+# -- Review & Resolve ------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _review_errors() -> Iterator[None]:
+    """Map expected review-layer failures to friendly 400 responses."""
+    try:
+        yield
+    except ReviewError as exc:
+        raise _ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+    except OSError as exc:
+        raise _ApiError(HTTPStatus.BAD_REQUEST, _friendly_error(exc)) from exc
+
+
+def _review_vault(raw: str) -> Path:
+    vault = _to_path(raw, field="vault folder")
+    try:
+        initialized = resolve_vault_paths(vault).config_path.is_file()
+    except (OSError, ValueError) as exc:
+        raise _ApiError(HTTPStatus.BAD_REQUEST, f"Can't read that vault: {exc}") from exc
+    if not initialized:
+        raise _ApiError(
+            HTTPStatus.BAD_REQUEST,
+            "There's no ctxvault vault in that folder yet. Organize your exports first.",
+        )
+    return vault
+
+
+def _body_vault(body: _Json) -> Path:
+    return _review_vault(_require_str(body, "vault", field="vault folder"))
+
+
+def _body_str_list(body: _Json, key: str, *, required: bool, what: str) -> list[str] | None:
+    value = body.get(key)
+    if value is None:
+        if required:
+            raise _ApiError(HTTPStatus.BAD_REQUEST, f"Please choose at least one {what}.")
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise _ApiError(HTTPStatus.BAD_REQUEST, f"'{key}' must be a list of text values.")
+    if len(value) > _MAX_REVIEW_IDS:
+        raise _ApiError(HTTPStatus.BAD_REQUEST, f"Please choose at most {_MAX_REVIEW_IDS} items.")
+    return [str(v) for v in value]
+
+
+def _review_ok(vault: Path) -> _Response:
+    with _review_errors():
+        review = load_review_state(vault)
+    return HTTPStatus.OK, {"ok": True, "review": review}
+
+
+def _api_review(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    vault = _review_vault(_query_str(req, "vault", field="vault folder"))
+    with _review_errors():
+        review = load_review_state(vault)
+    return HTTPStatus.OK, review
+
+
+def _api_review_resolve(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_vault(body)
+    conflict_id = _require_str(body, "conflict_id", field="conflict")
+    winners = _body_str_list(body, "winner_claim_ids", required=False, what="fact to keep")
+    override = _optional_str(body, "override_statement", max_chars=_MAX_RULE_CHARS)
+    note = _optional_str(body, "note", max_chars=_MAX_NOTE_CHARS) or ""
+    with _review_errors():
+        resolve_conflict(
+            vault,
+            conflict_id=conflict_id,
+            winner_claim_ids=winners,
+            override_statement=override,
+            note=note,
+        )
+    return _review_ok(vault)
+
+
+def _api_review_reject(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_vault(body)
+    claim_id = _require_str(body, "claim_id", field="fact")
+    reason = _optional_str(body, "reason", max_chars=_MAX_NOTE_CHARS) or ""
+    with _review_errors():
+        reject_claim(vault, claim_id=claim_id, reason=reason)
+    return _review_ok(vault)
+
+
+def _api_review_promote(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_vault(body)
+    claim_id = _require_str(body, "claim_id", field="fact")
+    with _review_errors():
+        promote_claim(vault, claim_id=claim_id)
+    return _review_ok(vault)
+
+
+def _api_review_alias(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_vault(body)
+    canonical = _require_str(body, "canonical", field="name to keep")
+    aliases = _body_str_list(body, "aliases", required=True, what="alias") or []
+    with _review_errors():
+        accept_alias(vault, canonical=canonical, aliases=aliases)
+    return _review_ok(vault)
+
+
+def _api_review_apply(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_vault(body)
+    no_synth_llm = _body_bool(body, "no_synth_llm", default=False)
+    base_url = _optional_loopback_url(body)
+    model = _optional_str(body, "model", max_chars=256)
+    if app.jobs.is_running():
+        raise _ApiError(
+            HTTPStatus.CONFLICT,
+            "ctxvault is still organizing your files. Apply your changes when it finishes.",
+        )
+    if not _APPLY_LOCK.acquire(blocking=False):
+        raise _ApiError(
+            HTTPStatus.CONFLICT, "ctxvault is already rebuilding your exports. Please wait."
+        )
+    try:
+        # The human review choices just written to 20_context/*.yaml are exactly the
+        # "dirty" edits synthesis must read, so the Git cleanliness guard is skipped here.
+        synth = run_synthesize(
+            vault,
+            allow_dirty=True,
+            use_llm=not no_synth_llm,
+            base_url=base_url,
+            model=model,
+        )
+        export_results = run_export(vault, fmt="all")
+    finally:
+        _APPLY_LOCK.release()
+    with _review_errors():
+        review = load_review_state(vault)
+    return HTTPStatus.OK, {
+        "ok": True,
+        "unresolved_conflicts": synth.unresolved_conflicts,
+        "files_updated": synth.files_updated,
+        "exports": _export_rows(export_results),
+        "review": review,
+    }
+
+
 _ROUTES: dict[tuple[str, str], Callable[[LocalUiServer, _ApiRequest], _Response]] = {
     ("GET", "/api/guides"): _api_guides,
     ("GET", "/api/defaults"): _api_defaults,
@@ -835,6 +1036,13 @@ _ROUTES: dict[tuple[str, str], Callable[[LocalUiServer, _ApiRequest], _Response]
     ("GET", "/api/job"): _api_job,
     ("GET", "/api/status"): _api_status,
     ("GET", "/api/preview"): _api_preview,
+    ("GET", "/api/llm-guides"): _api_llm_guides,
+    ("GET", "/api/review"): _api_review,
+    ("POST", "/api/review/resolve"): _api_review_resolve,
+    ("POST", "/api/review/reject"): _api_review_reject,
+    ("POST", "/api/review/promote"): _api_review_promote,
+    ("POST", "/api/review/alias"): _api_review_alias,
+    ("POST", "/api/review/apply"): _api_review_apply,
 }
 
 
