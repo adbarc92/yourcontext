@@ -6,17 +6,17 @@
 
 - **Updated:** 2026-12-13
 - **Branch:** `main`
-- **Focus:** v0.1 public-ready release with non-technical visual browser UI (`ctxvault ui`), interactive terminal wizard (`ctxvault start`), provider export guides, native OS folder picker, and Claude + Claude Code + ChatGPT + Google Gemini Takeout support
+- **Focus:** v0.1 public-ready release — full Stage 0–4 pipeline (Claude, Claude Code, ChatGPT, Google Gemini Takeout, PDF/DOCX/MD), local `127.0.0.1` browser UI with Local AI setup cards & visual Review/Conflict Resolver, interactive wizard, and cross-platform CI
 - **Next steps:**
-  - Real-world dogfooding run against a local vault and local LLM server (`ctxvault ui`, `ctxvault doctor`, or `ctxvault run`)
-  - Set real GitHub repository URL in `README.md` and `pyproject.toml` before publishing publicly
+  - Real-world dogfooding run against a private local vault (`ctxvault ui`, `ctxvault doctor`, or `ctxvault run`)
+  - Replace placeholder GitHub URL (`https://github.com/ctxvault/ctxvault`) in `README.md` and `pyproject.toml` before publishing publicly
   - Optional: publish clean orphan initial commit to public GitHub remote (so pre-scrub local commits are not exposed)
 
 ## Session log
-### 2026-12-13 — Non-technical UX, local browser UI, and Gemini Takeout support
-- Added `GeminiTakeoutAdapter` (`MyActivity.json` and `MyActivity.html`, cross-format UTC logical-ID dedupe, Tier B)
-- Added provider-by-provider export instructions (`src/ctxvault/guides.py`, `docs/export-guides.md`, `ctxvault guides`), native OS folder/file picker (`src/ctxvault/picker.py`) with cloud-sync path warnings, and loopback local LLM auto-detector (`src/ctxvault/detect.py`)
-- Added security-hardened loopback-only local browser app (`ctxvault ui`, `127.0.0.1`, per-launch CSRF token, strict CSP, zero external CDNs, live progress polling, safe export preview) and plain-English interactive terminal wizard (`ctxvault start`)
+### 2026-12-13 — Local LLM setup guides and visual Review & Conflict Resolver
+- Recorded ADR `docs/decisions/0001-local-browser-ui-and-llm-setup-guides.md`
+- Added `src/ctxvault/llm_guides.py`, `docs/llm-setup.md`, `ctxvault guides llm|lmstudio|ollama`, and wizard inline Local AI setup offer
+- Added `src/ctxvault/review_api.py`, `/api/llm-guides` + `/api/review/*` endpoints in `src/ctxvault/ui.py`, Step 3 Local AI setup cards, and the visual `Review & Resolve` tab in `src/ctxvault/ui_assets/index.html`
 
-### 2026-12-13 — Public readiness, ChatGPT adapter, and CLI UX upgrades
-- Added `ChatGPTExportAdapter`, TTY-safe live Rich progress bars, 30-second offline `ctxvault demo`, `ctxvault status` dashboard, guided `ctxvault run`, MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md`, public `README.md`, and cross-platform GitHub Actions CI
+### 2026-12-13 — Non-technical UX, local browser UI, and Gemini Takeout support
+- Added `GeminiTakeoutAdapter`, provider export guides (`docs/export-guides.md`), native OS folder picker with cloud-sync warnings, loopback local LLM auto-detector, `ctxvault ui`, and `ctxvault start`
