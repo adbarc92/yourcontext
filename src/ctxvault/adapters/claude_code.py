@@ -34,38 +34,50 @@ def _scrub_base64(text: str) -> str:
 
 
 def is_claude_code_jsonl_stream(stream: BinaryIO) -> bool:
-    """Sniff the first few JSONL lines to detect Claude Code transcripts regardless of path."""
+    """Sniff the first few JSONL lines (handling oversized lines) to detect Claude Code logs."""
     pos = stream.tell()
     try:
-        sample = stream.read(32 * 1024)
+        checked = 0
+        for _ in range(12):
+            raw_line = stream.readline(256 * 1024)
+            if not raw_line:
+                break
+            stripped = raw_line.decode("utf-8", errors="ignore").strip()
+            if not stripped:
+                continue
+            checked += 1
+            if raw_line.endswith(b"\n"):
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    obj = None
+                if isinstance(obj, dict):
+                    if "sessionId" in obj or "parentUuid" in obj:
+                        return True
+                    rec_type = obj.get("type")
+                    if (
+                        isinstance(rec_type, str)
+                        and rec_type in _CLAUDE_JSONL_TYPES
+                        and any(
+                            k in obj for k in ("message", "text", "uuid", "snapshot", "summary")
+                        )
+                    ):
+                        return True
+            else:
+                # Oversized single line (>256 KB, e.g. file-history-snapshot / base64):
+                # check JSON key prefixes and skip remainder of line.
+                if (
+                    '"sessionId"' in stripped
+                    or '"parentUuid"' in stripped
+                    or '"file-history-snapshot"' in stripped
+                ):
+                    return True
+                while chunk := stream.readline(256 * 1024):
+                    if chunk.endswith(b"\n"):
+                        break
+        return False
     finally:
         stream.seek(pos)
-
-    lines = sample.decode("utf-8", errors="ignore").splitlines()
-    checked = 0
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        checked += 1
-        if checked > 12:
-            break
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if "sessionId" in obj or "parentUuid" in obj:
-            return True
-        rec_type = obj.get("type")
-        if (
-            isinstance(rec_type, str)
-            and rec_type in _CLAUDE_JSONL_TYPES
-            and any(k in obj for k in ("message", "text", "uuid", "snapshot", "summary"))
-        ):
-            return True
-    return False
 
 
 def _extract_turn_text(record: dict[str, Any], max_tool_chars: int) -> tuple[str | None, str]:
@@ -165,7 +177,7 @@ class ClaudeCodeAdapter:
         asset_ref: str | None = None,
     ) -> Iterator[NormalizedDoc]:
         if entry.extension == ".jsonl":
-            yield from self._extract_jsonl_session(entry, stream, config)
+            yield from self._extract_jsonl_session(entry, stream, config, asset_ref=asset_ref)
             return
 
         rel_display = entry_display_relpath(entry)
@@ -203,6 +215,8 @@ class ClaudeCodeAdapter:
         entry: ManifestEntry,
         stream: BinaryIO,
         config: PipelineConfig,
+        *,
+        asset_ref: str | None = None,
     ) -> Iterator[NormalizedDoc]:
         rel_display = entry_display_relpath(entry)
         src_hash = entry_source_hash(entry)
@@ -245,7 +259,11 @@ class ClaudeCodeAdapter:
 
             turn_count += 1
             if not truncated:
-                ts_tag = f" ({normalize_timestamp(raw_ts)})" if raw_ts is not None else ""
+                ts_tag = (
+                    f" ({normalize_timestamp(raw_ts, entry.mtime_iso)})"
+                    if raw_ts is not None
+                    else ""
+                )
                 block = f"## {role}{ts_tag}\n\n{body}"
                 if total_chars + len(block) > char_cap:
                     truncated = True
@@ -284,6 +302,7 @@ class ClaudeCodeAdapter:
             body_markdown=markdown,
             source_hash=src_hash,
             source_relpath=rel_display,
+            asset_ref=asset_ref,
             message_count=turn_count,
             size_bytes=entry.size_bytes,
         )

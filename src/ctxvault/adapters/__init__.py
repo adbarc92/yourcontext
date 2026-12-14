@@ -75,7 +75,7 @@ def entry_source_hash(entry: ManifestEntry) -> str:
 
 
 def normalize_timestamp(value: Any, fallback: str | None = None) -> str:
-    """Normalize ISO-8601 strings or Unix timestamps to UTC ISO-8601 `...Z`."""
+    """Normalize ISO-8601 strings or Unix timestamps to whole-second UTC ISO-8601 `...Z`."""
     if isinstance(value, str):
         cleaned = value.strip()
         if cleaned:
@@ -83,7 +83,7 @@ def normalize_timestamp(value: Any, fallback: str | None = None) -> str:
                 dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=UTC)
-                return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             except ValueError:
                 pass
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -91,7 +91,12 @@ def normalize_timestamp(value: Any, fallback: str | None = None) -> str:
             ts = float(value)
             if ts > 1e12:
                 ts /= 1000.0
-            return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
+            return (
+                datetime.fromtimestamp(ts, tz=UTC)
+                .replace(microsecond=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
         except (OSError, OverflowError, ValueError):
             pass
 

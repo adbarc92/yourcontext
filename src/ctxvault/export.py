@@ -48,8 +48,7 @@ class _ContextEntry:
 
 
 def _clean_export_body(body: str) -> str:
-    cleaned = _FENCE_COMMENT_RE.sub("", body).strip()
-    return cleaned
+    return _FENCE_COMMENT_RE.sub("", body).strip()
 
 
 def _load_context_entries(context_dir: Path) -> list[_ContextEntry]:
@@ -90,32 +89,54 @@ def _load_context_entries(context_dir: Path) -> list[_ContextEntry]:
     return entries
 
 
-def _render_overflow_index(omitted: list[_ContextEntry]) -> str:
-    if not omitted:
+def _render_overflow_rows(omitted: list[_ContextEntry], max_bytes: int) -> str:
+    """Render an `## Additional Context Index` strictly within *max_bytes*."""
+    if not omitted or max_bytes <= 0:
         return ""
-    lines = [
-        "## Additional Context Index",
-        "",
-        "| File | Summary |",
-        "|---|---|",
-    ]
-    for item in omitted:
-        safe_summary = item.summary.replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| `20_context/{item.relpath}` | {safe_summary} |")
-    return "\n".join(lines)
+    table_header = "## Additional Context Index\n\n| File | Summary |\n|---|---|"
+    if len(table_header.encode("utf-8")) > max_bytes:
+        return ""
+
+    rows: list[str] = []
+    for idx, item in enumerate(omitted):
+        safe_summary = item.summary.replace("|", "\\|").replace("\n", " ")[:120]
+        row = f"| `20_context/{item.relpath}` | {safe_summary} |"
+        remaining_after = len(omitted) - idx - 1
+        tail_row = (
+            f"| _...and {remaining_after} more files in `20_context/`_ | Browse `20_context/` |"
+            if remaining_after > 0
+            else ""
+        )
+        candidate_lines = [table_header, *rows, row]
+        if tail_row:
+            candidate_lines.append(tail_row)
+        if len("\n".join(candidate_lines).encode("utf-8")) <= max_bytes:
+            rows.append(row)
+        else:
+            unlisted = len(omitted) - idx
+            summary_row = (
+                f"| _...and {unlisted} more files in `20_context/`_ | Browse `20_context/` |"
+            )
+            with_summary = "\n".join([table_header, *rows, summary_row])
+            if len(with_summary.encode("utf-8")) <= max_bytes:
+                rows.append(summary_row)
+            break
+
+    if not rows:
+        summary_row = (
+            f"| _{len(omitted)} additional files in `20_context/`_ | Browse `20_context/` |"
+        )
+        candidate = f"{table_header}\n{summary_row}"
+        return candidate if len(candidate.encode("utf-8")) <= max_bytes else ""
+    return "\n".join([table_header, *rows])
 
 
-def _assemble_export(
-    header: str,
-    included: list[_ContextEntry],
-    omitted: list[_ContextEntry],
-) -> str:
+def _assemble_sections(header: str, included: list[_ContextEntry], overflow_text: str) -> str:
     sections: list[str] = [header]
     for item in included:
         sections.append(item.body)
-    overflow = _render_overflow_index(omitted)
-    if overflow:
-        sections.append(overflow)
+    if overflow_text:
+        sections.append(overflow_text)
     return "\n\n---\n\n".join(sections).rstrip() + "\n"
 
 
@@ -138,23 +159,35 @@ def _compile_target(
     matching.sort(key=lambda e: e.updated_at, reverse=True)
     matching.sort(key=lambda e: e.priority)
 
+    # Reserve a bounded overflow margin when more files remain so high-priority inline files
+    # are never starved by a huge overflow index (e.g., 100+ files in 20_context/).
+    reserved_overflow = min(max(220, budget_bytes // 5), 600)
+    separator_overhead = len(b"\n\n---\n\n")
+
     included: list[_ContextEntry] = []
     omitted: list[_ContextEntry] = []
 
     for idx, candidate in enumerate(matching):
-        remaining_after = matching[idx + 1 :]
-        trial = _assemble_export(header, [*included, candidate], [*omitted, *remaining_after])
-        if len(trial.encode("utf-8")) <= budget_bytes:
+        has_more = bool(omitted) or (idx + 1 < len(matching))
+        margin = (reserved_overflow + separator_overhead) if has_more else 0
+        trial_body = _assemble_sections(header, [*included, candidate], "")
+        if len(trial_body.encode("utf-8")) + margin <= budget_bytes:
             included.append(candidate)
         else:
             omitted.append(candidate)
 
-    final_text = _assemble_export(header, included, omitted)
-    # Safety check: if a tiny budget cannot fit all included + omitted rows, shed lowest priority
-    while included and len(final_text.encode("utf-8")) > budget_bytes:
-        popped = included.pop()
-        omitted.insert(0, popped)
-        final_text = _assemble_export(header, included, omitted)
+    base_text = _assemble_sections(header, included, "")
+    base_bytes = len(base_text.encode("utf-8"))
+    overflow_text = ""
+    if omitted:
+        avail_for_overflow = budget_bytes - base_bytes - separator_overhead
+        overflow_text = _render_overflow_rows(omitted, avail_for_overflow)
+
+    final_text = _assemble_sections(header, included, overflow_text)
+    # Final hard budget guard
+    if len(final_text.encode("utf-8")) > budget_bytes:
+        final_bytes = final_text.encode("utf-8")[:budget_bytes]
+        final_text = final_bytes.decode("utf-8", errors="ignore").rstrip() + "\n"
 
     out_path = exports_dir / filename
     exports_dir.mkdir(parents=True, exist_ok=True)
@@ -192,7 +225,4 @@ def run_export(
         ("claude", "agents", "bundle") if fmt == "all" else (fmt,)
     )
     entries = _load_context_entries(paths.context_dir)
-    return [
-        _compile_target(t, entries, budgets[t], paths.exports_dir)
-        for t in targets
-    ]
+    return [_compile_target(t, entries, budgets[t], paths.exports_dir) for t in targets]

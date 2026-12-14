@@ -29,9 +29,13 @@ def _scrub_inline_base64(text: str) -> str:
 
 
 def _iter_json_records(stream: BinaryIO) -> Iterator[dict[str, Any]]:
-    """Stream top-level JSON array items via `ijson`, or handle object-wrapped exports."""
+    """Stream top-level JSON array items via `ijson`, stripping UTF-8 BOM if present."""
+    bom = stream.read(3)
+    start_offset = 3 if bom == b"\xef\xbb\xbf" else 0
+    stream.seek(start_offset)
+
     prefix_bytes = stream.read(256)
-    stream.seek(0)
+    stream.seek(start_offset)
     first_char = ""
     for ch in prefix_bytes.decode("utf-8", errors="ignore"):
         if not ch.isspace():
@@ -45,7 +49,7 @@ def _iter_json_records(stream: BinaryIO) -> Iterator[dict[str, Any]]:
                     yield item
             return
         except Exception:
-            stream.seek(0)
+            stream.seek(start_offset)
 
     try:
         loaded = json.load(stream)
@@ -130,13 +134,20 @@ def _format_message_content(msg: dict[str, Any], max_tool_chars: int) -> str:
     return "\n\n".join(p.strip() for p in parts if p.strip())
 
 
+_KNOWN_EXPORT_FILES: frozenset[str] = frozenset(
+    {"conversations.json", "projects.json", "memories.json", "users.json"}
+)
+
+
 class AnthropicExportAdapter:
     """Adapter for `conversations.json`, `projects.json`, and `memories.json`."""
 
     name = "anthropic_export"
 
     def can_handle(self, entry: ManifestEntry, stream: BinaryIO) -> bool:
-        return entry.adapter_bucket == "anthropic_export"
+        if entry.adapter_bucket != "anthropic_export":
+            return False
+        return PurePosixPath(entry.relpath).name.lower() in _KNOWN_EXPORT_FILES
 
     def extract(
         self,

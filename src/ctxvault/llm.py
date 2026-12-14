@@ -11,7 +11,6 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from ctxvault.config import LlmConfig
-from ctxvault.models import estimate_tokens_text
 from ctxvault.security import create_local_http_client, validate_loopback_url
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -19,26 +18,46 @@ TModel = TypeVar("TModel", bound=BaseModel)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.DOTALL | re.IGNORECASE)
 
+# Conservative ratio for chunk budgeting so code/JSON/URLs never overflow model context
+_CONSERVATIVE_CHARS_PER_TOKEN = 3.0
+
 
 class LlmClientError(RuntimeError):
     """Raised when a local LLM call fails or returns invalid structured output after retries."""
 
 
-def extract_json_payload(raw_text: str) -> Any:
-    """Extract a JSON object/value from raw LLM text, stripping `<think>` and code fences."""
-    cleaned = _THINK_BLOCK_RE.sub("", raw_text).strip()
-    fence = _CODE_FENCE_RE.search(cleaned)
-    if fence:
-        cleaned = fence.group(1).strip()
+def _conservative_tokens(text: str) -> int:
+    stripped = text.strip()
+    if not stripped:
+        return 0
+    return max(1, int(len(stripped) / _CONSERVATIVE_CHARS_PER_TOKEN))
 
+
+def extract_json_payload(raw_text: str) -> Any:
+    """Extract a JSON value from raw LLM text, trying direct JSON parse before fence stripping."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text).strip()
+
+    # 1. Try direct JSON parse first so strings containing markdown code fences survive intact
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            return json.loads(cleaned[start : end + 1])
-        raise
+        pass
+
+    # 2. Strip outer markdown code fence if the whole response is wrapped
+    fence = _CODE_FENCE_RE.search(cleaned)
+    if fence:
+        fenced_body = fence.group(1).strip()
+        try:
+            return json.loads(fenced_body)
+        except json.JSONDecodeError:
+            pass
+
+    # 3. Last resort: extract outermost {...} object
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return json.loads(cleaned[start : end + 1])
+    raise json.JSONDecodeError("No JSON object found in response", cleaned, 0)
 
 
 def chunk_text(
@@ -53,13 +72,12 @@ def chunk_text(
     if max_chunk_tokens < 64:
         raise ValueError("max_chunk_tokens must be >= 64")
 
-    max_chars = max(128, int(max_chunk_tokens * 3.5))
-    overlap_chars = min(max_chars // 4, max(0, int(overlap_tokens * 3.5)))
+    max_chars = max(128, int(max_chunk_tokens * _CONSERVATIVE_CHARS_PER_TOKEN))
+    overlap_chars = min(max_chars // 4, max(0, int(overlap_tokens * _CONSERVATIVE_CHARS_PER_TOKEN)))
 
-    if estimate_tokens_text(cleaned) <= max_chunk_tokens and len(cleaned) <= max_chars:
+    if _conservative_tokens(cleaned) <= max_chunk_tokens and len(cleaned) <= max_chars:
         return [cleaned]
 
-    # Break into atomic pieces <= max_chars (paragraphs -> lines -> hard slices)
     pieces: list[str] = []
     for para in cleaned.split("\n\n"):
         p = para.strip()
@@ -85,7 +103,7 @@ def chunk_text(
             current = piece
             continue
         candidate = f"{current}\n\n{piece}"
-        if len(candidate) <= max_chars and estimate_tokens_text(candidate) <= max_chunk_tokens:
+        if len(candidate) <= max_chars and _conservative_tokens(candidate) <= max_chunk_tokens:
             current = candidate
         else:
             chunks.append(current)
@@ -94,7 +112,7 @@ def chunk_text(
                 with_overlap = f"{tail}\n\n{piece}" if tail else piece
                 if (
                     len(with_overlap) <= max_chars
-                    and estimate_tokens_text(with_overlap) <= max_chunk_tokens
+                    and _conservative_tokens(with_overlap) <= max_chunk_tokens
                 ):
                     current = with_overlap
                 else:
@@ -183,6 +201,8 @@ class LocalLlmClient:
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise LlmClientError("Local LLM response missing choices[0].")
+        if choices[0].get("finish_reason") == "length":
+            raise LlmClientError("Local LLM response truncated (finish_reason='length').")
         message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
@@ -198,7 +218,7 @@ class LocalLlmClient:
         max_tokens: int | None = None,
         retries: int = 1,
     ) -> TModel:
-        """Request strict JSON matching *schema_model*, with automatic validation repair retry."""
+        """Request strict JSON matching *schema_model*, with bounded validation repair retry."""
         messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -234,17 +254,22 @@ class LocalLlmClient:
             except (json.JSONDecodeError, ValidationError, ValueError) as exc:
                 last_error = str(exc)
                 if attempt < retries:
-                    messages.append({"role": "assistant", "content": raw_content})
-                    messages.append(
+                    # Clip retry feedback so attempt 2 stays strictly inside context budget
+                    clipped_reply = raw_content[:1000]
+                    clipped_err = last_error[:500]
+                    messages = [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                        {"role": "assistant", "content": clipped_reply},
                         {
                             "role": "user",
                             "content": (
-                                "Your previous reply failed JSON/schema validation with error:\n"
-                                f"{last_error}\n\n"
+                                "Your previous reply failed JSON/schema validation:\n"
+                                f"{clipped_err}\n\n"
                                 "Return ONLY valid JSON matching the requested schema."
                             ),
-                        }
-                    )
+                        },
+                    ]
 
         raise LlmClientError(
             f"Local LLM output failed validation after {retries + 1} attempts: {last_error}"

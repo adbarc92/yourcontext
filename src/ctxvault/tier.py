@@ -1,13 +1,16 @@
-"""Stage 2 deterministic signal tiering (A/B/C) and optional near-duplicate detection."""
+"""Stage 2 deterministic signal tiering (A/B/C) and optional MinHash near-duplicate detection."""
 
 from __future__ import annotations
 
+import hashlib
+import heapq
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ctxvault.config import load_config
-from ctxvault.db import ManifestDB
+from ctxvault.db import ArchiveDocRow, ManifestDB
 from ctxvault.models import (
     SignalTier,
     estimate_tokens_text,
@@ -24,13 +27,13 @@ _TIER_B_SOURCE_TYPES: frozenset[str] = frozenset(
 )
 
 _MIN_TIER_B_TOKENS = 20
-_MAX_TIER_B_TOKENS = 60_000
 _WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_MINHASH_K = 64
 
 
 @dataclass(frozen=True)
 class NearDuplicatePair:
-    """Two Tier A/B archive documents with high lexical overlap."""
+    """Two Tier A/B archive documents with high MinHash lexical overlap."""
 
     doc_a_id: str
     doc_a_path: str
@@ -56,6 +59,7 @@ def classify_tier(
     token_estimate: int,
     needs_ocr: bool,
     body_text: str,
+    max_tier_b_tokens: int = 250_000,
 ) -> SignalTier:
     """Deterministically assign Signal Tier A (high), B (medium), or C (archive-only)."""
     if needs_ocr:
@@ -69,23 +73,37 @@ def classify_tier(
         return "A" if token_estimate > 0 else "C"
 
     if source_type in _TIER_B_SOURCE_TYPES:
-        if token_estimate < _MIN_TIER_B_TOKENS or token_estimate > _MAX_TIER_B_TOKENS:
+        if token_estimate < _MIN_TIER_B_TOKENS or token_estimate > max_tier_b_tokens:
             return "C"
         return "B"
 
     return "C"
 
 
-def _word_shingles(text: str, k: int = 3) -> frozenset[str]:
+def _minhash_signature(
+    text: str, *, shingle_k: int = 3, sig_size: int = _MINHASH_K
+) -> frozenset[int]:
+    """Compute a compact bottom-K 64-bit blake2b MinHash sketch (low RAM, no timestamp bias)."""
     words = _WORD_RE.findall(text.lower())
-    if len(words) < k:
-        return frozenset(words)
-    # Cap shingles per doc so comparisons remain fast on large vaults
-    limit = min(len(words) - k + 1, 1500)
-    return frozenset(" ".join(words[i : i + k]) for i in range(limit))
+    if not words:
+        return frozenset()
+    if len(words) < shingle_k:
+        shingles = [" ".join(words)]
+    else:
+        limit = min(len(words) - shingle_k + 1, 2000)
+        shingles = [" ".join(words[i : i + shingle_k]) for i in range(limit)]
+
+    hashes: set[int] = set()
+    for sh in shingles:
+        digest = hashlib.blake2b(sh.encode("utf-8"), digest_size=8).digest()
+        hashes.add(int.from_bytes(digest, "big"))
+
+    if len(hashes) <= sig_size:
+        return frozenset(hashes)
+    return frozenset(heapq.nsmallest(sig_size, hashes))
 
 
-def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+def _jaccard_ints(a: frozenset[int], b: frozenset[int]) -> float:
     if not a or not b:
         return 0.0
     union = len(a | b)
@@ -93,24 +111,19 @@ def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
 
 
 def _find_near_duplicates(
-    candidates: list[tuple[str, str, frozenset[str]]],
+    candidates: list[tuple[str, str, frozenset[int]]],
     threshold: float,
 ) -> list[NearDuplicatePair]:
-    """Find near-duplicate pairs using inverted-index pruning + exact Jaccard."""
-    # Inverted index on rare/sampled shingles keeps comparison sub-quadratic
-    posting: dict[str, list[int]] = {}
-    for idx, (_, _, shingles) in enumerate(candidates):
-        if not shingles:
-            continue
-        # Sample up to 64 lexicographically smallest shingles (MinHash-style prefilter)
-        sample = sorted(shingles)[:64]
-        for sh in sample:
-            posting.setdefault(sh, []).append(idx)
+    """Find near-duplicate pairs via inverted index over compact MinHash sketches."""
+    posting: dict[int, list[int]] = {}
+    for idx, (_, _, sig) in enumerate(candidates):
+        for h in sig:
+            posting.setdefault(h, []).append(idx)
 
     checked_pairs: set[tuple[int, int]] = set()
     results: list[NearDuplicatePair] = []
     for doc_indices in posting.values():
-        if len(doc_indices) < 2 or len(doc_indices) > 200:
+        if len(doc_indices) < 2 or len(doc_indices) > 250:
             continue
         for i_pos in range(len(doc_indices)):
             i = doc_indices[i_pos]
@@ -120,7 +133,7 @@ def _find_near_duplicates(
                 if pair in checked_pairs:
                     continue
                 checked_pairs.add(pair)
-                sim = _jaccard(candidates[pair[0]][2], candidates[pair[1]][2])
+                sim = _jaccard_ints(candidates[pair[0]][2], candidates[pair[1]][2])
                 if sim >= threshold:
                     results.append(
                         NearDuplicatePair(
@@ -167,7 +180,7 @@ def run_tier(
     near_dedupe: bool = False,
     threshold: float | None = None,
 ) -> TierSummary:
-    """Assign deterministic Signal Tiers (A/B/C) across `10_archive/` and update SQLite."""
+    """Assign deterministic Signal Tiers (A/B/C) across `10_archive/` and sync SQLite."""
     paths = resolve_vault_paths(vault_dir)
     if not paths.config_path.is_file():
         raise FileNotFoundError(
@@ -175,15 +188,22 @@ def run_tier(
         )
     cfg = load_config(paths.config_path)
     effective_threshold = threshold if threshold is not None else cfg.pipeline.near_dupe_threshold
+    max_tier_b = cfg.pipeline.max_tier_b_tokens
 
     tier_counts: dict[SignalTier, int] = {"A": 0, "B": 0, "C": 0}
     tier_tokens: dict[SignalTier, int] = {"A": 0, "B": 0, "C": 0}
-    nd_candidates: list[tuple[str, str, frozenset[str]]] = []
+    nd_candidates: list[tuple[str, str, frozenset[int]]] = []
 
     archive_files = sorted(paths.archive_dir.rglob("*.md"))
+    seen_doc_ids: set[str] = set()
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
     db = ManifestDB(paths.manifest_db_path)
     try:
         db.init_schema()
+        existing_rows = {row.doc_id: row for row in db.list_archive_docs()}
+        pending_ops = 0
+
         for md_path in archive_files:
             raw = md_path.read_text(encoding="utf-8")
             meta, body = parse_frontmatter_doc(raw)
@@ -191,27 +211,64 @@ def run_tier(
                 continue
 
             doc_id = str(meta["id"])
+            seen_doc_ids.add(doc_id)
             source_type = str(meta.get("source_type", "document"))
             needs_ocr = bool(meta.get("needs_ocr", False))
             token_est = estimate_tokens_text(body)
+            rel = md_path.relative_to(paths.archive_dir).as_posix()
 
             tier = classify_tier(
                 source_type=source_type,
                 token_estimate=token_est,
                 needs_ocr=needs_ocr,
                 body_text=body,
+                max_tier_b_tokens=max_tier_b,
             )
-            meta["signal_tier"] = tier
-            meta["token_estimate"] = token_est
-            md_path.write_text(render_frontmatter_doc(meta, body), encoding="utf-8")
-            db.update_archive_tier(doc_id, tier, token_est)
+
+            # Avoid rewriting disk files unnecessarily when frontmatter already matches
+            if meta.get("signal_tier") != tier or meta.get("token_estimate") != token_est:
+                meta["signal_tier"] = tier
+                meta["token_estimate"] = token_est
+                md_path.write_text(render_frontmatter_doc(meta, body), encoding="utf-8")
+
+            if doc_id in existing_rows:
+                db.update_archive_tier(doc_id, tier, token_est, commit=False)
+            else:
+                db.upsert_archive_doc(
+                    ArchiveDocRow(
+                        doc_id=doc_id,
+                        logical_id=str(meta["logical_id"]) if meta.get("logical_id") else None,
+                        source_type=source_type,
+                        archive_relpath=rel,
+                        source_hash=str(meta.get("source_hash") or ""),
+                        source_relpath=str(meta.get("source_relpath") or rel),
+                        created_at=str(meta.get("created_at") or now_iso),
+                        updated_at=str(meta.get("updated_at") or now_iso),
+                        title=str(meta.get("title") or md_path.stem),
+                        signal_tier=tier,
+                        token_estimate=token_est,
+                        needs_ocr=needs_ocr,
+                        asset_ref=str(meta["asset_ref"]) if meta.get("asset_ref") else None,
+                        message_count=1,
+                        size_bytes=len(body.encode("utf-8")),
+                        ingested_at=now_iso,
+                    ),
+                    commit=False,
+                )
+
+            pending_ops += 1
+            if pending_ops >= 250:
+                db.commit()
+                pending_ops = 0
 
             tier_counts[tier] += 1
             tier_tokens[tier] += token_est
 
             if near_dedupe and tier in {"A", "B"}:
-                rel = md_path.relative_to(paths.archive_dir).as_posix()
-                nd_candidates.append((doc_id, rel, _word_shingles(body)))
+                nd_candidates.append((doc_id, rel, _minhash_signature(body)))
+
+        db.delete_archive_docs_not_in(seen_doc_ids, commit=False)
+        db.commit()
     finally:
         db.close()
 

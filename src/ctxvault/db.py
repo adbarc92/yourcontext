@@ -119,6 +119,15 @@ class ManifestDB:
     def close(self) -> None:
         self._conn.close()
 
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def has_run(self, run_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM triage_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return row is not None
+
     def init_schema(self) -> None:
         self._conn.executescript(
             """
@@ -331,7 +340,7 @@ class ManifestDB:
             for r in rows
         ]
 
-    def upsert_archive_doc(self, doc: ArchiveDocRow) -> None:
+    def upsert_archive_doc(self, doc: ArchiveDocRow, *, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO archive_docs (
@@ -375,9 +384,12 @@ class ManifestDB:
                 doc.ingested_at,
             ),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
-    def update_archive_tier(self, doc_id: str, signal_tier: str, token_estimate: int) -> None:
+    def update_archive_tier(
+        self, doc_id: str, signal_tier: str, token_estimate: int, *, commit: bool = True
+    ) -> None:
         self._conn.execute(
             """
             UPDATE archive_docs
@@ -386,7 +398,16 @@ class ManifestDB:
             """,
             (signal_tier, token_estimate, doc_id),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
+
+    def delete_archive_docs_not_in(self, doc_ids: set[str], *, commit: bool = True) -> None:
+        existing_rows = self._conn.execute("SELECT doc_id FROM archive_docs").fetchall()
+        stale = [(str(r["doc_id"]),) for r in existing_rows if str(r["doc_id"]) not in doc_ids]
+        if stale:
+            self._conn.executemany("DELETE FROM archive_docs WHERE doc_id = ?", stale)
+            if commit:
+                self._conn.commit()
 
     def list_archive_docs(self, *, tiers: Sequence[str] | None = None) -> list[ArchiveDocRow]:
         if tiers:
@@ -441,6 +462,7 @@ class ManifestDB:
         canonical_doc_id: str,
         source_hash: str,
         source_relpath: str,
+        commit: bool = True,
     ) -> None:
         self._conn.execute(
             """
@@ -450,7 +472,8 @@ class ManifestDB:
             """,
             (logical_id, canonical_doc_id, source_hash, source_relpath, _utc_now_iso()),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def list_superseded_sources(
         self, logical_id: str | None = None
@@ -494,6 +517,15 @@ class StateDB:
 
     def close(self) -> None:
         self._conn.close()
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def has_run(self, run_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM triage_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return row is not None
 
     def init_schema(self) -> None:
         self._conn.executescript(

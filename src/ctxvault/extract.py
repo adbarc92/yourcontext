@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -11,7 +13,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from ctxvault.config import LlmConfig, load_config
-from ctxvault.db import ManifestDB, StateDB
+from ctxvault.db import ArchiveDocRow, ManifestDB, StateDB
 from ctxvault.llm import LlmClientError, LocalLlmClient, chunk_text
 from ctxvault.models import (
     Claim,
@@ -48,6 +50,8 @@ EXTRACT_PROMPT_VERSION = (
     "ext_" + hashlib.sha256(_EXTRACT_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:10]
 )
 
+_ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
 
 class _ExtractedClaimDraft(BaseModel):
     subject: str
@@ -78,31 +82,89 @@ class ExtractSummary:
     claims_extracted: int
 
 
-def _load_existing_claims(claims_path: Path) -> dict[str, Claim]:
-    existing: dict[str, Claim] = {}
-    if not claims_path.is_file():
-        return existing
-    for line in claims_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            claim = Claim.model_validate_json(stripped)
-            existing[claim.id] = claim
-        except ValueError:
-            continue
-    return existing
+def _normalize_valid_from(raw: str | None, fallback: str | None) -> str | None:
+    """Validate strictly as `YYYY-MM-DD` (rejecting LLM placeholders like 'null'/'unknown')."""
+    for candidate in (raw, fallback):
+        if isinstance(candidate, str):
+            m = _ISO_DATE_RE.match(candidate.strip())
+            if m:
+                date_str = m.group(1)
+                try:
+                    datetime.strptime(date_str, "%Y-%m-%d")
+                    return date_str
+                except ValueError:
+                    continue
+    return None
 
 
-def _write_claims(claims_path: Path, claims: dict[str, Claim]) -> None:
+def _append_claims(claims_path: Path, new_claims: list[Claim]) -> None:
+    if not new_claims:
+        return
+    claims_path.parent.mkdir(parents=True, exist_ok=True)
+    with claims_path.open("a", encoding="utf-8") as fh:
+        for claim in new_claims:
+            fh.write(claim.model_dump_json() + "\n")
+
+
+def _compact_claims_file(
+    claims_path: Path,
+    *,
+    replaced_chunks: set[tuple[str, int]],
+    fresh_claims: dict[str, Claim],
+) -> None:
+    """Compact/dedupe `claims.jsonl` once at run end, removing stale claims from forced chunks."""
+    if not claims_path.is_file() and not fresh_claims:
+        return
+    kept: dict[str, Claim] = {}
+    if claims_path.is_file():
+        for line in claims_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                claim = Claim.model_validate_json(stripped)
+            except ValueError:
+                continue
+            if (claim.doc_id, claim.chunk_idx) in replaced_chunks:
+                continue
+            kept[claim.id] = claim
+    kept.update(fresh_claims)
+
     claims_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = claims_path.with_suffix(".jsonl.tmp")
-    lines = [
-        claims[cid].model_dump_json()
-        for cid in sorted(claims.keys())
-    ]
+    lines = [kept[cid].model_dump_json() for cid in sorted(kept.keys())]
     tmp_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
-    tmp_path.replace(claims_path)
+
+    # Retry replace briefly on Windows NTFS in case AV/indexer holds a transient lock
+    for attempt in range(5):
+        try:
+            tmp_path.replace(claims_path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
+def _doc_all_chunks_done(
+    doc: ArchiveDocRow,
+    archive_dir: Path,
+    max_chunk_tokens: int,
+    state_db: StateDB,
+    model_id: str,
+) -> bool:
+    archive_path = archive_dir / doc.archive_relpath
+    if not archive_path.is_file():
+        return True
+    _, body = parse_frontmatter_doc(archive_path.read_text(encoding="utf-8"))
+    chunks = chunk_text(body, max_chunk_tokens=max_chunk_tokens)
+    if not chunks:
+        return True
+    for idx in range(len(chunks)):
+        cp = state_db.get_checkpoint(doc.doc_id, idx, EXTRACT_PROMPT_VERSION, model_id)
+        if cp is None or cp.status != "done":
+            return False
+    return True
 
 
 def run_extract(
@@ -130,33 +192,54 @@ def run_extract(
         timeout_seconds=vault_cfg.llm.timeout_seconds,
     )
 
-    # Reserve prompt overhead + output tokens so no chunk ever silently overflows context
-    max_chunk_tokens = max(512, llm_cfg.max_context_tokens - llm_cfg.output_reserve_tokens - 1024)
+    # Reserve prompt overhead + repair feedback margin + output reserve
+    max_chunk_tokens = max(
+        256, llm_cfg.max_context_tokens - llm_cfg.output_reserve_tokens - 1536
+    )
 
     manifest_db = ManifestDB(paths.manifest_db_path)
     try:
         manifest_db.init_schema()
-        docs = manifest_db.list_archive_docs(tiers=list(tiers))
+        all_docs = manifest_db.list_archive_docs(tiers=list(tiers))
     finally:
         manifest_db.close()
-
-    if limit is not None:
-        docs = docs[: max(0, limit)]
 
     state_db = StateDB(paths.state_db_path)
     chunks_processed = 0
     chunks_skipped = 0
     chunks_failed = 0
     claims_extracted = 0
+    replaced_chunks: set[tuple[str, int]] = set()
+    fresh_claims: dict[str, Claim] = {}
+    docs_selected = 0
 
     try:
         state_db.init_schema()
-        claims_map = _load_existing_claims(paths.claims_path)
-
         with LocalLlmClient(llm_cfg) as client:
             model_id = client.resolve_model()
 
-            for doc in docs:
+            # Select docs: when --limit is set and not --force, advance past already-completed docs
+            selected_docs: list[ArchiveDocRow] = []
+            for doc in all_docs:
+                if (
+                    not force
+                    and limit is not None
+                    and _doc_all_chunks_done(
+                        doc, paths.archive_dir, max_chunk_tokens, state_db, model_id
+                    )
+                ):
+                    archive_path = paths.archive_dir / doc.archive_relpath
+                    if archive_path.is_file():
+                        _, b = parse_frontmatter_doc(archive_path.read_text(encoding="utf-8"))
+                        chunks_skipped += len(chunk_text(b, max_chunk_tokens=max_chunk_tokens))
+                    continue
+                selected_docs.append(doc)
+                if limit is not None and len(selected_docs) >= limit:
+                    break
+
+            docs_selected = len(selected_docs)
+
+            for doc in selected_docs:
                 archive_path = paths.archive_dir / doc.archive_relpath
                 if not archive_path.is_file():
                     continue
@@ -166,7 +249,7 @@ def run_extract(
                     continue
 
                 raw_valid = str(meta.get("updated_at") or meta.get("created_at") or "")[:10]
-                default_valid_from: str | None = raw_valid or None
+                default_valid_from: str | None = _normalize_valid_from(raw_valid, None)
 
                 for chunk_idx, chunk in enumerate(chunks):
                     if not force:
@@ -206,7 +289,7 @@ def run_extract(
                         continue
 
                     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-                    chunk_claims_added = 0
+                    chunk_claims: list[Claim] = []
                     for draft in response.claims:
                         stmt = draft.statement.strip()
                         subj = draft.subject.strip()
@@ -226,34 +309,49 @@ def run_extract(
                             statement=stmt,
                             entities=[e.strip() for e in draft.entities if e.strip()],
                             confidence=draft.confidence,
-                            valid_from=draft.valid_from or default_valid_from,
+                            valid_from=_normalize_valid_from(
+                                draft.valid_from, default_valid_from
+                            ),
                             replaces_previous=draft.replaces_previous,
                             evidence_quote=draft.evidence_quote.strip(),
                             extracted_at=now_iso,
                             model_id=model_id,
                             prompt_version=EXTRACT_PROMPT_VERSION,
                         )
-                        claims_map[claim.id] = claim
-                        chunk_claims_added += 1
+                        chunk_claims.append(claim)
+                        fresh_claims[claim.id] = claim
 
-                    _write_claims(paths.claims_path, claims_map)
+                    if force:
+                        replaced_chunks.add((doc.doc_id, chunk_idx))
+                    else:
+                        # O(1) append per chunk — avoids O(N^2) full rewrites on large runs
+                        _append_claims(paths.claims_path, chunk_claims)
+
                     state_db.upsert_checkpoint(
                         doc_id=doc.doc_id,
                         chunk_idx=chunk_idx,
                         prompt_version=EXTRACT_PROMPT_VERSION,
                         model_id=model_id,
                         status="done",
-                        claims_count=chunk_claims_added,
+                        claims_count=len(chunk_claims),
                     )
                     chunks_processed += 1
-                    claims_extracted += chunk_claims_added
+                    claims_extracted += len(chunk_claims)
+
+        # Compact once at end of run when forced chunks were replaced or new claims were appended
+        if replaced_chunks or fresh_claims:
+            _compact_claims_file(
+                paths.claims_path,
+                replaced_chunks=replaced_chunks,
+                fresh_claims=fresh_claims,
+            )
     finally:
         state_db.close()
 
     return ExtractSummary(
         model_id=model_id,
         prompt_version=EXTRACT_PROMPT_VERSION,
-        docs_selected=len(docs),
+        docs_selected=docs_selected,
         chunks_processed=chunks_processed,
         chunks_skipped=chunks_skipped,
         chunks_failed=chunks_failed,

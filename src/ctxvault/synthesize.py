@@ -15,7 +15,7 @@ import yaml
 
 from ctxvault.config import LlmConfig, load_config
 from ctxvault.db import StateDB
-from ctxvault.llm import LlmClientError, LocalLlmClient
+from ctxvault.llm import LlmClientError, LocalLlmClient, chunk_text
 from ctxvault.models import (
     Claim,
     ContextFrontmatter,
@@ -46,6 +46,64 @@ _NEGATION_RE = re.compile(
 )
 _NORM_KEY_RE = re.compile(r"[^a-z0-9]+")
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_WIKILINK_SPLIT_RE = re.compile(r"(\[\[[^\]]+\]\])")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9.+#-]{1,}")
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "all",
+        "use",
+        "using",
+        "used",
+        "always",
+        "never",
+        "prefer",
+        "preferred",
+        "avoid",
+        "should",
+        "must",
+        "keep",
+        "only",
+        "not",
+        "don",
+        "instead",
+        "into",
+        "over",
+        "more",
+        "less",
+        "very",
+        "when",
+        "where",
+        "every",
+        "each",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "can",
+        "could",
+        "projects",
+        "project",
+        "responses",
+        "replies",
+        "work",
+        "mode",
+        "file",
+        "files",
+    }
+)
 
 
 class DirtyContextError(RuntimeError):
@@ -88,14 +146,25 @@ class _ResolvedItem:
 def _check_git_clean(vault_root: Path) -> None:
     if not (vault_root / ".git").exists():
         return
-    proc = subprocess.run(
-        ["git", "status", "--porcelain", "--", "20_context"],
-        cwd=vault_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0 and proc.stdout.strip():
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--", "20_context"],
+            cwd=vault_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise DirtyContextError(
+            "Git executable not found to verify clean `20_context/`; install git or pass "
+            "--allow-dirty."
+        ) from exc
+    if proc.returncode != 0:
+        raise DirtyContextError(
+            f"Unable to verify clean Git state for `20_context/` (exit {proc.returncode}): "
+            f"{proc.stderr.strip() or 'git status failed'}. Pass --allow-dirty to override."
+        )
+    if proc.stdout.strip():
         raise DirtyContextError(
             "20_context/ has uncommitted Git changes. "
             "Commit/stash them first or pass --allow-dirty."
@@ -166,18 +235,20 @@ def _load_resolutions(resolutions_path: Path) -> _Resolutions:
 
 
 def _load_claims(claims_path: Path) -> list[Claim]:
+    """Load and deduplicate claims by `claim.id` (last occurrence wins)."""
     if not claims_path.is_file():
         return []
-    claims: list[Claim] = []
+    deduped: dict[str, Claim] = {}
     for line in claims_path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         try:
-            claims.append(Claim.model_validate_json(stripped))
+            c = Claim.model_validate_json(stripped)
+            deduped[c.id] = c
         except ValueError:
             continue
-    return claims
+    return [deduped[cid] for cid in sorted(deduped.keys())]
 
 
 def _canonicalize(name: str, alias_map: dict[str, str]) -> str:
@@ -213,10 +284,44 @@ def _find_alias_suggestions(
     return suggestions
 
 
+def _valid_iso_date(val: str | None) -> str | None:
+    if isinstance(val, str):
+        cleaned = val.strip()[:10]
+        if _ISO_DATE_RE.match(cleaned):
+            try:
+                datetime.strptime(cleaned, "%Y-%m-%d")
+                return cleaned
+            except ValueError:
+                return None
+    return None
+
+
+def _content_tokens(claim: Claim) -> set[str]:
+    raw_tokens = set(_TOKEN_RE.findall(claim.statement.lower()))
+    return {t for t in raw_tokens if len(t) >= 3 and t not in _STOPWORDS}
+
+
+def _has_topical_overlap(a: Claim, b: Claim) -> bool:
+    """Require real topical overlap so unrelated rules/preferences never collide."""
+    ents_a = {e.lower() for e in a.entities if e.strip()}
+    ents_b = {e.lower() for e in b.entities if e.strip()}
+    if ents_a & ents_b:
+        return True
+    toks_a = _content_tokens(a)
+    toks_b = _content_tokens(b)
+    shared = toks_a & toks_b
+    if len(shared) >= 2:
+        return True
+    # Allow 1 shared specific topic token when at least one statement is very short
+    return len(shared) == 1 and min(len(toks_a), len(toks_b)) <= 3
+
+
 def _statements_conflict(a: Claim, b: Claim) -> bool:
     norm_a = " ".join(a.statement.lower().split())
     norm_b = " ".join(b.statement.lower().split())
     if norm_a == norm_b:
+        return False
+    if not _has_topical_overlap(a, b):
         return False
     if a.replaces_previous or b.replaces_previous:
         return True
@@ -234,21 +339,37 @@ def _conflict_id_for_claims(claims: list[Claim]) -> str:
 
 
 def _format_wikilink_statement(statement: str, entities: list[str]) -> str:
+    """Link canonical entities as `[[Entity]]` without nesting or breaking symbols like `C++`."""
     result = statement.strip()
     unlinked: list[str] = []
     seen: set[str] = set()
-    for ent in entities:
-        clean = ent.strip()
-        if not clean or clean.lower() in seen:
+    # Link longer entity names first so "Project Alpha" links before "Alpha"
+    ordered_entities = sorted(
+        (e.strip() for e in entities if e.strip()),
+        key=len,
+        reverse=True,
+    )
+    for clean in ordered_entities:
+        if clean.lower() in seen:
             continue
         seen.add(clean.lower())
         if f"[[{clean}]]" in result:
             continue
-        pattern = re.compile(rf"(?<!\[)\b{re.escape(clean)}\b(?!\])", re.IGNORECASE)
-        if pattern.search(result):
-            result = pattern.sub(f"[[{clean}]]", result, count=1)
+
+        pattern = re.compile(rf"(?<!\w){re.escape(clean)}(?!\w)", re.IGNORECASE)
+        replaced = False
+        segments = _WIKILINK_SPLIT_RE.split(result)
+        for idx, seg in enumerate(segments):
+            if seg.startswith("[[") and seg.endswith("]]"):
+                continue
+            if not replaced and pattern.search(seg):
+                segments[idx] = pattern.sub(lambda _m, c=clean: f"[[{c}]]", seg, count=1)
+                replaced = True
+        if replaced:
+            result = "".join(segments)
         else:
             unlinked.append(f"[[{clean}]]")
+
     if unlinked:
         result = f"{result} ({', '.join(unlinked)})"
     return result
@@ -256,7 +377,7 @@ def _format_wikilink_statement(statement: str, entities: list[str]) -> str:
 
 def _render_deterministic_block(items: list[_ResolvedItem]) -> str:
     if not items:
-        return "_No active claims yet._"
+        return "_No active claims._"
     lines: list[str] = []
     for item in items:
         stmt = _format_wikilink_statement(item.statement, item.entities)
@@ -264,6 +385,12 @@ def _render_deterministic_block(items: list[_ResolvedItem]) -> str:
         date_tag = f" _(since {item.valid_from})_" if item.valid_from else ""
         lines.append(f"- {stmt}{date_tag}{suffix}")
     return "\n".join(lines)
+
+
+def _sanitize_llm_markdown(raw: str) -> str:
+    cleaned = _THINK_RE.sub("", raw).strip()
+    cleaned = cleaned.replace(CTXVAULT_BEGIN, "").replace(CTXVAULT_END, "").strip()
+    return cleaned
 
 
 def _render_llm_block(
@@ -274,25 +401,35 @@ def _render_llm_block(
     fallback = _render_deterministic_block(items)
     if not items:
         return fallback
-    user_prompt = (
-        f"Context section: {title}\n"
-        f"Synthesize these verified items into concise Markdown bullets:\n\n{fallback}"
+
+    max_input_tokens = max(
+        512, client.config.max_context_tokens - client.config.output_reserve_tokens - 1024
     )
-    try:
-        raw = client.complete_text(_SYNTH_SYSTEM_PROMPT, user_prompt, temperature=0.0)
-        cleaned = _THINK_RE.sub("", raw).strip()
-        if not cleaned:
+    chunks = chunk_text(fallback, max_chunk_tokens=max_input_tokens, overlap_tokens=0)
+    rendered_parts: list[str] = []
+    for chunk in chunks:
+        user_prompt = (
+            f"Context section: {title}\n"
+            f"Synthesize these verified items into concise Markdown bullets:\n\n{chunk}"
+        )
+        try:
+            raw = client.complete_text(_SYNTH_SYSTEM_PROMPT, user_prompt, temperature=0.0)
+            cleaned = _sanitize_llm_markdown(raw)
+            if not cleaned:
+                return fallback
+            rendered_parts.append(cleaned)
+        except LlmClientError:
             return fallback
-        # Guarantee every required conflict marker survives LLM synthesis
-        for item in items:
-            if item.conflict_tag:
-                marker = f"<!-- conflict: {item.conflict_tag} -->"
-                if marker not in cleaned:
-                    rendered_item = _format_wikilink_statement(item.statement, item.entities)
-                    cleaned += f"\n- {rendered_item} {marker}"
-        return cleaned
-    except LlmClientError:
-        return fallback
+
+    combined = "\n".join(rendered_parts)
+    # Guarantee every required conflict marker survives LLM synthesis
+    for item in items:
+        if item.conflict_tag:
+            marker = f"<!-- conflict: {item.conflict_tag} -->"
+            if marker not in combined:
+                rendered_item = _format_wikilink_statement(item.statement, item.entities)
+                combined += f"\n- {rendered_item} {marker}"
+    return combined
 
 
 def _merge_split_ownership_file(
@@ -311,7 +448,8 @@ def _merge_split_ownership_file(
 
     Returns False if skipped because `managed_by == "human"`.
     """
-    fenced = f"{CTXVAULT_BEGIN}\n{machine_block.strip()}\n{CTXVAULT_END}"
+    safe_block = machine_block.replace(CTXVAULT_BEGIN, "").replace(CTXVAULT_END, "").strip()
+    fenced = f"{CTXVAULT_BEGIN}\n{safe_block}\n{CTXVAULT_END}"
 
     if target_path.is_file():
         existing_text = target_path.read_text(encoding="utf-8")
@@ -330,15 +468,16 @@ def _merge_split_ownership_file(
             else default_priority
         )
         raw_targets = meta.get("export_targets")
-        valid_targets: list[ExportTarget] = ["claude", "agents", "bundle"]
         if isinstance(raw_targets, list):
-            filtered = [
+            # Preserve an explicit human opt-out (`export_targets: []`)
+            valid_targets: list[ExportTarget] = [
                 cast(ExportTarget, t)
                 for t in raw_targets
                 if isinstance(t, str) and t in {"claude", "agents", "bundle"}
             ]
-            if filtered:
-                valid_targets = filtered
+        else:
+            valid_targets = ["claude", "agents", "bundle"]
+
         managed_raw = str(meta.get("managed_by", "mixed")).lower()
         managed_by: ManagedBy = (
             cast(ManagedBy, managed_raw)
@@ -358,13 +497,13 @@ def _merge_split_ownership_file(
         )
 
         begin_idx = body.find(CTXVAULT_BEGIN)
-        end_idx = body.find(CTXVAULT_END)
-        if begin_idx != -1 and end_idx != -1 and end_idx > begin_idx:
-            new_body = (
-                body[:begin_idx]
-                + fenced
-                + body[end_idx + len(CTXVAULT_END) :]
-            )
+        end_idx = (
+            body.find(CTXVAULT_END, begin_idx + len(CTXVAULT_BEGIN))
+            if begin_idx != -1
+            else -1
+        )
+        if begin_idx != -1 and end_idx != -1:
+            new_body = body[:begin_idx] + fenced + body[end_idx + len(CTXVAULT_END) :]
         else:
             stripped_body = body.rstrip("\n")
             new_body = f"{stripped_body}\n\n{fenced}\n" if stripped_body else f"{fenced}\n"
@@ -389,6 +528,56 @@ def _merge_split_ownership_file(
     return True
 
 
+def _clear_stale_managed_files(
+    context_dir: Path,
+    active_relpaths: set[str],
+    now_iso: str,
+) -> int:
+    """Clear stale `<!-- ctxvault:begin/end -->` blocks when all claims for a file were removed."""
+    cleared = 0
+    if not context_dir.is_dir():
+        return 0
+    for md_path in sorted(context_dir.rglob("*.md")):
+        rel = md_path.relative_to(context_dir).as_posix()
+        if rel.startswith("manual/") or rel in active_relpaths:
+            continue
+        raw = md_path.read_text(encoding="utf-8")
+        meta, body = parse_frontmatter_doc(raw)
+        if str(meta.get("managed_by", "mixed")).lower() == "human":
+            continue
+        begin_idx = body.find(CTXVAULT_BEGIN)
+        end_idx = (
+            body.find(CTXVAULT_END, begin_idx + len(CTXVAULT_BEGIN))
+            if begin_idx != -1
+            else -1
+        )
+        if begin_idx == -1 or end_idx == -1:
+            continue
+        existing_block = body[begin_idx + len(CTXVAULT_BEGIN) : end_idx].strip()
+        if existing_block == "_No active claims._" and meta.get("source_claim_count") == 0:
+            continue
+        kind_raw = str(meta.get("kind", "general"))
+        ckind: ContextKind = (
+            cast(ContextKind, kind_raw)
+            if kind_raw in {"profile", "preferences", "project", "topic", "entity", "general"}
+            else "general"
+        )
+        updated = _merge_split_ownership_file(
+            md_path,
+            doc_id=str(meta.get("id") or f"ctx_{slugify(md_path.stem)}"),
+            kind=ckind,
+            default_priority=3,
+            title=md_path.stem,
+            summary=str(meta.get("summary") or md_path.stem),
+            machine_block="_No active claims._",
+            claim_count=0,
+            now_iso=now_iso,
+        )
+        if updated:
+            cleared += 1
+    return cleared
+
+
 def _write_review_reports(
     review_dir: Path,
     *,
@@ -400,7 +589,6 @@ def _write_review_reports(
 ) -> None:
     review_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Exhaustive disposition.md
     disp_lines = [
         "# Synthesis Claim Disposition",
         "",
@@ -418,7 +606,6 @@ def _write_review_reports(
     disp_lines.append("")
     (review_dir / "disposition.md").write_text("\n".join(disp_lines), encoding="utf-8")
 
-    # 2. conflicts.md
     conf_lines = ["# Unresolved Context Conflicts", ""]
     if not unresolved_clusters:
         conf_lines.append("_No unresolved conflicts._")
@@ -443,7 +630,6 @@ def _write_review_reports(
     conf_lines.append("")
     (review_dir / "conflicts.md").write_text("\n".join(conf_lines), encoding="utf-8")
 
-    # 3. low-confidence.md
     low_lines = ["# Low-Confidence Claims", ""]
     if not low_conf_claims:
         low_lines.append("_No low-confidence claims._")
@@ -461,7 +647,6 @@ def _write_review_reports(
     low_lines.append("")
     (review_dir / "low-confidence.md").write_text("\n".join(low_lines), encoding="utf-8")
 
-    # 4. alias-suggestions.md
     alias_lines = ["# Suggested Entity Aliases", ""]
     if not alias_suggestions:
         alias_lines.append("_No new entity alias suggestions._")
@@ -523,27 +708,31 @@ def run_synthesize(
             disposition[c.id] = "low_confidence"
             low_conf_claims.append(c)
             continue
-        # Canonicalize subject and entities via aliases.yaml
         canon_subj = _canonicalize(c.subject, alias_map)
         canon_ents = list(dict.fromkeys(_canonicalize(e, alias_map) for e in c.entities))
         active_claims.append(
-            c.model_copy(update={"subject": canon_subj, "entities": canon_ents})
+            c.model_copy(
+                update={
+                    "subject": canon_subj,
+                    "entities": canon_ents,
+                    "valid_from": _valid_iso_date(c.valid_from),
+                }
+            )
         )
 
-    # Group active claims by (subject_lower, kind) for temporal & conflict analysis
     groups: dict[tuple[str, str], list[Claim]] = defaultdict(list)
     for c in active_claims:
         groups[(c.subject.lower(), c.kind)].append(c)
 
     superseded_count = 0
     unresolved_clusters: list[_ConflictCluster] = []
-    # Accepted resolved items grouped by (subject_kind, canonical_subject)
+    # Keyed case-insensitively by (subject_kind, subject_lower); track canonical display label
     accepted_by_subject: dict[tuple[str, str], list[_ResolvedItem]] = defaultdict(list)
-    # Track claim_id -> target label for disposition
+    subject_display_name: dict[tuple[str, str], str] = {}
     claim_resolution_note: dict[str, str] = {}
 
     for (_subj_lower, kind), group in sorted(groups.items()):
-        # 1. Unambiguous temporal superseding
+        # 1. Unambiguous temporal superseding (requires strict ISO dates + topical overlap!)
         superseded_ids: set[str] = set()
         for newer in group:
             if not newer.replaces_previous or not newer.valid_from:
@@ -551,7 +740,11 @@ def run_synthesize(
             for older in group:
                 if older.id == newer.id or older.id in superseded_ids:
                     continue
-                if older.valid_from and older.valid_from < newer.valid_from:
+                if (
+                    older.valid_from
+                    and older.valid_from < newer.valid_from
+                    and _has_topical_overlap(newer, older)
+                ):
                     superseded_ids.add(older.id)
                     disposition[older.id] = f"superseded_by:{newer.id}"
                     superseded_count += 1
@@ -560,7 +753,7 @@ def run_synthesize(
         if not remaining:
             continue
 
-        # 2. Conflict clustering on remaining claims in this (subject, kind) group
+        # 2. Direct (non-transitive) conflict clustering with topical overlap guard
         visited: set[str] = set()
         for idx, base in enumerate(remaining):
             if base.id in visited:
@@ -570,11 +763,14 @@ def run_synthesize(
             for other in remaining[idx + 1 :]:
                 if other.id in visited:
                     continue
-                if any(_statements_conflict(member, other) for member in cluster):
+                if _statements_conflict(base, other):
                     cluster.append(other)
                     visited.add(other.id)
 
-            subj_key = (base.subject_kind, base.subject)
+            subj_key = (base.subject_kind, base.subject.lower())
+            if subj_key not in subject_display_name or base.subject[0].isupper():
+                subject_display_name[subj_key] = base.subject
+
             if len(cluster) == 1:
                 accepted_by_subject[subj_key].append(
                     _ResolvedItem(
@@ -657,8 +853,6 @@ def run_synthesize(
                 for loser in ranked[1:]:
                     disposition[loser.id] = f"conflict:{conflict_id}"
 
-    # Route accepted items to target 20_context/ files respecting dedicated-file threshold
-    # target_relpath -> (doc_id, kind, priority, title, list[_ResolvedItem])
     target_buckets: dict[str, tuple[str, ContextKind, int, str, list[_ResolvedItem]]] = {}
 
     def _add_to_target(
@@ -673,12 +867,12 @@ def run_synthesize(
             target_buckets[rel] = (doc_id, ckind, priority, title, [])
         target_buckets[rel][4].extend(items)
 
-    # Count claims per canonical subject across project/topic/entity
     subject_claim_counts: dict[tuple[str, str], int] = {
         k: sum(len(it.claim_ids) for it in items) for k, items in accepted_by_subject.items()
     }
 
-    for (skind, subj), items in sorted(accepted_by_subject.items()):
+    for (skind, subj_lower), items in sorted(accepted_by_subject.items()):
+        subj = subject_display_name.get((skind, subj_lower), subj_lower)
         if skind == "profile":
             _add_to_target("profile.md", "ctx_profile", "profile", 2, "Profile", items)
         elif skind == "preferences":
@@ -687,8 +881,9 @@ def run_synthesize(
             )
         elif skind in {"project", "topic", "entity"}:
             meets_threshold = (
-                subject_claim_counts[(skind, subj)] >= pipeline_cfg.min_claims_for_dedicated_file
-                or subj.lower() in explicit_canonicals
+                subject_claim_counts[(skind, subj_lower)]
+                >= pipeline_cfg.min_claims_for_dedicated_file
+                or subj_lower in explicit_canonicals
             )
             if meets_threshold:
                 folder = {"project": "projects", "topic": "topics", "entity": "entities"}[skind]
@@ -709,7 +904,7 @@ def run_synthesize(
 
     llm_client: LocalLlmClient | None = None
     model_id = "deterministic"
-    if use_llm:
+    if use_llm and target_buckets:
         resolved_url = validate_loopback_url(base_url or vault_cfg.llm.base_url)
         llm_cfg = LlmConfig(
             base_url=resolved_url,
@@ -757,13 +952,20 @@ def run_synthesize(
                 files_updated += 1
             for cid in unique_cids:
                 if cid not in disposition:
-                    note = claim_resolution_note.get(cid)
-                    disposition[cid] = (
-                        f"included:20_context/{rel} ({note})"
-                        if note
-                        else f"included:20_context/{rel}"
-                    )
-                    claims_included += 1
+                    if not updated:
+                        disposition[cid] = f"skipped_human_owned:20_context/{rel}"
+                    else:
+                        note = claim_resolution_note.get(cid)
+                        disposition[cid] = (
+                            f"included:20_context/{rel} ({note})"
+                            if note
+                            else f"included:20_context/{rel}"
+                        )
+                        claims_included += 1
+
+        files_updated += _clear_stale_managed_files(
+            paths.context_dir, set(target_buckets.keys()), now_iso
+        )
 
         _write_review_reports(
             paths.review_dir,

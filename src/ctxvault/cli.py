@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 import tomllib
 from pathlib import Path
 from typing import Annotated, cast
 
 import typer
+import yaml
 from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
@@ -54,11 +56,18 @@ def _handle_common_error(exc: Exception) -> None:
     if isinstance(exc, ValidationError):
         console.print(f"[red]Invalid vault configuration:[/red] {exc}")
         raise typer.Exit(code=1) from exc
+    if isinstance(exc, yaml.YAMLError):
+        console.print(f"[red]Invalid YAML in vault file:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    if isinstance(exc, sqlite3.Error):
+        console.print(f"[red]SQLite database error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
     if isinstance(exc, subprocess.CalledProcessError):
         console.print(f"[red]Git command failed:[/red] {exc.stderr or exc}")
         raise typer.Exit(code=1) from exc
     if isinstance(
-        exc, (FileNotFoundError, RuntimeError, ValueError, DirtyContextError, LlmClientError)
+        exc,
+        (FileNotFoundError, OSError, RuntimeError, ValueError, DirtyContextError, LlmClientError),
     ):
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -303,12 +312,21 @@ def extract_cmd(
 ) -> None:
     """Stage 3a checkpointed claim extraction into `.ctxvault/claims.jsonl`."""
     parsed_tiers: list[SignalTier] = []
+    invalid_tiers: list[str] = []
     for part in tiers.split(","):
         cleaned = part.strip().upper()
+        if not cleaned:
+            continue
         if cleaned in {"A", "B", "C"}:
             parsed_tiers.append(cast(SignalTier, cleaned))
-    if not parsed_tiers:
-        console.print("[red]--tiers must specify at least one of A, B, C.[/red]")
+        else:
+            invalid_tiers.append(cleaned)
+    if invalid_tiers or not parsed_tiers:
+        bad = ", ".join(invalid_tiers)
+        msg = f"Invalid --tiers value ({bad}); allowed tiers are A, B, C." if bad else (
+            "--tiers must specify at least one of A, B, C."
+        )
+        console.print(f"[red]{msg}[/red]")
         raise typer.Exit(code=1)
 
     try:
