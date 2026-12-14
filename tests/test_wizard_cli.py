@@ -47,12 +47,22 @@ def test_wizard_cpu_only_with_native_picker_and_no_llm(
     #                  proceed_cpu_only=True, open_folder=True
     confirms = iter([False, True, True, True, True])
 
+    def _open_folder(p: Path) -> bool:
+        opened.append(p)
+        return True
+
+    def _confirm(_msg: str, default: bool = True) -> bool:
+        return next(confirms, default)
+
+    def _prompt(_msg: str, default: str = "") -> str:
+        return default
+
     result = run_wizard(
         pick_folder_fn=lambda **_kw: next(picks),
         detect_fn=lambda: [],
-        open_folder_fn=lambda p: (opened.append(p) or True),
-        confirm_fn=lambda _msg, default=True: next(confirms, default),
-        prompt_fn=lambda _msg, default="": default,
+        open_folder_fn=_open_folder,
+        confirm_fn=_confirm,
+        prompt_fn=_prompt,
         use_git=False,
     )
 
@@ -100,12 +110,18 @@ def test_wizard_full_pipeline_with_auto_detected_local_llm(
         )
     ]
 
+    def _confirm2(_msg: str, default: bool = True) -> bool:
+        return next(confirms, default)
+
+    def _prompt2(_msg: str, default: str = "") -> str:
+        return default
+
     result = run_wizard(
         pick_folder_fn=lambda **_kw: next(picks),
         detect_fn=lambda: detected,
         open_folder_fn=lambda _p: True,
-        confirm_fn=lambda _msg, default=True: next(confirms, default),
-        prompt_fn=lambda _msg, default="": default,
+        confirm_fn=_confirm2,
+        prompt_fn=_prompt2,
         use_git=False,
         tiers=("A",),
         no_synth_llm=True,
