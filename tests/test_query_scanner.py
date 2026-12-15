@@ -587,3 +587,98 @@ def test_scan_filters_tiers_subdirs_and_dates(tmp_path: Path) -> None:
     res_no_claims = scan_vault(vault, no_claims_spec)
     assert res_no_claims.claims == []
     assert res_no_claims.claims_scanned == 0
+
+
+def test_scan_empty_headings_for_whole_doc_preamble_bounded_truncated_and_ws_valid_from(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "hardening_vault"
+    (vault / ".yourcontext").mkdir(parents=True)
+
+    # C1: whole-doc without frontmatter title or ## headings must yield heading == ""
+    plain_doc = vault / "10_archive" / "documents" / "secret_title_stem.md"
+    plain_doc.parent.mkdir(parents=True, exist_ok=True)
+    plain_doc.write_text(
+        "---\nid: plain_stem\nsignal_tier: A\ncreated_at: 2026-03-01T00:00:00Z\n"
+        "updated_at: 2026-03-02T00:00:00Z\n---\n\n"
+        "YouTube niche brainstorm notes without headings.\n",
+        encoding="utf-8",
+    )
+
+    # C1: H1 + preamble before first ## must yield heading == "" on preamble unit
+    preamble_doc = vault / "10_archive" / "documents" / "secret_h1_preamble.md"
+    preamble_doc.write_text(
+        "---\nid: h1_preamble\nsignal_tier: A\ncreated_at: 2026-03-01T00:00:00Z\n"
+        "updated_at: 2026-03-02T00:00:00Z\n---\n\n"
+        "# Secret H1 Title Never Leak\n\n"
+        "Preamble text before first section.\n\n"
+        "## Public Section\n\n"
+        "Body under section.\n",
+        encoding="utf-8",
+    )
+
+    # M3: unclosed [Truncated line must NOT swallow subsequent lines; valid multi-line still strips
+    _write_archive_doc(
+        vault / "10_archive" / "claude-code" / "truncated_edge.md",
+        doc_id="trunc_edge",
+        title="Truncated Edge",
+        signal_tier="A",
+        body=(
+            "## Human\n\n"
+            "Analyze YouTube niches.\n\n"
+            "## Assistant\n\n"
+            "[Truncated valid multiline marker\n"
+            "line two of marker]\n\n"
+            "[Truncated unclosed without bracket\n"
+            "Important brainstorm line 1 preserved.\n"
+            "Important brainstorm line 2 preserved.\n"
+            "Important brainstorm line 3 preserved.\n"
+            "Important brainstorm line 4 preserved.\n"
+            "Important brainstorm line 5 preserved.\n"
+            "Important brainstorm line 6 preserved.\n"
+            "Important brainstorm line 7 preserved.\n\n"
+            "[Truncated unclosed before blank\n\n"
+            "Preserved [bracketed] text after blank line.\n"
+        ),
+    )
+
+    # M6: whitespace-only valid_from falls back to extracted_at
+    ws_claim = Claim(
+        id="clm_ws_valid_from",
+        doc_id="plain_stem",
+        chunk_idx=0,
+        source_archive="10_archive/documents/secret_title_stem.md",
+        subject="YouTube",
+        subject_kind="topic",
+        kind="topic_note",
+        statement="Evergreen topics hold steady RPM.",
+        confidence=0.9,
+        valid_from="   ",
+        extracted_at="2026-03-05T10:00:00Z",
+        model_id="local",
+        prompt_version="ext_1",
+    )
+    (vault / ".yourcontext" / "claims.jsonl").write_text(
+        ws_claim.model_dump_json() + "\n",
+        encoding="utf-8",
+    )
+
+    res = scan_vault(vault, _make_spec(strip_tool_blocks=True))
+    by_id = {d.doc_id: d for d in res.docs}
+
+    assert by_id["plain_stem"].title == "secret_title_stem"
+    assert len(by_id["plain_stem"].units) == 1
+    assert by_id["plain_stem"].units[0].heading == ""
+
+    assert by_id["h1_preamble"].title == "Secret H1 Title Never Leak"
+    assert [u.heading for u in by_id["h1_preamble"].units] == ["", "Public Section"]
+
+    assistant_text = by_id["trunc_edge"].units[1].text
+    assert "line two of marker]" not in assistant_text
+    assert "[Truncated unclosed" not in assistant_text
+    for idx in range(1, 8):
+        assert f"Important brainstorm line {idx} preserved." in assistant_text
+    assert "Preserved [bracketed] text after blank line." in assistant_text
+
+    assert len(res.claims) == 1
+    assert res.claims[0].timestamp == "2026-03-05T10:00:00Z"

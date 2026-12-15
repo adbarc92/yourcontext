@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from yourcontext.query.spec import (
     QueryMatching,
     QueryScope,
+    QueryScoring,
     QuerySpec,
     QuerySynthesis,
     WeightedTerm,
@@ -258,3 +259,13 @@ def test_starter_yaml_roundtrips_and_cli_overrides(tmp_path: Path) -> None:
     bad_yaml.write_text("- not\n- a\n- mapping\n", encoding="utf-8")
     with pytest.raises(ValueError):
         load_query_spec(bad_yaml)
+
+
+def test_query_spec_rejects_dot_colon_subdir_and_non_finite_tier_multiplier() -> None:
+    for bad_subdir in (".", " . ", "C:", "docs:stream", "../escape", "a/b"):
+        with pytest.raises(ValidationError):
+            QueryScope(include_archive_subdirs=[bad_subdir])
+
+    for bad_weight in (float("nan"), float("inf"), float("-inf"), -0.1):
+        with pytest.raises(ValidationError):
+            QueryScoring(tier_multipliers={"A": bad_weight, "B": 1.0, "C": 0.5})

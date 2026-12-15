@@ -65,6 +65,26 @@ def run_query(
     if base_url is not None:
         validate_loopback_url(base_url)
 
+    resolved_out_dir = (
+        out_dir if out_dir is not None else paths.review_dir / "extracts" / spec.slug
+    )
+    target_out_dir = resolved_out_dir.resolve()
+    protected_dirs = (
+        paths.raw_assets_dir.parent,
+        paths.archive_dir,
+        paths.context_dir,
+        paths.exports_dir,
+        paths.root / ".yourcontext",
+        paths.root / ".ctxvault",
+    )
+    for protected in protected_dirs:
+        resolved_protected = protected.resolve()
+        if target_out_dir.is_relative_to(resolved_protected):
+            raise ValueError(
+                f"Refusing to write query outputs inside read-only vault directory: "
+                f"{resolved_protected}"
+            )
+
     llm_enabled = use_local_llm or spec.synthesis.enabled
     llm_config: LlmConfig | None = None
     if llm_enabled:
@@ -91,7 +111,7 @@ def run_query(
     local_llm_model: str | None = None
     fallback_reason: str | None = None
 
-    if llm_config is not None:
+    if llm_config is not None and (match_set.matched_docs or match_set.matched_claims):
         try:
             synthesis_markdown, local_llm_model = synthesize_matches(match_set, spec, llm_config)
             local_llm_used = bool(synthesis_markdown.strip())
@@ -105,9 +125,6 @@ def run_query(
             local_llm_used = False
             local_llm_model = None
 
-    resolved_out_dir = (
-        out_dir if out_dir is not None else paths.review_dir / "extracts" / spec.slug
-    )
     outputs = render_and_write_outputs(
         match_set,
         scan,

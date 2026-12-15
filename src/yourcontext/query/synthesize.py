@@ -12,6 +12,7 @@ from yourcontext.query.spec import QuerySpec
 from yourcontext.security import validate_loopback_url
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_MAX_REDUCE_ROUNDS = 3
 
 _SYNTHESIS_SYSTEM_PROMPT = (
     "You synthesize pre-sanitized excerpts and claims from a private local vault. "
@@ -127,6 +128,44 @@ def synthesize_matches(
                 )
 
             merged_items = "\n\n".join(extracted_parts)
+            reduce_chunks = chunk_text(
+                merged_items,
+                max_chunk_tokens=prompt_budget,
+                overlap_tokens=0,
+            )
+            for reduce_round in range(1, _MAX_REDUCE_ROUNDS + 1):
+                if len(reduce_chunks) <= 1:
+                    break
+                next_parts: list[str] = []
+                total_rc = len(reduce_chunks)
+                for rc_idx, rc in enumerate(reduce_chunks, start=1):
+                    round_prompt = (
+                        f"{intent_line}"
+                        f"Target focus: {focus}\n"
+                        f"Merge round {reduce_round}, batch {rc_idx}/{total_rc} — "
+                        "consolidate and deduplicate these extracted items while preserving "
+                        "accurate [DOC-###] and [CLAIM-###] citations:\n\n"
+                        f"{rc}"
+                    )
+                    reduced = _strip_thinking(
+                        client.complete_text(_MAP_SYSTEM_PROMPT, round_prompt)
+                    )
+                    if reduced:
+                        next_parts.append(reduced)
+                if not next_parts:
+                    raise LlmClientError(
+                        "Local LLM returned empty intermediate synthesis during reduce."
+                    )
+                merged_items = "\n\n".join(next_parts)
+                reduce_chunks = chunk_text(
+                    merged_items,
+                    max_chunk_tokens=prompt_budget,
+                    overlap_tokens=0,
+                )
+
+            if len(reduce_chunks) > 1:
+                merged_items = reduce_chunks[0]
+
             reduce_prompt = (
                 f"{intent_line}"
                 f"Task focus: {focus}\n\n"

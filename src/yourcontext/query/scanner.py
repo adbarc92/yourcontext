@@ -63,6 +63,7 @@ _TRUNCATE_BLOB_TRAILER_RE = re.compile(
     r"^[ \t]*\.\.\.[ \t]*\[(?:tool_result|tool_use:[^\]]*)\s+truncated:[^\]]*\][ \t]*$",
     re.IGNORECASE,
 )
+_TRUNCATED_MAX_LOOKAHEAD_LINES = 6
 
 
 @dataclass(frozen=True)
@@ -335,13 +336,31 @@ def _build_query_unit(
 
         if _TRUNCATED_OPEN_RE.match(line):
             block_lines = [line]
-            idx += 1
-            while idx < n_lines:
-                cur = lines[idx]
-                block_lines.append(cur)
-                idx += 1
-                if "]" in cur:
+            scan_idx = idx + 1
+            found_close = False
+            while (
+                scan_idx < n_lines
+                and len(block_lines) < _TRUNCATED_MAX_LOOKAHEAD_LINES
+            ):
+                cur = lines[scan_idx]
+                if (
+                    not cur.strip()
+                    or cur.lstrip().startswith("#")
+                    or _parse_fence_open(cur) is not None
+                ):
                     break
+                block_lines.append(cur)
+                scan_idx += 1
+                if "]" in cur:
+                    found_close = True
+                    break
+
+            if found_close:
+                idx = scan_idx
+            else:
+                block_lines = [line]
+                idx += 1
+
             code_char_count += len("\n".join(block_lines))
             if not strip_tool_blocks:
                 kept_lines.extend(block_lines)
@@ -438,10 +457,11 @@ def _strip_leading_h1(text: str) -> tuple[str | None, str]:
     return (h1_title, rest)
 
 
-def _split_h2_sections(body: str, *, default_title: str) -> list[tuple[str, str]]:
+def _split_h2_sections(body: str) -> list[tuple[str, str]]:
     """Split body on `^## ` headings outside code fences.
 
-    Returns list of `(heading, raw_section_body)`.
+    Returns list of `(heading, raw_section_body)`. Whole-doc and preamble units use `""`
+    as their heading so document titles and filename stems never leak into excerpts.
     """
     lines = body.replace("\r\n", "\n").splitlines()
     preamble_lines: list[str] = []
@@ -486,20 +506,20 @@ def _split_h2_sections(body: str, *, default_title: str) -> list[tuple[str, str]
         raw_full = "\n".join(preamble_lines).strip()
         if not raw_full:
             return []
-        h1_title, rest = _strip_leading_h1(raw_full)
+        _h1_title, rest = _strip_leading_h1(raw_full)
         content = rest if rest else raw_full
-        return [(h1_title or default_title, content)]
+        return [("", content)]
 
     preamble_raw = "\n".join(preamble_lines).strip()
     if preamble_raw:
-        h1_title, preamble_rest = _strip_leading_h1(preamble_raw)
+        _h1_title, preamble_rest = _strip_leading_h1(preamble_raw)
         if preamble_rest:
-            results.append((h1_title or default_title, preamble_rest))
+            results.append(("", preamble_rest))
 
     for heading, sec_lines in sections:
         sec_text = "\n".join(sec_lines).strip()
         if sec_text:
-            results.append((heading or default_title, sec_text))
+            results.append((heading, sec_text))
 
     return results
 
@@ -508,7 +528,6 @@ def _segment_document_units(
     *,
     doc_id: str,
     layer: DocLayer,
-    title: str,
     body: str,
     spec: QuerySpec,
 ) -> list[QueryUnit]:
@@ -519,10 +538,7 @@ def _segment_document_units(
     raw_sections: list[tuple[str | None, str, str]] = (
         list(turns)
         if turns
-        else [
-            (None, heading, raw_sec)
-            for heading, raw_sec in _split_h2_sections(body, default_title=title)
-        ]
+        else [(None, heading, raw_sec) for heading, raw_sec in _split_h2_sections(body)]
     )
 
     units: list[QueryUnit] = []
@@ -658,7 +674,6 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
         units = _segment_document_units(
             doc_id=cand.doc_id,
             layer="archive",
-            title=cand.title,
             body=cand.body,
             spec=spec,
         )
@@ -721,7 +736,6 @@ def _scan_context_layer(paths: VaultPaths, spec: QuerySpec) -> list[ScannedDoc]:
         units = _segment_document_units(
             doc_id=doc_id,
             layer="context",
-            title=title,
             body=cleaned_body,
             spec=spec,
         )
@@ -768,7 +782,6 @@ def _scan_exports_layer(paths: VaultPaths, spec: QuerySpec) -> list[ScannedDoc]:
         units = _segment_document_units(
             doc_id=doc_id,
             layer="exports",
-            title=title,
             body=body,
             spec=spec,
         )
@@ -841,7 +854,7 @@ def _scan_claims_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanned
                 if subdir not in allowed_subdirs:
                     continue
 
-            timestamp = (claim.valid_from or claim.extracted_at or "").strip()
+            timestamp = (claim.valid_from or "").strip() or claim.extracted_at.strip()
             if not _passes_date_bounds(
                 since_ts=timestamp,
                 until_ts=timestamp,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date, datetime
 from pathlib import Path
@@ -64,7 +65,14 @@ class QueryScope(BaseModel):
         cleaned: list[str] = []
         for item in values:
             name = item.strip()
-            if not name or ".." in name or "/" in name or "\\" in name:
+            if (
+                not name
+                or name == "."
+                or ".." in name
+                or "/" in name
+                or "\\" in name
+                or ":" in name
+            ):
                 raise ValueError(
                     f"Archive subdir must be a single safe directory name, got {item!r}."
                 )
@@ -148,8 +156,10 @@ class QueryScoring(BaseModel):
         values: dict[SignalTier, float],
     ) -> dict[SignalTier, float]:
         for tier, weight in values.items():
-            if weight < 0.0:
-                raise ValueError(f"Tier multiplier for {tier} must be >= 0.0, got {weight}.")
+            if not math.isfinite(weight) or weight < 0.0:
+                raise ValueError(
+                    f"Tier multiplier for {tier} must be finite and >= 0.0, got {weight}."
+                )
         return values
 
 

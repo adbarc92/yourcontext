@@ -499,3 +499,197 @@ def test_exact_budget_boundary_with_claims_and_no_docs(tmp_path: Path) -> None:
         on_disk = outputs.share_safe_md_path.read_bytes()
         assert len(on_disk) == outputs.share_safe_bytes <= limit
         assert outputs.claims_in_share_safe + outputs.claims_omitted_budget == len(claims)
+
+
+def test_sanitize_text_vault_tilde_wsl_spaced_windows_paths_and_idempotency() -> None:
+    privacy = QueryPrivacy(redact_paths=True, scrub_pii=True)
+    raw = "\n".join(
+        [
+            "Vault rels: 10_archive/documents/secret.md and 20_context/topics/alpha.md and "
+            "00_raw/assets/img.png and 30_exports/CLAUDE.md and 90_review/out.md and "
+            ".yourcontext/config.toml and .ctxvault/claims.jsonl.",
+            "Tilde: ~/secrets/notes.md and ~\\Documents\\plan.md.",
+            "WSL: /mnt/c/Users/alice/secret.txt and /mnt/d/work/repo/notes.md.",
+            'Quoted win: "C:\\Users\\alice\\OneDrive - Personal\\Proj\\plan.md" and '
+            "'C:\\Program Files (x86)\\My App\\config.toml'.",
+            "Unquoted spaced win: C:\\Users\\alice\\OneDrive - Personal\\Proj\\plan.md.",
+            "Unquoted forward win: D:/My Vault/OneDrive - Personal/notes.md.",
+            "Normal prose after path: See C:\\Users\\alice\\plan.md and then write summary.md.",
+            "Prose words: Look in 10_archive and .yourcontext later; ~50 items; drive C: is fine.",
+            "URL query: https://example.com/cb?token=secret123&next=home.",
+        ]
+    )
+
+    scrubbed, counts = sanitize_text(raw, privacy)
+
+    for leaked in (
+        "10_archive/documents/secret.md",
+        "20_context/topics/alpha.md",
+        "00_raw/assets/img.png",
+        "30_exports/CLAUDE.md",
+        "90_review/out.md",
+        ".yourcontext/config.toml",
+        ".ctxvault/claims.jsonl",
+        "~/secrets/notes.md",
+        "~\\Documents\\plan.md",
+        "/mnt/c/Users",
+        "/mnt/d/work",
+        "OneDrive",
+        "Personal\\Proj\\plan.md",
+        "Program Files (x86)",
+        "My Vault",
+        "C:\\Users\\alice\\plan.md",
+        "token=secret123",
+    ):
+        assert leaked not in scrubbed
+
+    assert "and then write summary.md." in scrubbed
+    assert "Look in 10_archive and .yourcontext later; ~50 items; drive C: is fine." in scrubbed
+    assert "https://example.com/cb?[REDACTED_QUERY]" in scrubbed
+    assert counts.paths == 16
+    assert counts.url_queries == 1
+
+    # M2 idempotency: second pass over already-scrubbed text must emit zero new redactions.
+    scrubbed_twice, counts_twice = sanitize_text(scrubbed, privacy)
+    assert scrubbed_twice == scrubbed
+    assert counts_twice == RedactionCounts()
+
+    # redact_paths=False leaves all 4 path forms intact.
+    unredacted, no_path_counts = sanitize_text(
+        raw, QueryPrivacy(redact_paths=False, scrub_pii=True)
+    )
+    assert "10_archive/documents/secret.md" in unredacted
+    assert "~/secrets/notes.md" in unredacted
+    assert "/mnt/c/Users/alice/secret.txt" in unredacted
+    assert "OneDrive - Personal" in unredacted
+    assert no_path_counts.paths == 0
+
+
+def test_chat_turn_timestamps_coarsened_in_share_safe_but_kept_in_private(
+    tmp_path: Path,
+) -> None:
+    excerpt_body = (
+        "#### Human (2026-04-12T11:55:00Z)\n\n"
+        "Which YouTube niches stay strong year-round?\n\n"
+        "#### Assistant (2026-04-12T12:00:00Z)\n\n"
+        "History explainers earn steady RPM.\n\n"
+        "```markdown\n"
+        "#### Human (2026-04-12T11:55:00Z)\n"
+        "```"
+    )
+    mdoc = _make_matched_doc(
+        1,
+        title="Chat Timestamp Grain Test",
+        relpath="10_archive/anthropic-chats/chat_ts.md",
+        excerpt_text="placeholder",
+        updated_at="2026-04-12T12:00:00Z",
+    )
+    mdoc = MatchedDoc(
+        handle=mdoc.handle,
+        doc=mdoc.doc,
+        best_score=mdoc.best_score,
+        matched_terms=mdoc.matched_terms,
+        excerpts=[
+            MatchedExcerpt(
+                unit_indices=[0, 1],
+                score=10.0,
+                matched_anchors=["youtube"],
+                matched_boosters=[],
+                matched_penalties=[],
+                text=excerpt_body,
+                trimmed=False,
+            )
+        ],
+    )
+    match_set = QueryMatchSet(matched_docs=[mdoc], matched_claims=[], duplicates_collapsed=0)
+    scan = _make_scan(tmp_path, [mdoc], [])
+
+    out_day = render_and_write_outputs(
+        match_set, scan, _make_spec(keep_dates_grain="day"), tmp_path / "day"
+    )
+    day_safe = out_day.share_safe_md_path.read_text(encoding="utf-8")
+    assert "#### Human (2026-04-12)" in day_safe
+    assert "#### Assistant (2026-04-12)" in day_safe
+    outside_fence_day = day_safe.split("```markdown", 1)[0]
+    assert "T11:55:00Z" not in outside_fence_day
+    assert "T12:00:00Z" not in outside_fence_day
+    assert "```markdown\n#### Human (2026-04-12T11:55:00Z)\n```" in day_safe
+
+    out_month = render_and_write_outputs(
+        match_set, scan, _make_spec(keep_dates_grain="month"), tmp_path / "month"
+    )
+    month_safe = out_month.share_safe_md_path.read_text(encoding="utf-8")
+    assert "#### Human (2026-04)" in month_safe
+    assert "#### Assistant (2026-04)" in month_safe
+    outside_fence_month = month_safe.split("```markdown", 1)[0]
+    assert "2026-04-12T11:55:00Z" not in outside_fence_month
+    assert "2026-04-12" not in outside_fence_month
+
+    out_none = render_and_write_outputs(
+        match_set, scan, _make_spec(keep_dates_grain="none"), tmp_path / "none"
+    )
+    none_safe = out_none.share_safe_md_path.read_text(encoding="utf-8")
+    assert "#### Human\n" in none_safe
+    assert "#### Assistant\n" in none_safe
+    outside_fence_none = none_safe.split("```markdown", 1)[0]
+    assert "2026-04" not in outside_fence_none
+    assert "2026-04-12T11:55:00Z" not in outside_fence_none
+
+    private_text = out_month.private_md_path.read_text(encoding="utf-8")
+    assert "#### Human (2026-04-12T11:55:00Z)" in private_text
+    assert "#### Assistant (2026-04-12T12:00:00Z)" in private_text
+
+
+def test_manifest_and_share_safe_scrub_local_llm_model_and_runtime_budget_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mdoc = _make_matched_doc(
+        1,
+        title="Model Scrub Test",
+        relpath="10_archive/anthropic-chats/model_scrub.md",
+        excerpt_text="YouTube niche summary.",
+    )
+    match_set = QueryMatchSet(matched_docs=[mdoc], matched_claims=[], duplicates_collapsed=0)
+    scan = _make_scan(tmp_path, [mdoc], [])
+
+    win_model = r"C:\Users\alice\models\qwen3-14b.gguf"
+    out_win = render_and_write_outputs(
+        match_set,
+        scan,
+        _make_spec(extra_redact_terms=["alice"]),
+        tmp_path / "win_model",
+        synthesis_markdown="Summary citing [DOC-001].",
+        local_llm_model=win_model,
+    )
+    priv_win = out_win.private_md_path.read_text(encoding="utf-8")
+    safe_win = out_win.share_safe_md_path.read_text(encoding="utf-8")
+    man_win_raw = out_win.manifest_json_path.read_text(encoding="utf-8")
+    man_win = json.loads(man_win_raw)
+
+    assert win_model in priv_win
+    assert win_model not in safe_win
+    assert "C:\\Users\\alice" not in man_win_raw
+    assert man_win["local_llm_model"] == "qwen3-14b.gguf"
+
+    posix_model = "/home/alice/models/alice-qwen3-14b.gguf"
+    out_posix = render_and_write_outputs(
+        match_set,
+        scan,
+        _make_spec(extra_redact_terms=["alice"]),
+        tmp_path / "posix_model",
+        synthesis_markdown="Summary citing [DOC-001].",
+        local_llm_model=posix_model,
+    )
+    man_posix = json.loads(out_posix.manifest_json_path.read_text(encoding="utf-8"))
+    assert man_posix["local_llm_model"] == "[REDACTED_TERM]-qwen3-14b.gguf"
+
+    # M11: budget overshoot raises RuntimeError at runtime (not an assert strippable via -O).
+    monkeypatch.setattr("yourcontext.query.render._truncate_utf8_prefix", lambda text, _n: text)
+    with pytest.raises(RuntimeError, match="max_share_safe_bytes"):
+        render_and_write_outputs(
+            match_set,
+            scan,
+            _make_spec(max_share_safe_bytes=10),
+            tmp_path / "overshoot",
+        )

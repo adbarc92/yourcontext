@@ -848,3 +848,276 @@ def _write_temp_spec(path: Path, *, slug: str) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def test_cli_query_structured_doc_title_canary_and_turn_date_in_llm_prompt(
+    tmp_path: Path,
+    mock_openai_server: MockOpenAIServer,
+) -> None:
+    vault = tmp_path / "canary_vault"
+    _seed_vault(vault)
+
+    # C1 canary: structured doc with NO ## headings and NO frontmatter title.
+    canary_doc = vault / "10_archive" / "documents" / "secret_project_canary.md"
+    canary_doc.write_text(
+        render_frontmatter_doc(
+            {
+                "id": "doc_canary_struct",
+                "logical_id": None,
+                "source_type": "document",
+                "source_hash": "sha256:canary",
+                "source_relpath": "secret_project_canary.md",
+                "created_at": "2026-04-10T08:00:00Z",
+                "updated_at": "2026-04-12T10:00:00Z",
+                "signal_tier": "A",
+                "token_estimate": 40,
+            },
+            (
+                "YouTube evergreen niches with high sponsorship RPM earn steady revenue.\n\n"
+                "- Evergreen history explainers\n"
+                "- Evergreen aviation documentaries\n"
+                "- Evergreen personal finance breakdowns\n"
+            ),
+        ),
+        encoding="utf-8",
+    )
+
+    seen_prompts: list[str] = []
+
+    def _responder(req: dict[str, Any]) -> dict[str, Any]:
+        prompt_text = "\n".join(str(m.get("content", "")) for m in req.get("messages", []))
+        seen_prompts.append(prompt_text)
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": (
+                            "| Niche | Source |\n| --- | --- |\n| History | [DOC-001] |"
+                        )
+                    },
+                }
+            ]
+        }
+
+    mock_openai_server.chat_responder = _responder
+
+    res = runner.invoke(
+        app,
+        [
+            "query",
+            "--vault",
+            str(vault),
+            "--terms",
+            "youtube,evergreen",
+            "--boost",
+            "sponsorship,rpm",
+            "--slug",
+            "canary-struct",
+            "--local-llm",
+            "--base-url",
+            mock_openai_server.base_url,
+            "--model",
+            "auto",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert len(seen_prompts) == 1
+
+    out_dir = vault / "90_review" / "extracts" / "canary-struct"
+    private_text = (out_dir / "canary-struct.private.md").read_text(encoding="utf-8")
+    share_safe_text = (out_dir / "canary-struct.share-safe.md").read_text(encoding="utf-8")
+    manifest_raw = (out_dir / "canary-struct.manifest.json").read_text(encoding="utf-8")
+
+    # Filename stem / implicit title must NOT leak into share-safe, manifest, or LLM prompt,
+    # even though the structured doc's body excerpt IS included in both.
+    assert "secret_project_canary" in private_text
+    assert "Evergreen aviation documentaries" in share_safe_text
+    assert any("Evergreen aviation documentaries" in p for p in seen_prompts)
+    assert "secret_project_canary" not in share_safe_text
+    assert "secret_project_canary" not in manifest_raw
+    assert all("secret_project_canary" not in p for p in seen_prompts)
+
+    # I1: full chat turn ISO timestamps must NOT leak into share-safe or LLM prompt.
+    assert "2026-04-12T11:55:00Z" in private_text
+    assert "2026-04-12T11:55:00Z" not in share_safe_text
+    assert "2026-04-12" not in share_safe_text
+    assert all("2026-04-12T11:55:00Z" not in p for p in seen_prompts)
+    assert all("2026-04-12" not in p for p in seen_prompts)
+
+
+def test_cli_query_refuses_out_inside_protected_vault_dirs(tmp_path: Path) -> None:
+    vault = tmp_path / "protected_out_vault"
+    _seed_vault(vault)
+    context_before = _snapshot_tree(vault / "20_context")
+
+    res = runner.invoke(
+        app,
+        [
+            "query",
+            "--vault",
+            str(vault),
+            "--terms",
+            "youtube",
+            "--out",
+            str(vault / "20_context" / "out"),
+        ],
+    )
+    assert res.exit_code == 1
+    assert "read-only" in res.output.lower() or "refusing" in res.output.lower()
+    assert not (vault / "20_context" / "out").exists()
+    assert _snapshot_tree(vault / "20_context") == context_before
+
+    spec = build_cli_query_spec(slug="protected-check", terms=["youtube"])
+    for protected_out in (
+        vault / "00_raw" / "out",
+        vault / "10_archive" / "out",
+        vault / "20_context",
+        vault / "30_exports" / "out",
+        vault / ".yourcontext" / "out",
+        vault / ".ctxvault" / "out",
+    ):
+        with pytest.raises(ValueError, match="Refusing to write query outputs"):
+            run_query(vault, spec, out_dir=protected_out)
+
+
+def test_cli_query_zero_match_skips_local_llm_and_keeps_loopback_guard(
+    tmp_path: Path,
+    mock_openai_server: MockOpenAIServer,
+) -> None:
+    vault = tmp_path / "zero_match_vault"
+    _seed_vault(vault)
+
+    res = runner.invoke(
+        app,
+        [
+            "query",
+            "--vault",
+            str(vault),
+            "--terms",
+            "unmatched_xyzzy_token",
+            "--slug",
+            "zero-llm",
+            "--local-llm",
+            "--base-url",
+            mock_openai_server.base_url,
+            "--model",
+            "auto",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert mock_openai_server.chat_requests == []
+
+    out_dir = vault / "90_review" / "extracts" / "zero-llm"
+    private_text = (out_dir / "zero-llm.private.md").read_text(encoding="utf-8")
+    share_safe_text = (out_dir / "zero-llm.share-safe.md").read_text(encoding="utf-8")
+    manifest = json.loads((out_dir / "zero-llm.manifest.json").read_text(encoding="utf-8"))
+
+    assert "## Local LLM Synthesis" not in private_text
+    assert "## Local LLM Synthesis" not in share_safe_text
+    assert manifest["local_llm_used"] is False
+    assert manifest["local_llm_model"] is None
+
+    # Non-loopback URL must still fail with exit code 2 even if query would match 0 docs.
+    bad_res = runner.invoke(
+        app,
+        [
+            "query",
+            "--vault",
+            str(vault),
+            "--terms",
+            "unmatched_xyzzy_token",
+            "--local-llm",
+            "--base-url",
+            "https://api.openai.com/v1",
+        ],
+    )
+    assert bad_res.exit_code == 2
+
+
+def test_synthesize_matches_bounded_multi_round_reduce(
+    mock_openai_server: MockOpenAIServer,
+) -> None:
+    spec = build_cli_query_spec(slug="bounded-reduce", terms=["youtube"])
+    long_docs: list[MatchedDoc] = []
+    for idx in range(1, 5):
+        body = (f"Paragraph {idx} youtube niche idea with angle {idx}. " * 35).strip()
+        unit = QueryUnit(
+            unit_id=f"d{idx}#0",
+            doc_id=f"d{idx}",
+            layer="archive",
+            unit_index=0,
+            speaker=None,
+            heading="",
+            text=body,
+            raw_char_count=len(body),
+            code_char_count=0,
+            has_table=False,
+            list_item_count=0,
+            has_subheading=False,
+        )
+        doc = ScannedDoc(
+            doc_id=f"d{idx}",
+            logical_id=None,
+            layer="archive",
+            source_subdir="documents",
+            relpath=f"10_archive/documents/d{idx}.md",
+            title=f"Secret {idx}",
+            signal_tier="A",
+            created_at="2026-03-01T00:00:00Z",
+            updated_at="2026-03-02T00:00:00Z",
+            units=[unit],
+        )
+        long_docs.append(
+            MatchedDoc(
+                handle=f"[DOC-{idx:03d}]",
+                doc=doc,
+                best_score=float(10 - idx),
+                matched_terms=["youtube"],
+                excerpts=[
+                    MatchedExcerpt(
+                        unit_indices=[0],
+                        score=float(10 - idx),
+                        matched_anchors=["youtube"],
+                        matched_boosters=[],
+                        matched_penalties=[],
+                        text=body,
+                        trimmed=False,
+                    )
+                ],
+            )
+        )
+
+    observed_user_lengths: list[int] = []
+    seen_merge_rounds: list[str] = []
+
+    def _stubborn_oversized_responder(req: dict[str, Any]) -> dict[str, Any]:
+        user_msg = str(req["messages"][1]["content"])
+        observed_user_lengths.append(len(user_msg))
+        if "Chunk " in user_msg:
+            content = "- Extracted bullet [DOC-001] " * 25
+        elif "Merge round " in user_msg:
+            seen_merge_rounds.append(user_msg.splitlines()[1])
+            content = "- Merged bullet [DOC-001] " * 25
+        else:
+            content = "| Niche | Citation |\n| --- | --- |\n| Final | [DOC-001] |"
+        return {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+
+    mock_openai_server.chat_responder = _stubborn_oversized_responder
+    tight_cfg = LlmConfig(
+        base_url=mock_openai_server.base_url,
+        model="auto",
+        max_context_tokens=1024,
+        output_reserve_tokens=256,
+    )
+    # prompt_budget = max(256, 1024 - 256 - 512) = 256 tokens => ~768 chars payload + wrapper
+    synth_md, _model = synthesize_matches(
+        QueryMatchSet(matched_docs=long_docs, matched_claims=[], duplicates_collapsed=0),
+        spec,
+        tight_cfg,
+    )
+    assert "| Final | [DOC-001] |" in synth_md
+    assert any("Merge round 1" in line for line in seen_merge_rounds)
+    assert any("Merge round 3" in line for line in seen_merge_rounds)
+    # Every prompt payload sent to the LLM must stay strictly bounded (never 2000+ chars).
+    assert max(observed_user_lengths) <= 1100

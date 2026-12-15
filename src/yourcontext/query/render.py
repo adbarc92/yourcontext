@@ -7,13 +7,13 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 from yourcontext.query.sanitize import RedactionCounts, sanitize_text
 from yourcontext.query.scanner import ScanResult
 from yourcontext.query.scoring import MatchedClaim, MatchedDoc, QueryMatchSet
-from yourcontext.query.spec import QuerySpec
+from yourcontext.query.spec import QueryPrivacy, QuerySpec
 
 _DOC_HANDLE_RE = re.compile(r"\[DOC-\d+\]")
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
@@ -170,6 +170,22 @@ def _format_date_by_grain(
     if grain == "day":
         return cleaned[:10] if _ISO_DAY_RE.match(cleaned) else None
     return cleaned[:7] if _ISO_MONTH_RE.match(cleaned) else None
+
+
+def _sanitize_model_id(raw_model: str | None, privacy: QueryPrivacy) -> str | None:
+    if raw_model is None:
+        return None
+    candidate = raw_model.strip()
+    if not candidate:
+        return None
+    if "\\" in candidate:
+        basename = PureWindowsPath(candidate).name
+        candidate = basename if basename else "[REDACTED_PATH]"
+    elif "/" in candidate:
+        basename = PurePosixPath(candidate).name
+        candidate = basename if basename else "[REDACTED_PATH]"
+    scrubbed, _ = sanitize_text(candidate, privacy)
+    return scrubbed.strip() or None
 
 
 def _format_redaction_summary(counts: RedactionCounts) -> str:
@@ -523,7 +539,12 @@ def _render_share_safe_markdown(
         if _utf8_len(rendered) > max_bytes:
             rendered = _truncate_utf8_prefix(rendered, max_bytes)
 
-    assert _utf8_len(rendered) <= max_bytes
+    rendered_bytes = _utf8_len(rendered)
+    if rendered_bytes > max_bytes:
+        raise RuntimeError(
+            f"Rendered share-safe output ({rendered_bytes} bytes) exceeded "
+            f"max_share_safe_bytes ({max_bytes})."
+        )
     return (
         rendered,
         docs_in_share_safe,
@@ -620,6 +641,7 @@ def render_and_write_outputs(
     run_at = _utc_now_iso()
     local_llm_used = bool(synthesis_markdown and synthesis_markdown.strip())
     resolved_model = local_llm_model if local_llm_used else None
+    share_safe_model = _sanitize_model_id(resolved_model, spec.privacy)
 
     private_md = _render_private_markdown(
         match_set=match_set,
@@ -656,7 +678,7 @@ def render_and_write_outputs(
         claims_in_share_safe=claims_in_share_safe,
         claims_omitted_budget=claims_omitted_budget,
         local_llm_used=local_llm_used,
-        local_llm_model=resolved_model,
+        local_llm_model=share_safe_model,
         redaction_counts=redaction_counts,
         prepared_docs=prepared_docs,
         prepared_claims=prepared_claims,
