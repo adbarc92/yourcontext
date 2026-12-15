@@ -70,10 +70,7 @@ class VaultPaths:
     resolutions_path: Path
 
 
-def resolve_vault_paths(vault_dir: Path) -> VaultPaths:
-    """Compute canonical paths for a vault directory."""
-    root = vault_dir.resolve()
-    meta_dir = root / ".yourcontext"
+def _build_vault_paths(root: Path, meta_dir: Path) -> VaultPaths:
     context_dir = root / "20_context"
     return VaultPaths(
         root=root,
@@ -92,6 +89,30 @@ def resolve_vault_paths(vault_dir: Path) -> VaultPaths:
         aliases_path=context_dir / "aliases.yaml",
         resolutions_path=context_dir / "resolutions.yaml",
     )
+
+
+def resolve_vault_paths(vault_dir: Path) -> VaultPaths:
+    """Compute canonical paths for a vault directory."""
+    root = vault_dir.resolve()
+    return _build_vault_paths(root, root / ".yourcontext")
+
+
+def resolve_existing_vault_paths(vault_dir: Path) -> VaultPaths:
+    """Resolve paths for an existing vault without creating directories.
+
+    Prefers `.yourcontext/`, falls back to legacy `.ctxvault/` if present, and
+    otherwise defaults to `.yourcontext/`.
+    """
+    root = vault_dir.resolve()
+    yourcontext_dir = root / ".yourcontext"
+    ctxvault_dir = root / ".ctxvault"
+    if yourcontext_dir.is_dir():
+        meta_dir = yourcontext_dir
+    elif ctxvault_dir.is_dir():
+        meta_dir = ctxvault_dir
+    else:
+        meta_dir = yourcontext_dir
+    return _build_vault_paths(root, meta_dir)
 
 
 def init_vault(

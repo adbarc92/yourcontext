@@ -1,0 +1,845 @@
+"""Deterministic BM25+structural scorer, table-safe excerpt windower, and near-deduplicator."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from yourcontext.models import SignalTier
+from yourcontext.query.scanner import QueryUnit, ScannedClaim, ScannedDoc, ScanResult
+from yourcontext.query.spec import QuerySpec, WeightedTerm, compile_term_pattern
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+_TABLE_SEP_RE = re.compile(
+    r"^\s*(?:\|(?:\s*:?-{1,}:?\s*\|)+|\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?)\s*$"
+)
+_TRIM_MARKER = "\n\n[... excerpt trimmed ...]"
+_SOFT_TABLE_OVERFLOW_FACTOR = 1.5
+_SHINGLE_WIDTH = 5
+
+
+@dataclass(frozen=True)
+class MatchedExcerpt:
+    """Scored, windowed, and table-safe truncated excerpt from a matched document."""
+
+    unit_indices: list[int]
+    score: float
+    matched_anchors: list[str]
+    matched_boosters: list[str]
+    matched_penalties: list[str]
+    text: str
+    trimmed: bool
+
+
+@dataclass(frozen=True)
+class MatchedDoc:
+    """Ranked document match with an opaque handle and non-overlapping excerpts."""
+
+    handle: str
+    doc: ScannedDoc
+    best_score: float
+    matched_terms: list[str]
+    excerpts: list[MatchedExcerpt]
+
+
+@dataclass(frozen=True)
+class MatchedClaim:
+    """Ranked claim match from `<meta>/claims.jsonl` with an opaque handle."""
+
+    handle: str
+    claim: ScannedClaim
+    score: float
+    matched_terms: list[str]
+
+
+@dataclass(frozen=True)
+class QueryMatchSet:
+    """Complete ranked and deduplicated match set returned by `score_and_extract`."""
+
+    matched_docs: list[MatchedDoc]
+    matched_claims: list[MatchedClaim]
+    duplicates_collapsed: int
+
+
+@dataclass(frozen=True)
+class _CompiledTerm:
+    term: str
+    weight: float
+    pattern: re.Pattern[str]
+
+
+@dataclass(frozen=True)
+class _CompiledMatchers:
+    anchors: tuple[_CompiledTerm, ...]
+    boosters: tuple[_CompiledTerm, ...]
+    penalties: tuple[_CompiledTerm, ...]
+
+
+@dataclass(frozen=True)
+class _PoolStats:
+    avgdl: float
+    anchor_idfs: tuple[float, ...]
+    booster_idfs: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class _ScoredUnit:
+    pos: int
+    unit: QueryUnit
+    score: float
+    matched_anchors: tuple[str, ...]
+    matched_boosters: tuple[str, ...]
+    matched_penalties: tuple[str, ...]
+
+
+@dataclass
+class _Window:
+    start_pos: int
+    end_pos: int
+    score: float
+    anchors: set[str]
+    boosters: set[str]
+    penalties: set[str]
+
+
+@dataclass(frozen=True)
+class _BuiltExcerpt:
+    excerpt: MatchedExcerpt
+    shingles: frozenset[tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class _CandidateDoc:
+    doc: ScannedDoc
+    best_score: float
+    built_excerpts: list[_BuiltExcerpt]
+
+
+@dataclass(frozen=True)
+class _CandidateClaim:
+    claim: ScannedClaim
+    score: float
+    matched_terms: list[str]
+    shingles: frozenset[tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class _TextBlock:
+    text: str
+    is_table: bool
+
+
+def _compile_terms(terms: Sequence[WeightedTerm], spec: QuerySpec) -> tuple[_CompiledTerm, ...]:
+    case_sensitive = spec.matching.case_sensitive
+    default_regex = spec.matching.use_regex
+    return tuple(
+        _CompiledTerm(
+            term=t.term,
+            weight=t.weight,
+            pattern=compile_term_pattern(
+                t,
+                case_sensitive=case_sensitive,
+                default_regex=default_regex,
+            ),
+        )
+        for t in terms
+    )
+
+
+def _compile_matchers(spec: QuerySpec) -> _CompiledMatchers:
+    return _CompiledMatchers(
+        anchors=_compile_terms(spec.matching.anchors, spec),
+        boosters=_compile_terms(spec.matching.boosters, spec),
+        penalties=_compile_terms(spec.matching.penalties, spec),
+    )
+
+
+def _tokenize(text: str) -> list[str]:
+    return _TOKEN_RE.findall(text.lower())
+
+
+def _compute_pool_stats(
+    units: Sequence[QueryUnit],
+    matchers: _CompiledMatchers,
+) -> tuple[_PoolStats, list[int]]:
+    n_units = len(units)
+    if n_units == 0:
+        return (
+            _PoolStats(
+                avgdl=1.0,
+                anchor_idfs=tuple(0.0 for _ in matchers.anchors),
+                booster_idfs=tuple(0.0 for _ in matchers.boosters),
+            ),
+            [],
+        )
+
+    dls = [len(_tokenize(u.text)) for u in units]
+    avgdl = max(1.0, sum(dls) / n_units)
+
+    def _idf_for(ct: _CompiledTerm) -> float:
+        df = sum(1 for u in units if ct.pattern.search(u.text) is not None)
+        return math.log(1.0 + (n_units - df + 0.5) / (df + 0.5))
+
+    anchor_idfs = tuple(_idf_for(ct) for ct in matchers.anchors)
+    booster_idfs = tuple(_idf_for(ct) for ct in matchers.boosters)
+    return (_PoolStats(avgdl=avgdl, anchor_idfs=anchor_idfs, booster_idfs=booster_idfs), dls)
+
+
+def _bm25_tf(tf: int, dl: int, avgdl: float, k1: float, b: float) -> float:
+    return (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avgdl)))
+
+
+def _dedupe_preserve_order(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
+def _score_unit(
+    *,
+    pos: int,
+    unit: QueryUnit,
+    dl: int,
+    spec: QuerySpec,
+    matchers: _CompiledMatchers,
+    stats: _PoolStats,
+    signal_tier: SignalTier,
+    title_matched_anchors: frozenset[str],
+    doc_unit_count: int,
+) -> _ScoredUnit | None:
+    scoring = spec.scoring
+    k1 = scoring.bm25_k1
+    b = scoring.bm25_b
+
+    score = 0.0
+    unit_anchors: list[str] = []
+    for ct, idf in zip(matchers.anchors, stats.anchor_idfs, strict=True):
+        tf = len(ct.pattern.findall(unit.text))
+        if tf > 0:
+            unit_anchors.append(ct.term)
+            score += ct.weight * idf * _bm25_tf(tf, dl, stats.avgdl, k1, b)
+
+    unit_boosters: list[str] = []
+    for ct, idf in zip(matchers.boosters, stats.booster_idfs, strict=True):
+        tf = len(ct.pattern.findall(unit.text))
+        if tf > 0:
+            unit_boosters.append(ct.term)
+            score += ct.weight * idf * _bm25_tf(tf, dl, stats.avgdl, k1, b)
+
+    combined_anchors = set(unit_anchors) | title_matched_anchors
+    if len(combined_anchors) < spec.matching.min_anchor_hits:
+        return None
+    if spec.matching.require_all_anchors and not all(
+        ct.term in combined_anchors for ct in matchers.anchors
+    ):
+        return None
+    if not (unit_anchors or unit_boosters or doc_unit_count == 1):
+        return None
+
+    unit_penalties: list[str] = []
+    for ct in matchers.penalties:
+        tf = len(ct.pattern.findall(unit.text))
+        if tf > 0:
+            unit_penalties.append(ct.term)
+            capped_tf = min(tf, 5)
+            score += ct.weight * capped_tf if ct.weight < 0 else -abs(ct.weight) * capped_tf
+
+    if title_matched_anchors:
+        score += scoring.title_boost
+    if unit.has_table:
+        score += scoring.table_boost
+    if unit.list_item_count >= 3:
+        score += scoring.list_boost
+    if unit.has_subheading:
+        score += scoring.heading_boost
+
+    score *= scoring.tier_multipliers.get(signal_tier, 1.0)
+    if (
+        scoring.penalize_code_heavy
+        and unit.raw_char_count > 0
+        and (unit.code_char_count / unit.raw_char_count) > 0.40
+    ):
+        score *= 0.45
+
+    if score < scoring.min_score:
+        return None
+
+    ordered_anchors = tuple(
+        _dedupe_preserve_order(ct.term for ct in matchers.anchors if ct.term in combined_anchors)
+    )
+    return _ScoredUnit(
+        pos=pos,
+        unit=unit,
+        score=score,
+        matched_anchors=ordered_anchors,
+        matched_boosters=tuple(_dedupe_preserve_order(unit_boosters)),
+        matched_penalties=tuple(_dedupe_preserve_order(unit_penalties)),
+    )
+
+
+def _parse_fence_open(line: str) -> tuple[str, int] | None:
+    match = _FENCE_OPEN_RE.match(line)
+    if match is None:
+        return None
+    fence, info = match.group(1), match.group(2)
+    if fence[0] == "`" and "`" in info:
+        return None
+    return (fence[0], len(fence))
+
+
+def _is_fence_close(line: str, open_char: str, open_len: int) -> bool:
+    match = _FENCE_CLOSE_RE.match(line)
+    if match is None:
+        return False
+    fence = match.group(1)
+    return fence[0] == open_char and len(fence) >= open_len
+
+
+def _is_pipe_row(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2
+
+
+def _split_body_blocks(text: str) -> list[_TextBlock]:
+    """Split body text into paragraph/fence blocks and atomic Markdown table blocks."""
+    if not text.strip():
+        return []
+
+    lines = text.splitlines()
+    n_lines = len(lines)
+    blocks: list[_TextBlock] = []
+    para_lines: list[str] = []
+
+    def _flush_para() -> None:
+        if para_lines:
+            blocks.append(_TextBlock(text="\n".join(para_lines), is_table=False))
+            para_lines.clear()
+
+    idx = 0
+    while idx < n_lines:
+        line = lines[idx]
+        opened = _parse_fence_open(line)
+        if opened is not None:
+            _flush_para()
+            fence_char, fence_len = opened
+            fence_lines = [line]
+            idx += 1
+            while idx < n_lines:
+                cur = lines[idx]
+                fence_lines.append(cur)
+                idx += 1
+                if _is_fence_close(cur, fence_char, fence_len):
+                    break
+            blocks.append(_TextBlock(text="\n".join(fence_lines), is_table=False))
+            continue
+
+        if not line.strip():
+            _flush_para()
+            idx += 1
+            continue
+
+        # Standard GFM table: header line containing '|' + separator line below it.
+        if (
+            idx + 1 < n_lines
+            and "|" in line
+            and not _TABLE_SEP_RE.match(line)
+            and _TABLE_SEP_RE.match(lines[idx + 1])
+        ):
+            _flush_para()
+            table_lines = [line, lines[idx + 1]]
+            idx += 2
+            while idx < n_lines:
+                cur = lines[idx]
+                if (
+                    not cur.strip()
+                    or "|" not in cur
+                    or _parse_fence_open(cur) is not None
+                    or cur.lstrip().startswith("#")
+                ):
+                    break
+                table_lines.append(cur)
+                idx += 1
+            blocks.append(_TextBlock(text="\n".join(table_lines), is_table=True))
+            continue
+
+        # Separator-less contiguous pipe-table rows (>= 2 rows).
+        if _is_pipe_row(line) and idx + 1 < n_lines and _is_pipe_row(lines[idx + 1]):
+            _flush_para()
+            table_lines = [line, lines[idx + 1]]
+            idx += 2
+            while idx < n_lines and _is_pipe_row(lines[idx]):
+                table_lines.append(lines[idx])
+                idx += 1
+            blocks.append(_TextBlock(text="\n".join(table_lines), is_table=True))
+            continue
+
+        para_lines.append(line)
+        idx += 1
+
+    _flush_para()
+    return blocks
+
+
+def _close_open_fence(text: str) -> str:
+    """Close any unclosed fenced code block left open after hard slicing."""
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char:
+            if _is_fence_close(line, fence_char, fence_len):
+                fence_char = ""
+                fence_len = 0
+            continue
+        opened = _parse_fence_open(line)
+        if opened is not None:
+            fence_char, fence_len = opened
+    if fence_char:
+        return f"{text}\n{fence_char * fence_len}"
+    return text
+
+
+def _slice_on_boundary(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    candidate = text[:max_len]
+    for sep in ("\n\n", "\n", " "):
+        pos = candidate.rfind(sep)
+        if pos >= max_len // 2:
+            sliced = candidate[:pos].rstrip()
+            if sliced:
+                return _close_open_fence(sliced)
+    return _close_open_fence(candidate.rstrip() or text[:max_len])
+
+
+def _format_and_truncate_window(
+    window_units: Sequence[QueryUnit],
+    *,
+    max_chars: int,
+    preserve_tables: bool,
+) -> tuple[str, str, bool]:
+    """Format window units and apply table-safe truncation if exceeding `max_chars`.
+
+    Returns `(formatted_text, body_text_for_shingles, trimmed)`.
+    """
+    unit_entries: list[tuple[str | None, list[_TextBlock]]] = []
+    all_parts: list[str] = []
+    all_body_parts: list[str] = []
+
+    for unit in window_units:
+        heading = unit.heading.strip()
+        body = unit.text.strip()
+        if not heading and not body:
+            continue
+        heading_block = f"#### {heading}" if heading else None
+        body_blocks = _split_body_blocks(body) if body else []
+        unit_entries.append((heading_block, body_blocks))
+
+        if heading_block is not None:
+            all_parts.append(heading_block)
+        for blk in body_blocks:
+            all_parts.append(blk.text)
+            all_body_parts.append(blk.text)
+        if not body_blocks and heading_block is not None:
+            all_body_parts.append(heading)
+
+    full_text = "\n\n".join(all_parts)
+    if len(full_text) <= max_chars:
+        return (full_text, "\n\n".join(all_body_parts), False)
+
+    soft_limit = max(max_chars, int(max_chars * _SOFT_TABLE_OVERFLOW_FACTOR))
+    kept_parts: list[str] = []
+    kept_body_parts: list[str] = []
+    cur_len = 0
+    has_body = False
+    trimmed = False
+
+    for heading_block, body_blocks in unit_entries:
+        if not body_blocks:
+            if heading_block is None:
+                continue
+            sep = 2 if kept_parts else 0
+            projected = cur_len + sep + len(heading_block)
+            if projected <= max_chars or not kept_parts:
+                piece = (
+                    heading_block
+                    if projected <= max_chars
+                    else _slice_on_boundary(heading_block, max_chars)
+                )
+                kept_parts.append(piece)
+                kept_body_parts.append(piece.removeprefix("#### "))
+                cur_len += sep + len(piece)
+                if len(piece) < len(heading_block):
+                    trimmed = True
+                    break
+            else:
+                trimmed = True
+                break
+            continue
+
+        pending_heading = heading_block
+        for blk in body_blocks:
+            prefix_parts = [pending_heading] if pending_heading is not None else []
+            addition = "\n\n".join([*prefix_parts, blk.text])
+            sep = 2 if kept_parts else 0
+            projected = cur_len + sep + len(addition)
+
+            if projected <= max_chars:
+                kept_parts.extend(prefix_parts)
+                kept_parts.append(blk.text)
+                kept_body_parts.append(blk.text)
+                cur_len = projected
+                has_body = True
+                pending_heading = None
+                continue
+
+            if blk.is_table and preserve_tables:
+                allow_table_overflow = (not has_body) or (
+                    cur_len + sep < max_chars and projected <= soft_limit
+                )
+                if allow_table_overflow:
+                    kept_parts.extend(prefix_parts)
+                    kept_parts.append(blk.text)
+                    kept_body_parts.append(blk.text)
+                    cur_len = projected
+                    has_body = True
+                    pending_heading = None
+                    continue
+                trimmed = True
+                break
+
+            if not has_body:
+                heading_cost = len(pending_heading) + 2 if pending_heading is not None else 0
+                avail = max(1, max_chars - cur_len - sep - heading_cost)
+                sliced = _slice_on_boundary(blk.text, avail)
+                kept_parts.extend(prefix_parts)
+                kept_parts.append(sliced)
+                kept_body_parts.append(sliced)
+                trimmed = True
+                break
+
+            trimmed = True
+            break
+
+        if trimmed:
+            break
+
+    assembled = "\n\n".join(kept_parts)
+    if trimmed:
+        assembled = f"{assembled}{_TRIM_MARKER}" if assembled else _TRIM_MARKER.lstrip()
+    return (assembled, "\n\n".join(kept_body_parts), trimmed)
+
+
+def _token_shingles(text: str, *, width: int = _SHINGLE_WIDTH) -> frozenset[tuple[str, ...]]:
+    tokens = _tokenize(text)
+    if not tokens:
+        return frozenset()
+    if len(tokens) < width:
+        return frozenset((tuple(tokens),))
+    return frozenset(tuple(tokens[i : i + width]) for i in range(len(tokens) - width + 1))
+
+
+def _jaccard_similarity(
+    left: frozenset[tuple[str, ...]],
+    right: frozenset[tuple[str, ...]],
+) -> float:
+    if not left or not right:
+        return 0.0
+    intersection = len(left & right)
+    if intersection == 0:
+        return 0.0
+    union = len(left) + len(right) - intersection
+    return intersection / union
+
+
+def _is_near_duplicate(
+    shingles: frozenset[tuple[str, ...]],
+    kept_shingles: Sequence[frozenset[tuple[str, ...]]],
+    threshold: float,
+) -> bool:
+    return any(_jaccard_similarity(shingles, prev) >= threshold for prev in kept_shingles)
+
+
+def _build_doc_excerpts(
+    doc: ScannedDoc,
+    scored_units: list[_ScoredUnit],
+    spec: QuerySpec,
+    matchers: _CompiledMatchers,
+) -> list[_BuiltExcerpt]:
+    sorted_units = sorted(scored_units, key=lambda su: (-su.score, su.unit.unit_index))
+    neighbor_turns = spec.extraction.neighbor_turns
+    max_excerpts = spec.extraction.max_excerpts_per_doc
+    n_doc_units = len(doc.units)
+
+    windows: list[_Window] = []
+    for su in sorted_units:
+        w_start = max(0, su.pos - neighbor_turns)
+        w_end = min(n_doc_units - 1, su.pos + neighbor_turns)
+        if (
+            neighbor_turns >= 1
+            and su.unit.speaker in {"Assistant", "Model"}
+            and su.pos - 1 >= 0
+            and doc.units[su.pos - 1].speaker in {"Human", "User"}
+        ):
+            w_start = min(w_start, su.pos - 1)
+
+        overlapping: list[_Window] = []
+        disjoint: list[_Window] = []
+        for win in windows:
+            if w_start <= win.end_pos + 1 and win.start_pos <= w_end + 1:
+                overlapping.append(win)
+            else:
+                disjoint.append(win)
+
+        if overlapping:
+            merged_anchors = set(su.matched_anchors)
+            merged_boosters = set(su.matched_boosters)
+            merged_penalties = set(su.matched_penalties)
+            for win in overlapping:
+                w_start = min(w_start, win.start_pos)
+                w_end = max(w_end, win.end_pos)
+                merged_anchors.update(win.anchors)
+                merged_boosters.update(win.boosters)
+                merged_penalties.update(win.penalties)
+            merged_score = max([su.score, *(win.score for win in overlapping)])
+            windows = [
+                *disjoint,
+                _Window(
+                    start_pos=w_start,
+                    end_pos=w_end,
+                    score=merged_score,
+                    anchors=merged_anchors,
+                    boosters=merged_boosters,
+                    penalties=merged_penalties,
+                ),
+            ]
+        elif len(windows) < max_excerpts:
+            windows.append(
+                _Window(
+                    start_pos=w_start,
+                    end_pos=w_end,
+                    score=su.score,
+                    anchors=set(su.matched_anchors),
+                    boosters=set(su.matched_boosters),
+                    penalties=set(su.matched_penalties),
+                )
+            )
+
+    windows.sort(key=lambda w: (-w.score, w.start_pos))
+    built: list[_BuiltExcerpt] = []
+    for win in windows:
+        slice_units = doc.units[win.start_pos : win.end_pos + 1]
+        text, body_for_shingles, trimmed = _format_and_truncate_window(
+            slice_units,
+            max_chars=spec.extraction.max_excerpt_chars,
+            preserve_tables=spec.extraction.preserve_tables,
+        )
+        matched_anchors = _dedupe_preserve_order(
+            ct.term for ct in matchers.anchors if ct.term in win.anchors
+        )
+        matched_boosters = _dedupe_preserve_order(
+            ct.term for ct in matchers.boosters if ct.term in win.boosters
+        )
+        matched_penalties = _dedupe_preserve_order(
+            ct.term for ct in matchers.penalties if ct.term in win.penalties
+        )
+        excerpt = MatchedExcerpt(
+            unit_indices=[u.unit_index for u in slice_units],
+            score=win.score,
+            matched_anchors=matched_anchors,
+            matched_boosters=matched_boosters,
+            matched_penalties=matched_penalties,
+            text=text,
+            trimmed=trimmed,
+        )
+        built.append(_BuiltExcerpt(excerpt=excerpt, shingles=_token_shingles(body_for_shingles)))
+    return built
+
+
+def _score_docs(
+    scan: ScanResult,
+    spec: QuerySpec,
+    matchers: _CompiledMatchers,
+) -> tuple[list[MatchedDoc], int]:
+    all_units = [u for doc in scan.docs for u in doc.units]
+    if not all_units:
+        return ([], 0)
+
+    stats, dls = _compute_pool_stats(all_units, matchers)
+    dl_cursor = 0
+    candidates: list[_CandidateDoc] = []
+
+    for doc in scan.docs:
+        n_doc_units = len(doc.units)
+        doc_dls = dls[dl_cursor : dl_cursor + n_doc_units]
+        dl_cursor += n_doc_units
+
+        title_matched_anchors: frozenset[str] = (
+            frozenset(
+                ct.term for ct in matchers.anchors if ct.pattern.search(doc.title) is not None
+            )
+            if spec.scoring.title_boost > 0.0
+            else frozenset()
+        )
+
+        scored_units: list[_ScoredUnit] = []
+        for pos, (unit, dl) in enumerate(zip(doc.units, doc_dls, strict=True)):
+            scored = _score_unit(
+                pos=pos,
+                unit=unit,
+                dl=dl,
+                spec=spec,
+                matchers=matchers,
+                stats=stats,
+                signal_tier=doc.signal_tier,
+                title_matched_anchors=title_matched_anchors,
+                doc_unit_count=n_doc_units,
+            )
+            if scored is not None:
+                scored_units.append(scored)
+
+        if not scored_units:
+            continue
+
+        built_excerpts = _build_doc_excerpts(doc, scored_units, spec, matchers)
+        if not built_excerpts:
+            continue
+
+        candidates.append(
+            _CandidateDoc(
+                doc=doc,
+                best_score=max(b.excerpt.score for b in built_excerpts),
+                built_excerpts=built_excerpts,
+            )
+        )
+
+    # Sort deterministically by (best_score desc, updated_at desc, doc_id asc).
+    candidates.sort(key=lambda c: c.doc.doc_id)
+    candidates.sort(key=lambda c: c.doc.updated_at, reverse=True)
+    candidates.sort(key=lambda c: c.best_score, reverse=True)
+
+    kept_shingles: list[frozenset[tuple[str, ...]]] = []
+    surviving: list[tuple[ScannedDoc, float, list[MatchedExcerpt]]] = []
+    duplicates_collapsed = 0
+    threshold = spec.extraction.near_dupe_threshold
+
+    for cand in candidates:
+        kept_excerpts: list[MatchedExcerpt] = []
+        for built in cand.built_excerpts:
+            if _is_near_duplicate(built.shingles, kept_shingles, threshold):
+                duplicates_collapsed += 1
+                continue
+            kept_shingles.append(built.shingles)
+            kept_excerpts.append(built.excerpt)
+
+        if not kept_excerpts:
+            continue
+        surviving.append(
+            (cand.doc, max(ex.score for ex in kept_excerpts), kept_excerpts),
+        )
+
+    # Re-sort in case a surviving doc's top excerpt was collapsed, preserving exact tie-breakers.
+    surviving.sort(key=lambda item: item[0].doc_id)
+    surviving.sort(key=lambda item: item[0].updated_at, reverse=True)
+    surviving.sort(key=lambda item: item[1], reverse=True)
+
+    matched_docs: list[MatchedDoc] = []
+    capped = surviving[: spec.extraction.max_docs]
+    for idx, (doc, best_score, excerpts) in enumerate(capped, start=1):
+        anchor_terms = (term for ex in excerpts for term in ex.matched_anchors)
+        booster_terms = (term for ex in excerpts for term in ex.matched_boosters)
+        matched_terms = _dedupe_preserve_order([*anchor_terms, *booster_terms])
+        matched_docs.append(
+            MatchedDoc(
+                handle=f"[DOC-{idx:03d}]",
+                doc=doc,
+                best_score=best_score,
+                matched_terms=matched_terms,
+                excerpts=excerpts,
+            )
+        )
+    return (matched_docs, duplicates_collapsed)
+
+
+def _score_claims(
+    scan: ScanResult,
+    spec: QuerySpec,
+    matchers: _CompiledMatchers,
+) -> tuple[list[MatchedClaim], int]:
+    if spec.extraction.max_claims == 0 or not scan.claims:
+        return ([], 0)
+
+    claim_units = [c.unit for c in scan.claims]
+    stats, dls = _compute_pool_stats(claim_units, matchers)
+
+    candidates: list[_CandidateClaim] = []
+    for claim, dl in zip(scan.claims, dls, strict=True):
+        scored = _score_unit(
+            pos=0,
+            unit=claim.unit,
+            dl=dl,
+            spec=spec,
+            matchers=matchers,
+            stats=stats,
+            signal_tier="A",
+            title_matched_anchors=frozenset(),
+            doc_unit_count=1,
+        )
+        if scored is None:
+            continue
+        matched_terms = _dedupe_preserve_order([*scored.matched_anchors, *scored.matched_boosters])
+        candidates.append(
+            _CandidateClaim(
+                claim=claim,
+                score=scored.score,
+                matched_terms=matched_terms,
+                shingles=_token_shingles(claim.unit.text),
+            )
+        )
+
+    # Sort deterministically by (score desc, timestamp desc, claim_id asc).
+    candidates.sort(key=lambda c: c.claim.claim_id)
+    candidates.sort(key=lambda c: c.claim.timestamp, reverse=True)
+    candidates.sort(key=lambda c: c.score, reverse=True)
+
+    kept_shingles: list[frozenset[tuple[str, ...]]] = []
+    surviving: list[_CandidateClaim] = []
+    duplicates_collapsed = 0
+    threshold = spec.extraction.near_dupe_threshold
+
+    for cand in candidates:
+        if _is_near_duplicate(cand.shingles, kept_shingles, threshold):
+            duplicates_collapsed += 1
+            continue
+        kept_shingles.append(cand.shingles)
+        surviving.append(cand)
+
+    matched_claims = [
+        MatchedClaim(
+            handle=f"[CLAIM-{idx:03d}]",
+            claim=cand.claim,
+            score=cand.score,
+            matched_terms=cand.matched_terms,
+        )
+        for idx, cand in enumerate(surviving[: spec.extraction.max_claims], start=1)
+    ]
+    return (matched_claims, duplicates_collapsed)
+
+
+def score_and_extract(scan: ScanResult, spec: QuerySpec) -> QueryMatchSet:
+    """Score scanned docs/claims with BM25+structural signals and collapse near-duplicates."""
+    matchers = _compile_matchers(spec)
+    matched_docs, doc_dupes = _score_docs(scan, spec, matchers)
+    matched_claims, claim_dupes = _score_claims(scan, spec, matchers)
+    return QueryMatchSet(
+        matched_docs=matched_docs,
+        matched_claims=matched_claims,
+        duplicates_collapsed=doc_dupes + claim_dupes,
+    )

@@ -32,6 +32,13 @@ from yourcontext.llm_guides import get_llm_setup_guide
 from yourcontext.logging_utils import LogOnlySession, emit_safe_metrics
 from yourcontext.models import SignalTier
 from yourcontext.progress import create_progress_reporter
+from yourcontext.query import (
+    QuerySpec,
+    build_cli_query_spec,
+    load_query_spec,
+    render_starter_spec_yaml,
+    run_query,
+)
 from yourcontext.reports import write_triage_reports
 from yourcontext.security import LoopbackError
 from yourcontext.synthesize import DirtyContextError, run_synthesize
@@ -79,12 +86,14 @@ def _command_output(
     command: str,
     vault_dir: Path | None,
     log_only: bool,
+    *,
+    create_missing_vault: bool = False,
 ) -> Iterator[tuple[Console, LogOnlySession | None]]:
     """Yield `(active_console, log_session)`; routes all Rich output to log file if `--log-only`."""
     if not (log_only or _GLOBAL_LOG_ONLY):
         yield console, None
         return
-    session = LogOnlySession(vault_dir, command)
+    session = LogOnlySession(vault_dir, command, create_missing_vault=create_missing_vault)
     try:
         yield session.file_console, session
     finally:
@@ -193,7 +202,10 @@ def init_cmd(
     ] = False,
 ) -> None:
     """Initialize a private local context vault directory."""
-    with _command_output("init", vault_dir, log_only) as (out, session):
+    with _command_output("init", vault_dir, log_only, create_missing_vault=True) as (
+        out,
+        session,
+    ):
         try:
             paths = init_vault(vault_dir, use_git=not no_git, raw_mode=raw_mode)
         except Exception as exc:
@@ -701,6 +713,238 @@ def export_cmd(
             )
 
 
+def _parse_csv_terms(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+@app.command("query")
+def query_cmd(
+    vault: Annotated[
+        Path | None,
+        typer.Option("--vault", help="Path to an initialized yourcontext or ctxvault vault."),
+    ] = None,
+    spec: Annotated[
+        Path | None,
+        typer.Option("--spec", help="Path to a YAML QuerySpec file."),
+    ] = None,
+    terms: Annotated[
+        str | None,
+        typer.Option("--terms", help="Comma-separated anchor search terms."),
+    ] = None,
+    boost: Annotated[
+        str | None,
+        typer.Option("--boost", help="Comma-separated booster terms."),
+    ] = None,
+    penalize: Annotated[
+        str | None,
+        typer.Option("--penalize", help="Comma-separated penalty terms."),
+    ] = None,
+    sources: Annotated[
+        str | None,
+        typer.Option("--sources", help="Comma-separated 10_archive/ subdirectories to scan."),
+    ] = None,
+    tiers: Annotated[
+        str | None,
+        typer.Option("--tiers", help="Comma-separated signal tiers to include (A,B,C)."),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="Lower ISO date bound (YYYY-MM-DD)."),
+    ] = None,
+    until: Annotated[
+        str | None,
+        typer.Option("--until", help="Upper ISO date bound (YYYY-MM-DD)."),
+    ] = None,
+    slug: Annotated[
+        str | None,
+        typer.Option("--slug", help="Output slug under 90_review/extracts/<slug>/."),
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out", help="Custom output directory for query artifacts."),
+    ] = None,
+    local_llm: Annotated[
+        bool,
+        typer.Option("--local-llm", help="Enable loopback local LLM synthesis over top excerpts."),
+    ] = False,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override local model ID (or 'auto')."),
+    ] = None,
+    allow_llm_fallback: Annotated[
+        bool,
+        typer.Option(
+            "--allow-llm-fallback",
+            help="Fall back to deterministic output if local LLM synthesis fails.",
+        ),
+    ] = False,
+    init_spec: Annotated[
+        bool,
+        typer.Option(
+            "--init-spec",
+            help="Print a starter QuerySpec YAML template to stdout and exit.",
+        ),
+    ] = False,
+    log_only: Annotated[
+        bool,
+        typer.Option(
+            "--log-only",
+            help="Log details to `.yourcontext/logs/` only; emit safe JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Run a read-only surgical query producing private, share-safe, and manifest outputs."""
+    if init_spec:
+        typer.echo(render_starter_spec_yaml(), nl=False)
+        return
+
+    with _command_output("query", vault, log_only) as (out, session):
+        try:
+            if vault is None:
+                raise ValueError("--vault is required unless --init-spec is specified.")
+
+            parsed_terms = _parse_csv_terms(terms)
+            if spec is None and not parsed_terms:
+                raise ValueError(
+                    "Provide either --spec <path> or --terms <comma-separated terms>."
+                )
+
+            parsed_boost = _parse_csv_terms(boost)
+            parsed_penalize = _parse_csv_terms(penalize)
+            parsed_sources = _parse_csv_terms(sources)
+            parsed_tiers = (
+                _parse_tiers(tiers, command="query", session=session)
+                if tiers is not None
+                else None
+            )
+
+            query_spec: QuerySpec
+            if spec is not None:
+                loaded_spec = load_query_spec(spec)
+                has_overrides = any(
+                    val is not None
+                    for val in (
+                        slug,
+                        parsed_terms,
+                        parsed_boost,
+                        parsed_penalize,
+                        parsed_sources,
+                        parsed_tiers,
+                        since,
+                        until,
+                    )
+                )
+                query_spec = (
+                    build_cli_query_spec(
+                        slug=slug,
+                        terms=parsed_terms,
+                        boost=parsed_boost,
+                        penalize=parsed_penalize,
+                        sources=parsed_sources,
+                        tiers=parsed_tiers,
+                        since=since,
+                        until=until,
+                        base_spec=loaded_spec,
+                    )
+                    if has_overrides
+                    else loaded_spec
+                )
+            else:
+                query_spec = build_cli_query_spec(
+                    slug=slug,
+                    terms=parsed_terms,
+                    boost=parsed_boost,
+                    penalize=parsed_penalize,
+                    sources=parsed_sources,
+                    tiers=parsed_tiers,
+                    since=since,
+                    until=until,
+                )
+
+            result = run_query(
+                vault,
+                query_spec,
+                out_dir=out_dir,
+                use_local_llm=local_llm,
+                base_url=base_url,
+                model=model,
+                allow_llm_fallback=allow_llm_fallback,
+            )
+        except typer.Exit:
+            raise
+        except Exception as exc:
+            if isinstance(exc, LlmClientError) and session is None:
+                out.print(
+                    "[yellow]Hint:[/yellow] check your local LLM server with "
+                    "`yourcontext doctor` or re-run with `--allow-llm-fallback`."
+                )
+            _handle_common_error(exc, command="query", session=session)
+            return
+
+        table = Table(title=f"Vault Query Summary ({result.slug})")
+        table.add_column("Metric", style="bold")
+        table.add_column("Value", justify="right")
+        table.add_row("Docs scanned", f"{result.docs_scanned:,}")
+        table.add_row("Units scanned", f"{result.units_scanned:,}")
+        table.add_row("Docs matched", f"{result.docs_matched:,}")
+        table.add_row("Claims matched", f"{result.claims_matched:,}")
+        table.add_row("Duplicates collapsed", f"{result.duplicates_collapsed:,}")
+        table.add_row("Docs in share-safe", f"{result.outputs.docs_in_share_safe:,}")
+        table.add_row("Docs omitted (budget)", f"{result.outputs.docs_omitted_budget:,}")
+        table.add_row("Share-safe size", _fmt_bytes(result.outputs.share_safe_bytes))
+        table.add_row("Redactions total", f"{result.outputs.redaction_counts.total():,}")
+        if result.local_llm_used:
+            llm_label = f"enabled ({result.local_llm_model or 'unknown'})"
+        elif result.fallback_reason:
+            llm_label = "fallback (deterministic)"
+        else:
+            llm_label = "disabled"
+        table.add_row("Local LLM", llm_label)
+        out.print(table)
+
+        if result.fallback_reason:
+            out.print(
+                f"[yellow]Local LLM fallback:[/yellow] {escape(result.fallback_reason)}",
+                soft_wrap=True,
+            )
+        out.print(
+            f"\n[bold]Private report (DO NOT share):[/bold] {result.outputs.private_md_path}",
+            soft_wrap=True,
+        )
+        out.print(
+            f"[green]Share-safe report:[/green]             {result.outputs.share_safe_md_path}",
+            soft_wrap=True,
+        )
+        out.print(
+            f"[green]Manifest JSON:[/green]                 {result.outputs.manifest_json_path}",
+            soft_wrap=True,
+        )
+
+        if session is not None:
+            emit_safe_metrics(
+                "query",
+                ok=True,
+                metrics={
+                    "docs_scanned": result.docs_scanned,
+                    "units_scanned": result.units_scanned,
+                    "docs_matched": result.docs_matched,
+                    "claims_matched": result.claims_matched,
+                    "duplicates_collapsed": result.duplicates_collapsed,
+                    "share_safe_bytes": result.outputs.share_safe_bytes,
+                    "docs_in_share_safe": result.outputs.docs_in_share_safe,
+                    "docs_omitted_budget": result.outputs.docs_omitted_budget,
+                    "redactions_total": result.outputs.redaction_counts.total(),
+                    "local_llm_used": result.local_llm_used,
+                },
+            )
+
+
 # ---------------------------------------------------------------------------
 # start / guides / ui (friendly entry points for non-technical users)
 # ---------------------------------------------------------------------------
@@ -1149,7 +1393,7 @@ def run_cmd(
     paths = resolve_vault_paths(vault)
     total_steps = 3 if skip_llm else 6
 
-    with _command_output("run", vault, log_only) as (out, session):
+    with _command_output("run", vault, log_only, create_missing_vault=True) as (out, session):
         parsed_tiers = _parse_tiers(tiers, command="run", session=session)
         progress_enabled = False if session is not None else None
 
