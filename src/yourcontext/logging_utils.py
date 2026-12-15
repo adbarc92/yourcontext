@@ -21,12 +21,19 @@ from typing import Any
 
 from rich.console import Console
 
-from yourcontext.vault import resolve_vault_paths
+from yourcontext.vault import resolve_existing_vault_paths, resolve_vault_paths
 
 
-def _log_path_for(vault_dir: Path | None, command: str) -> Path:
+def _log_path_for(
+    vault_dir: Path | None,
+    command: str,
+    *,
+    create_missing_vault: bool = False,
+) -> Path:
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    if vault_dir is not None:
+    if vault_dir is not None and vault_dir.is_dir():
+        logs_dir = resolve_existing_vault_paths(vault_dir).logs_dir
+    elif vault_dir is not None and create_missing_vault:
         logs_dir = resolve_vault_paths(vault_dir).logs_dir
     else:
         logs_dir = Path.cwd() / ".yourcontext_logs"
@@ -63,9 +70,17 @@ def emit_safe_metrics(
 class LogOnlySession:
     """Context capturing all Rich output and tracebacks into a private vault log file."""
 
-    def __init__(self, vault_dir: Path | None, command: str) -> None:
+    def __init__(
+        self,
+        vault_dir: Path | None,
+        command: str,
+        *,
+        create_missing_vault: bool = False,
+    ) -> None:
         self.command = command
-        self.log_path = _log_path_for(vault_dir, command)
+        self.log_path = _log_path_for(
+            vault_dir, command, create_missing_vault=create_missing_vault
+        )
         self._fh = self.log_path.open("a", encoding="utf-8")
         self.file_console = Console(file=self._fh, no_color=True, width=120)
 
@@ -84,9 +99,14 @@ class LogOnlySession:
 
 
 @contextmanager
-def open_log_only_session(vault_dir: Path | None, command: str) -> Iterator[LogOnlySession]:
+def open_log_only_session(
+    vault_dir: Path | None,
+    command: str,
+    *,
+    create_missing_vault: bool = False,
+) -> Iterator[LogOnlySession]:
     """Open a `LogOnlySession` and guarantee its file handle is flushed and closed."""
-    session = LogOnlySession(vault_dir, command)
+    session = LogOnlySession(vault_dir, command, create_missing_vault=create_missing_vault)
     try:
         yield session
     finally:

@@ -86,12 +86,14 @@ def _command_output(
     command: str,
     vault_dir: Path | None,
     log_only: bool,
+    *,
+    create_missing_vault: bool = False,
 ) -> Iterator[tuple[Console, LogOnlySession | None]]:
     """Yield `(active_console, log_session)`; routes all Rich output to log file if `--log-only`."""
     if not (log_only or _GLOBAL_LOG_ONLY):
         yield console, None
         return
-    session = LogOnlySession(vault_dir, command)
+    session = LogOnlySession(vault_dir, command, create_missing_vault=create_missing_vault)
     try:
         yield session.file_console, session
     finally:
@@ -200,7 +202,10 @@ def init_cmd(
     ] = False,
 ) -> None:
     """Initialize a private local context vault directory."""
-    with _command_output("init", vault_dir, log_only) as (out, session):
+    with _command_output("init", vault_dir, log_only, create_missing_vault=True) as (
+        out,
+        session,
+    ):
         try:
             paths = init_vault(vault_dir, use_git=not no_git, raw_mode=raw_mode)
         except Exception as exc:
@@ -1388,7 +1393,7 @@ def run_cmd(
     paths = resolve_vault_paths(vault)
     total_steps = 3 if skip_llm else 6
 
-    with _command_output("run", vault, log_only) as (out, session):
+    with _command_output("run", vault, log_only, create_missing_vault=True) as (out, session):
         parsed_tiers = _parse_tiers(tiers, command="run", session=session)
         progress_enabled = False if session is not None else None
 

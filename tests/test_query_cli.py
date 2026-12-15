@@ -614,6 +614,62 @@ def test_cli_query_log_only_emits_safe_numeric_json(tmp_path: Path) -> None:
     assert lb_payload == {"command": "query", "error_type": "LoopbackError", "ok": False}
 
 
+def test_cli_query_log_only_preserves_legacy_ctxvault(tmp_path: Path) -> None:
+    vault = tmp_path / "legacy_ctx_log_only"
+    _seed_vault(vault, legacy=True)
+    assert (vault / ".ctxvault" / "claims.jsonl").is_file()
+    assert not (vault / ".yourcontext").exists()
+
+    res = runner.invoke(
+        app,
+        [
+            "query",
+            "--vault",
+            str(vault),
+            "--terms",
+            "youtube",
+            "--slug",
+            "legacy-log-only",
+            "--log-only",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output.strip())
+    assert payload["command"] == "query"
+    assert payload["ok"] is True
+    assert payload["claims_matched"] >= 1
+    assert payload["docs_matched"] >= 2
+    assert list((vault / ".ctxvault" / "logs").glob("query-*.log"))
+    assert not (vault / ".yourcontext").exists()
+
+
+def test_cli_query_log_only_missing_vault_fails_without_creating_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    missing_vault = tmp_path / "missing_vault_canary"
+    assert not missing_vault.exists()
+
+    res = runner.invoke(
+        app,
+        [
+            "query",
+            "--vault",
+            str(missing_vault),
+            "--terms",
+            "youtube",
+            "--log-only",
+        ],
+    )
+    assert res.exit_code == 1
+    assert "missing_vault_canary" not in res.output
+    payload = json.loads(res.output.strip())
+    assert payload == {"command": "query", "error_type": "FileNotFoundError", "ok": False}
+    assert not missing_vault.exists()
+    assert list((tmp_path / ".yourcontext_logs").glob("query-*.log"))
+
+
 def test_cli_query_init_spec_and_validation_errors(tmp_path: Path) -> None:
     res = runner.invoke(app, ["query", "--init-spec"])
     assert res.exit_code == 0, res.output
