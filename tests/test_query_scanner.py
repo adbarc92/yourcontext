@@ -294,6 +294,38 @@ def test_scan_chat_turn_segmentation_and_tool_stripping(tmp_path: Path) -> None:
         title="Structured Notes",
         body="# Structured Notes\n\n---\n\n## Overview\n\nNo turns here.\n",
     )
+    _write_archive_doc(
+        extra_vault / "10_archive" / "documents" / "structured_report.md",
+        doc_id="struct_report",
+        title="Product Architecture",
+        body=(
+            "# Product Architecture\n\n"
+            "## Background\n\nContext before summary.\n\n"
+            "## Summary\n\nHigh-level overview.\n\n"
+            "## User Guide\n\nHow operators use it.\n\n"
+            "## Next Steps\n\nRollout plan.\n"
+        ),
+        source_type="document",
+    )
+    _write_archive_doc(
+        extra_vault / "10_archive" / "documents" / "summary_only_plus_model.md",
+        doc_id="model_eval",
+        title="Model Eval",
+        body=("# Model Eval\n\n## Summary\n\nKey metrics.\n\n## Model Evaluation\n\nBenchmarks.\n"),
+        source_type="document",
+    )
+    _write_archive_doc(
+        extra_vault / "10_archive" / "documents" / "mixed_non_turn_first.md",
+        doc_id="non_turn_first",
+        title="Mixed",
+        body=(
+            "# Mixed\n\n"
+            "## Background\n\nIntro section.\n\n"
+            "## User\n\nSection named User.\n\n"
+            "## Next Steps\n\nFollow-up.\n"
+        ),
+        source_type="document",
+    )
     extra_res = scan_vault(extra_vault, _make_spec())
     by_id = {d.doc_id: d for d in extra_res.docs}
     assert [u.speaker for u in by_id["gem_paste"].units] == ["User", "Model"]
@@ -301,6 +333,27 @@ def test_scan_chat_turn_segmentation_and_tool_stripping(tmp_path: Path) -> None:
     assert [u.speaker for u in by_id["chat_no_turns"].units] == [None, None]
     assert by_id["chat_no_turns"].units[0].has_table is False
     assert by_id["chat_no_turns"].units[1].heading == "Overview"
+
+    report_units = by_id["struct_report"].units
+    assert [u.heading for u in report_units] == [
+        "Background",
+        "Summary",
+        "User Guide",
+        "Next Steps",
+    ]
+    assert [u.speaker for u in report_units] == [None, None, None, None]
+    assert report_units[0].text == "Context before summary."
+    assert report_units[3].text == "Rollout plan."
+
+    assert [u.heading for u in by_id["model_eval"].units] == ["Summary", "Model Evaluation"]
+    assert [u.speaker for u in by_id["model_eval"].units] == [None, None]
+
+    assert [u.heading for u in by_id["non_turn_first"].units] == [
+        "Background",
+        "User",
+        "Next Steps",
+    ]
+    assert [u.speaker for u in by_id["non_turn_first"].units] == [None, None, None]
 
 
 def test_scan_logical_id_dedupe_and_malformed_claims(tmp_path: Path) -> None:

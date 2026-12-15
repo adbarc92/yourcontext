@@ -26,12 +26,13 @@ _SPEAKER_CANONICAL: dict[str, str] = {
     "model": "Model",
     "summary": "Summary",
 }
+_CONVERSATIONAL_SPEAKERS: frozenset[str] = frozenset({"Human", "User", "Assistant", "Model"})
 _VALID_TIERS: frozenset[str] = frozenset({"A", "B", "C"})
 
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 _CHAT_TURN_RE = re.compile(
-    r"^##[ \t]+(Human|User|Assistant|Model|Summary)\b(.*)$",
+    r"^##[ \t]+(Human|User|Assistant|Model|Summary)(?:[ \t]*$|[ \t]*\(.*)$",
     re.IGNORECASE,
 )
 _H2_RE = re.compile(r"^##[ \t]+(.*)$")
@@ -407,11 +408,17 @@ def _split_chat_turns(body: str) -> list[tuple[str, str, str]]:
             cur_lines = []
             continue
 
+        if cur_speaker is None and _H2_RE.match(line) is not None:
+            return []
+
         if cur_speaker is not None:
             cur_lines.append(line)
 
     if cur_speaker is not None:
         turns.append((cur_speaker, cur_heading, cur_lines))
+
+    if not any(speaker in _CONVERSATIONAL_SPEAKERS for speaker, _, _ in turns):
+        return []
 
     return [
         (speaker, heading, "\n".join(sec_lines).strip()) for speaker, heading, sec_lines in turns
