@@ -1,0 +1,230 @@
+"""Privacy redactor for paths, PII, secrets, URL queries, usernames, and custom terms."""
+
+from __future__ import annotations
+
+import getpass
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from yourcontext.query.spec import QueryPrivacy
+
+_PLACEHOLDER_TOKEN = r"\[(?:REDACTED_(?:PATH|EMAIL|PHONE|SECRET|QUERY|TERM)|USER)\]"
+_PLACEHOLDER_SPLIT_RE = re.compile(rf"({_PLACEHOLDER_TOKEN})")
+
+_PATH_CHAR = r"""[^\s"'`<>|)\]]"""
+_PATH_TAIL = rf"(?:{_PLACEHOLDER_TOKEN}|{_PATH_CHAR})+"
+
+_BEARER_SECRET_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"sk-ant-[A-Za-z0-9_-]{16,}"
+    r"|sk-[A-Za-z0-9_-]{16,}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|gho_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")"
+)
+
+_PATH_RE = re.compile(
+    rf"(?:\\\\[A-Za-z0-9_.-]+\\{_PATH_TAIL}"
+    rf"|(?<![A-Za-z])[A-Za-z]:\\{_PATH_TAIL}"
+    rf"|(?<![A-Za-z])[A-Za-z]:/(?!/){_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9._-])/(?:Users|home)/{_PATH_TAIL})"
+)
+
+_URL_BASE_CHAR = r"""[^\s"'`<>|)\]?]"""
+_URL_QUERY_RE = re.compile(
+    rf"(https?://(?:{_PLACEHOLDER_TOKEN}|{_URL_BASE_CHAR})+)\?(?:{_PLACEHOLDER_TOKEN}|{_PATH_CHAR})+"
+)
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)\s?|\d{3}[\s.-])\d{3}[\s.-]\d{4}"
+    r"|\+\d{1,3}[\s.-]\d{1,4}[\s.-]\d{3,4}[\s.-]\d{3,4}"
+    r")(?!\w)"
+)
+
+_MIN_USERNAME_LEN = 4
+
+
+@dataclass(frozen=True)
+class RedactionCounts:
+    """Per-category redaction counters without storing any redacted input values."""
+
+    paths: int = 0
+    emails: int = 0
+    phones: int = 0
+    secrets: int = 0
+    url_queries: int = 0
+    usernames: int = 0
+    extra_terms: int = 0
+
+    def total(self) -> int:
+        """Return total number of redactions across all categories."""
+        return (
+            self.paths
+            + self.emails
+            + self.phones
+            + self.secrets
+            + self.url_queries
+            + self.usernames
+            + self.extra_terms
+        )
+
+    def as_dict(self) -> dict[str, int]:
+        """Return counts as a JSON-serializable dict keyed by category."""
+        return {
+            "paths": self.paths,
+            "emails": self.emails,
+            "phones": self.phones,
+            "secrets": self.secrets,
+            "url_queries": self.url_queries,
+            "usernames": self.usernames,
+            "extra_terms": self.extra_terms,
+        }
+
+    def __add__(self, other: RedactionCounts) -> RedactionCounts:
+        if not isinstance(other, RedactionCounts):
+            return NotImplemented
+        return RedactionCounts(
+            paths=self.paths + other.paths,
+            emails=self.emails + other.emails,
+            phones=self.phones + other.phones,
+            secrets=self.secrets + other.secrets,
+            url_queries=self.url_queries + other.url_queries,
+            usernames=self.usernames + other.usernames,
+            extra_terms=self.extra_terms + other.extra_terms,
+        )
+
+
+def _sub_outside_placeholders(
+    text: str,
+    pattern: re.Pattern[str],
+    replacement: str,
+) -> tuple[str, int]:
+    """Run *pattern* only over text spans outside existing `[REDACTED_*]` / `[USER]` tags."""
+    parts = _PLACEHOLDER_SPLIT_RE.split(text)
+    if len(parts) == 1:
+        return pattern.subn(replacement, text)
+
+    total_hits = 0
+    out_parts: list[str] = []
+    for idx, chunk in enumerate(parts):
+        if idx % 2 == 1:
+            out_parts.append(chunk)
+        else:
+            scrubbed, hits = pattern.subn(replacement, chunk)
+            total_hits += hits
+            out_parts.append(scrubbed)
+    return ("".join(out_parts), total_hits)
+
+
+def _current_os_username() -> str:
+    try:
+        return getpass.getuser().strip()
+    except Exception:
+        return ""
+
+
+def _compile_username_pattern(extra_usernames: Sequence[str]) -> re.Pattern[str] | None:
+    candidates = [_current_os_username(), *extra_usernames]
+    deduped: list[str] = []
+    seen_lower: set[str] = set()
+    for raw in candidates:
+        name = raw.strip()
+        if len(name) < _MIN_USERNAME_LEN:
+            continue
+        lowered = name.lower()
+        if lowered not in seen_lower:
+            seen_lower.add(lowered)
+            deduped.append(name)
+
+    if not deduped:
+        return None
+
+    deduped.sort(key=len, reverse=True)
+    branches: list[str] = []
+    for name in deduped:
+        left = r"\b" if name[0].isalnum() else r"(?<!\w)"
+        right = r"\b" if name[-1].isalnum() else r"(?!\w)"
+        branches.append(f"{left}{re.escape(name)}{right}")
+    return re.compile("|".join(branches), re.IGNORECASE)
+
+
+def _compile_extra_terms_pattern(terms: Sequence[str]) -> re.Pattern[str] | None:
+    deduped: list[str] = []
+    seen_lower: set[str] = set()
+    for term in terms:
+        if not term or not term.strip():
+            continue
+        lowered = term.lower()
+        if lowered not in seen_lower:
+            seen_lower.add(lowered)
+            deduped.append(term)
+
+    if not deduped:
+        return None
+
+    deduped.sort(key=len, reverse=True)
+    return re.compile("|".join(re.escape(t) for t in deduped), re.IGNORECASE)
+
+
+def sanitize_text(
+    text: str,
+    privacy: QueryPrivacy,
+    *,
+    extra_usernames: Sequence[str] = (),
+) -> tuple[str, RedactionCounts]:
+    """Scrub secrets, paths, URL queries, PII, usernames, and extra terms per *privacy*."""
+    if not text:
+        return ("", RedactionCounts())
+
+    scrubbed = text
+    paths = 0
+    emails = 0
+    phones = 0
+    secrets = 0
+    url_queries = 0
+    usernames = 0
+    extra_terms = 0
+
+    # Secrets run first so tokens inside headers, paths, or URL queries are caught cleanly.
+    if privacy.scrub_pii:
+        scrubbed, bearer_hits = _BEARER_SECRET_RE.subn("Bearer [REDACTED_SECRET]", scrubbed)
+        scrubbed, token_hits = _SECRET_TOKEN_RE.subn("[REDACTED_SECRET]", scrubbed)
+        secrets = bearer_hits + token_hits
+
+    if privacy.redact_paths:
+        scrubbed, paths = _PATH_RE.subn("[REDACTED_PATH]", scrubbed)
+
+    if privacy.scrub_pii:
+        scrubbed, url_queries = _URL_QUERY_RE.subn(r"\1?[REDACTED_QUERY]", scrubbed)
+        scrubbed, emails = _EMAIL_RE.subn("[REDACTED_EMAIL]", scrubbed)
+        scrubbed, phones = _PHONE_RE.subn("[REDACTED_PHONE]", scrubbed)
+
+        user_pattern = _compile_username_pattern(extra_usernames)
+        if user_pattern is not None:
+            scrubbed, usernames = _sub_outside_placeholders(scrubbed, user_pattern, "[USER]")
+
+    extra_pattern = _compile_extra_terms_pattern(privacy.extra_redact_terms)
+    if extra_pattern is not None:
+        scrubbed, extra_terms = _sub_outside_placeholders(
+            scrubbed, extra_pattern, "[REDACTED_TERM]"
+        )
+
+    counts = RedactionCounts(
+        paths=paths,
+        emails=emails,
+        phones=phones,
+        secrets=secrets,
+        url_queries=url_queries,
+        usernames=usernames,
+        extra_terms=extra_terms,
+    )
+    return (scrubbed, counts)
