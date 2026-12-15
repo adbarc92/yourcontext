@@ -1,0 +1,2702 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="yourcontext-token" content="{{YOURCONTEXT_TOKEN}}">
+<title>yourcontext — Private AI Context Organizer</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f8fafc;
+    --surface-hover: #f1f5f9;
+    --ink: #0f172a;
+    --ink-soft: #334155;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --primary-soft: #eff6ff;
+    --primary-border: #bfdbfe;
+    --teal: #0f766e;
+    --teal-solid: #0d9488;
+    --teal-soft: #f0fdfa;
+    --teal-border: #ccfbf1;
+    --warn-bg: #fffbeb;
+    --warn-border: #fde68a;
+    --warn-ink: #92400e;
+    --err-bg: #fef2f2;
+    --err-border: #fecaca;
+    --err-ink: #b91c1c;
+    --radius-sm: 8px;
+    --radius: 12px;
+    --radius-lg: 14px;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto,
+      "Helvetica Neue", Arial, sans-serif;
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code, pre, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  code {
+    background: #f1f5f9;
+    color: #0f172a;
+    border-radius: 5px;
+    padding: 0.08em 0.38em;
+    font-size: 0.89em;
+  }
+  a { color: var(--primary); }
+  [hidden] { display: none !important; }
+  .svg-icon { display: inline-block; vertical-align: -0.15em; flex-shrink: 0; }
+
+  /* Shell layout */
+  .app-shell {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Top header */
+  .topbar {
+    height: 62px;
+    border-bottom: 1px solid #f1f5f9;
+    padding: 0 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    background: var(--bg);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: var(--ink);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .brand-name {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+  .brand-sep {
+    color: var(--border-strong);
+    margin: 0 2px;
+  }
+  .brand-sub {
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .privacy-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--teal);
+    background: var(--teal-soft);
+    border: 1px solid var(--teal-border);
+    padding: 5px 12px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  /* Horizontal 5-step progress stepper */
+  .stepper-wrap {
+    border-bottom: 1px solid #f1f5f9;
+    background: var(--bg);
+    padding: 14px 20px;
+  }
+  .stepper {
+    max-width: 780px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .step-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 120ms, color 120ms;
+  }
+  .step-pill:hover {
+    background: var(--surface);
+    color: var(--ink);
+  }
+  .step-pill.active {
+    background: var(--primary-soft);
+    color: var(--primary-hover);
+    font-weight: 600;
+  }
+  .step-pill.done {
+    color: var(--teal);
+  }
+  .step-dot {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .step-pill.active .step-dot {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+  }
+  .step-pill.done .step-dot {
+    background: var(--teal-solid);
+    border-color: var(--teal-solid);
+    color: #ffffff;
+  }
+  .step-connector {
+    width: 18px;
+    height: 1px;
+    background: var(--border);
+  }
+  .nav-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 19px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: #d97706;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Main centered stage */
+  .stage {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    padding: 34px 24px 96px;
+  }
+  .canvas {
+    width: 100%;
+    max-width: 660px;
+  }
+  .step-title {
+    margin: 0 0 8px;
+    font-size: 27px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+    color: var(--ink);
+  }
+  .step-subtitle {
+    margin: 0 0 26px;
+    font-size: 15px;
+    color: var(--ink-soft);
+    line-height: 1.55;
+  }
+  .optional-tag {
+    display: inline-block;
+    vertical-align: middle;
+    margin-left: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 9px;
+    letter-spacing: 0;
+  }
+
+  /* Surfaces & Callouts */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+  }
+  .panel-white {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+  }
+  .callout {
+    border-radius: var(--radius);
+    padding: 13px 16px;
+    margin: 14px 0;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--ink-soft);
+  }
+  .callout-tip {
+    background: var(--primary-soft);
+    border-color: var(--primary-border);
+    color: #1e3a8a;
+  }
+  .callout-warn {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-ink);
+  }
+  .callout-error {
+    background: var(--err-bg);
+    border-color: var(--err-border);
+    color: var(--err-ink);
+  }
+  .callout-ok {
+    background: var(--teal-soft);
+    border-color: var(--teal-border);
+    color: var(--teal);
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    border: 1.5px solid var(--border-strong);
+    background: #ffffff;
+    color: var(--ink);
+    border-radius: 10px;
+    padding: 10px 16px;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background 110ms, border-color 110ms, color 110ms;
+  }
+  .btn:hover { background: var(--surface); border-color: #94a3b8; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+  .btn-ok {
+    background: var(--teal-solid);
+    border-color: var(--teal-solid);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .btn-ok:hover { background: var(--teal); border-color: var(--teal); }
+  .btn-sm {
+    padding: 7px 12px;
+    font-size: 13px;
+    border-radius: 8px;
+  }
+  .btn-full {
+    width: 100%;
+    padding: 13px 20px;
+    font-size: 15px;
+  }
+  .btn-link {
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--primary);
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .btn-link:hover { color: var(--primary-hover); }
+  .btn:focus-visible, .step-pill:focus-visible, .choice-card:focus-visible,
+  .seg-tab:focus-visible, .btn-link:focus-visible, input:focus-visible,
+  select:focus-visible, summary:focus-visible {
+    outline: 2.5px solid rgba(37, 99, 235, 0.35);
+    outline-offset: 2px;
+  }
+
+  /* Selectable Provider Grid (Step 1) */
+  .provider-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  .provider-tile {
+    text-align: left;
+    border: 1.5px solid var(--border);
+    border-radius: var(--radius);
+    padding: 13px 15px;
+    background: #ffffff;
+    cursor: pointer;
+    font: inherit;
+    transition: border-color 120ms, background 120ms;
+  }
+  .provider-tile:hover { border-color: #94a3b8; }
+  .provider-tile[aria-selected="true"] {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+  }
+  .provider-tile-name {
+    display: block;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .provider-tile-sub {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  .guide-panel h3 {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .guide-panel ol {
+    padding-left: 20px;
+    margin: 12px 0;
+    color: var(--ink-soft);
+    font-size: 14px;
+    line-height: 1.65;
+  }
+  .guide-panel li { margin: 5px 0; }
+  .guide-meta {
+    font-size: 13.5px;
+    color: var(--muted);
+    margin: 10px 0 0;
+  }
+
+  /* Segmented Tabs (for Local AI guides, Export Previews, Review Sub-tabs) */
+  .seg-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    background: #f1f5f9;
+    padding: 4px;
+    border-radius: 10px;
+  }
+  .seg-tab {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 12px;
+    border-radius: 7px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 110ms, color 110ms;
+  }
+  .seg-tab:hover { color: var(--ink); }
+  .seg-tab[aria-selected="true"] {
+    background: #ffffff;
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
+  }
+  .seg-tab .tab-missing {
+    opacity: 0.55;
+    font-weight: 400;
+  }
+
+  /* Inputs & Fields (Step 2) */
+  .field-label {
+    display: block;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 3px;
+  }
+  .field-help {
+    margin: 0 0 10px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .field-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .field-row input[type="text"] {
+    flex: 1 1 280px;
+    min-width: 0;
+    border: 1.5px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 10px 13px;
+    font: inherit;
+    font-size: 14px;
+    background: #ffffff;
+    color: var(--ink);
+    outline: none;
+    transition: border-color 120ms;
+  }
+  .field-row input[type="text"]:focus { border-color: var(--primary); }
+  .field-row input[type="text"]:disabled { background: var(--surface); color: var(--muted); }
+  .field-status {
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--muted);
+    min-height: 1.2em;
+  }
+  .field-status.ok { color: var(--teal); font-weight: 500; }
+  .field-status.bad { color: var(--err-ink); font-weight: 500; }
+  .file-list {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  /* Radio Choice Cards (Step 3) */
+  .choice-stack {
+    display: grid;
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .choice-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    border: 1.5px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px 16px;
+    cursor: pointer;
+    background: #ffffff;
+    transition: border-color 120ms, background 120ms;
+  }
+  .choice-card:hover { border-color: #94a3b8; }
+  .choice-card.selected {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+  }
+  .choice-card input[type="radio"] {
+    margin-top: 3px;
+    accent-color: var(--primary);
+    flex-shrink: 0;
+  }
+  .choice-card strong {
+    display: block;
+    font-size: 14.5px;
+    color: var(--ink);
+    margin-bottom: 2px;
+  }
+  .choice-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+  .scan-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin: 14px 0 12px;
+  }
+  .runner-list { display: grid; gap: 8px; margin-bottom: 14px; }
+  .runner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border: 1.5px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    background: #ffffff;
+    cursor: pointer;
+  }
+  .runner.selected {
+    border-color: var(--teal-solid);
+    background: var(--teal-soft);
+  }
+  .runner-left { display: flex; align-items: center; gap: 10px; }
+  .runner-name { font-weight: 600; font-size: 14px; }
+  .runner-url { font-size: 12px; color: var(--muted); }
+  .runner select, .adv-grid select, .adv-grid input[type="number"] {
+    font: inherit;
+    font-size: 13.5px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1.5px solid var(--border-strong);
+    background: #ffffff;
+    color: var(--ink);
+  }
+
+  /* Disclosures */
+  details.disclosure {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    padding: 13px 16px;
+    margin-top: 12px;
+  }
+  details.disclosure > summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 14px;
+    color: var(--ink);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  details.disclosure > summary::-webkit-details-marker { display: none; }
+  details.disclosure > summary::after {
+    content: "+";
+    font-size: 16px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  details.disclosure[open] > summary::after { content: "−"; }
+  .disclosure-body { margin-top: 14px; }
+
+  .table-wrap {
+    overflow-x: auto;
+    margin-top: 10px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #ffffff;
+  }
+  .model-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .model-table th, .model-table td {
+    text-align: left;
+    padding: 9px 11px;
+    border-bottom: 1px solid #f1f5f9;
+    vertical-align: top;
+  }
+  .model-table th {
+    background: var(--surface);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .model-table tr:last-child td { border-bottom: none; }
+  .model-table small { display: block; color: var(--muted); margin-top: 2px; }
+
+  .adv-grid {
+    display: grid;
+    gap: 14px;
+    font-size: 13.5px;
+  }
+  .adv-grid label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-right: 14px;
+  }
+  .muted { color: var(--muted); font-size: 13.5px; }
+
+  /* Progress & Result (Step 4) */
+  .progress-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .bar {
+    height: 8px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: hidden;
+    margin: 10px 0 8px;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--primary);
+    border-radius: 999px;
+    transition: width 300ms ease;
+  }
+  .stage-list {
+    list-style: none;
+    padding: 0;
+    margin: 14px 0 0;
+    display: grid;
+    gap: 7px;
+    font-size: 13.5px;
+  }
+  .stage-list li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--muted);
+  }
+  .stage-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1.5px solid var(--border-strong);
+    background: #ffffff;
+    flex-shrink: 0;
+  }
+  .stage-list li.done { color: var(--ink); }
+  .stage-list li.done .stage-icon {
+    background: var(--teal-solid);
+    border-color: var(--teal-solid);
+    color: #ffffff;
+  }
+  .stage-list li.active { color: var(--ink); font-weight: 600; }
+  .stage-list li.active .stage-icon { border-color: var(--primary); }
+  .stage-list li.active .stage-icon::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--primary);
+    animation: pulse 0.9s ease-in-out infinite alternate;
+  }
+  .stage-list li.failed .stage-icon {
+    background: var(--err-ink);
+    border-color: var(--err-ink);
+    color: #ffffff;
+  }
+  @keyframes pulse { from { opacity: 0.3; } to { opacity: 1; } }
+
+  .summary-list {
+    list-style: none;
+    padding: 0;
+    margin: 12px 0;
+    display: grid;
+    gap: 8px;
+  }
+  .summary-list li {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 14px;
+    color: var(--ink-soft);
+  }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+
+  /* Export Preview */
+  .preview {
+    margin-top: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    background: #ffffff;
+  }
+  .preview-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .preview pre {
+    margin: 0;
+    padding: 16px;
+    max-height: 420px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--ink);
+  }
+  .preview-empty {
+    padding: 18px;
+    color: var(--muted);
+    font-size: 13.5px;
+  }
+
+  /* Step 5: Review & Resolve */
+  .rv-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 999px;
+    padding: 3px 10px;
+    background: #f1f5f9;
+    color: var(--ink-soft);
+  }
+  .pill-ok { background: var(--teal-soft); color: var(--teal); border: 1px solid var(--teal-border); }
+  .pill-no { background: var(--err-bg); color: var(--err-ink); }
+  .review-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 22px 0 8px;
+  }
+  .review-section-head h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .count-pill {
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 999px;
+    padding: 1px 8px;
+    background: var(--primary-soft);
+    color: var(--primary-hover);
+  }
+  .review-list { display: grid; gap: 12px; margin-top: 10px; }
+  .review-card {
+    border: 1.5px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+    background: #ffffff;
+  }
+  .review-card.decided {
+    border-color: var(--teal-border);
+    background: #f8fffe;
+  }
+  .review-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .review-card-head h4 {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 600;
+  }
+  .option {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    border: 1.5px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+    margin: 10px 0;
+    background: #ffffff;
+    transition: border-color 120ms, background 120ms;
+  }
+  .option:hover { border-color: #94a3b8; }
+  .option.chosen {
+    border-color: var(--teal-solid);
+    background: var(--teal-soft);
+  }
+  .option-body { flex: 1 1 320px; min-width: 0; }
+  .option-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .option-text {
+    margin: 3px 0 4px;
+    font-size: 14.5px;
+    color: var(--ink);
+  }
+  .option-meta { font-size: 12.5px; color: var(--muted); }
+  .evidence {
+    margin: 6px 0 0;
+    padding: 2px 0 2px 11px;
+    border-left: 2.5px solid var(--border-strong);
+    color: var(--muted);
+    font-style: italic;
+    font-size: 13px;
+  }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  details.own-rule { margin-top: 10px; }
+  details.own-rule summary {
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--primary);
+  }
+  details.own-rule .field-row { margin-top: 8px; }
+  .empty-state {
+    color: var(--muted);
+    font-size: 13.5px;
+    padding: 14px 16px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+  .apply-panel {
+    margin-top: 24px;
+    border: 1.5px solid var(--primary-border);
+    background: var(--primary-soft);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+  }
+  .apply-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+
+  /* Anchored bottom navigation footer */
+  .step-footer {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    height: 64px;
+    border-top: 1px solid #f1f5f9;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    padding: 0 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    z-index: 20;
+  }
+  .footer-meta {
+    font-size: 12.5px;
+    color: var(--muted);
+    text-align: center;
+  }
+
+  @media (max-width: 640px) {
+    .topbar { padding: 0 16px; }
+    .brand-sub, .brand-sep { display: none; }
+    .stage { padding: 24px 16px 96px; }
+    .step-title { font-size: 23px; }
+    .step-connector { display: none; }
+    .step-footer { padding: 0 16px; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg class="svg-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
+          <rect x="2.5" y="3" width="11" height="10" rx="2"/>
+          <path d="M5.5 7h5M5.5 10h3.5"/>
+        </svg>
+      </span>
+      <span class="brand-name">yourcontext</span>
+      <span class="brand-sep" aria-hidden="true">/</span>
+      <span class="brand-sub">Private AI context organizer</span>
+    </div>
+    <div class="topbar-right">
+      <div class="privacy-pill" role="note"
+           title="Runs only on 127.0.0.1 (your computer). Nothing is uploaded.">
+        <svg class="svg-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
+          <rect x="3.5" y="7" width="9" height="6.5" rx="1.4"/>
+          <path d="M5.5 7V5a2.5 2.5 0 015 0v2"/>
+        </svg>
+        <span>100% On Your Computer</span>
+      </div>
+    </div>
+  </header>
+
+  <nav class="stepper-wrap" aria-label="Setup steps">
+    <div class="stepper" role="tablist">
+      <button type="button" class="step-pill active" role="tab" id="stepTab1" data-step="1" aria-selected="true" aria-controls="stepView1">
+        <span class="step-dot" id="stepDot1">1</span>
+        <span>Get Exports</span>
+      </button>
+      <span class="step-connector" aria-hidden="true"></span>
+      <button type="button" class="step-pill" role="tab" id="stepTab2" data-step="2" aria-selected="false" aria-controls="stepView2">
+        <span class="step-dot" id="stepDot2">2</span>
+        <span>Folders</span>
+      </button>
+      <span class="step-connector" aria-hidden="true"></span>
+      <button type="button" class="step-pill" role="tab" id="stepTab3" data-step="3" aria-selected="false" aria-controls="stepView3">
+        <span class="step-dot" id="stepDot3">3</span>
+        <span>Local AI</span>
+      </button>
+      <span class="step-connector" aria-hidden="true"></span>
+      <button type="button" class="step-pill" role="tab" id="stepTab4" data-step="4" aria-selected="false" aria-controls="stepView4">
+        <span class="step-dot" id="stepDot4">4</span>
+        <span>Organize</span>
+      </button>
+      <span class="step-connector" aria-hidden="true"></span>
+      <button type="button" class="step-pill" role="tab" id="stepTab5" data-step="5" aria-selected="false" aria-controls="stepView5">
+        <span class="step-dot" id="stepDot5">5</span>
+        <span>Review &amp; Resolve</span>
+        <span class="nav-badge" id="reviewBadge" title="Items waiting for your decision" hidden>0</span>
+      </button>
+    </div>
+  </nav>
+
+  <main class="stage">
+    <div class="canvas">
+      <div id="tokenError" class="callout callout-error" role="alert" hidden>
+        This page needs to be opened by running <code>yourcontext ui</code> in a terminal.
+      </div>
+
+      <!-- STEP 1: GET EXPORTS -->
+      <section id="stepView1" role="tabpanel" aria-labelledby="stepTab1">
+        <h1 class="step-title">First, download your chat history</h1>
+        <p class="step-subtitle">
+          Pick any AI service you use to see where to click. Drop all downloaded <code>.zip</code>
+          files into one folder (such as <code id="exportsFolderName">AI-Exports</code>) &mdash;
+          no need to unzip anything.
+        </p>
+
+        <div class="provider-grid" role="tablist" id="guideTabs" aria-label="AI providers"></div>
+        <div class="panel guide-panel" id="guidePanel" role="tabpanel">
+          <p class="muted">Loading export guides&hellip;</p>
+        </div>
+      </section>
+
+      <!-- STEP 2: FOLDERS -->
+      <section id="stepView2" role="tabpanel" aria-labelledby="stepTab2" hidden>
+        <h1 class="step-title">Where are your files?</h1>
+        <p class="step-subtitle">
+          yourcontext reads your downloads folder without modifying it, and creates a clean
+          organized vault on your local drive.
+        </p>
+
+        <div class="panel">
+          <label class="field-label" for="exportsPath">Exports folder (input)</label>
+          <p class="field-help">The folder holding your downloaded .zip files and notes.</p>
+          <div class="field-row">
+            <input type="text" id="exportsPath" autocomplete="off" spellcheck="false"
+                   placeholder="e.g. ~/AI-Exports">
+            <button type="button" class="btn" id="exportsBrowse">Choose&hellip;</button>
+          </div>
+          <div class="field-status" id="exportsStatus" aria-live="polite"></div>
+          <div id="pickedFilesBox" hidden style="margin-top: 8px;">
+            <div class="muted">
+              Using <strong id="pickedFilesCount">0</strong> selected file(s)
+              (<button type="button" class="btn-link" id="clearPickedFiles">use a folder instead</button>):
+            </div>
+            <ul class="file-list" id="pickedFilesList"></ul>
+          </div>
+          <div style="margin-top: 8px;">
+            <button type="button" class="btn-link" id="pickFilesBtn">Or choose individual files&hellip;</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <label class="field-label" for="vaultPath">Organized vault folder (output)</label>
+          <p class="field-help">Where your private vault will live. We'll create it if it doesn't exist.</p>
+          <div class="field-row">
+            <input type="text" id="vaultPath" autocomplete="off" spellcheck="false"
+                   placeholder="e.g. ~/yourcontext-vault">
+            <button type="button" class="btn" id="vaultBrowse">Choose&hellip;</button>
+          </div>
+          <div class="field-status" id="vaultStatus" aria-live="polite"></div>
+          <div class="callout callout-warn" id="vaultWarning" role="alert" hidden></div>
+        </div>
+      </section>
+
+      <!-- STEP 3: LOCAL AI -->
+      <section id="stepView3" role="tabpanel" aria-labelledby="stepTab3" hidden>
+        <h1 class="step-title">Choose a private local AI <span class="optional-tag">Optional</span></h1>
+        <p class="step-subtitle">
+          A local AI runs strictly on <code>127.0.0.1</code> to summarize your chats into
+          <code>CLAUDE.md</code> and <code>AGENTS.md</code>. You can also skip AI for now and
+          organize everything right away.
+        </p>
+
+        <div class="choice-stack" role="radiogroup" aria-label="How should yourcontext work?">
+          <label class="choice-card selected" id="choiceArchive">
+            <input type="radio" name="aiMode" value="archive" checked>
+            <div>
+              <strong>Organize &amp; Archive Only (No Local AI Needed)</strong>
+              <p>Deduplicates, sorts by importance, and archives every conversation locally. Add Local AI anytime later.</p>
+            </div>
+          </label>
+          <label class="choice-card" id="choiceAi">
+            <input type="radio" name="aiMode" value="ai">
+            <div>
+              <strong>Use Local AI (LM Studio, Ollama, or llama-server)</strong>
+              <p>Also extracts durable facts, resolves conflicts, and builds portable CLAUDE.md and AGENTS.md exports.</p>
+            </div>
+          </label>
+        </div>
+
+        <div class="scan-row">
+          <button type="button" class="btn" id="scanBtn">Check if Local AI is running</button>
+          <span class="muted" id="scanStatus" aria-live="polite"></span>
+        </div>
+        <div class="runner-list" id="runnerList"></div>
+
+        <details class="disclosure" id="llmHelp">
+          <summary>Need a free Local AI? Step-by-step setup (LM Studio, Ollama, llama-server)</summary>
+          <div class="disclosure-body">
+            <p class="muted" style="margin: 0 0 12px;">
+              All three options are free and run only on this computer (<code>127.0.0.1</code>)
+              &mdash; no account, no API key, nothing uploaded. New to local AI? Start with
+              <strong>LM Studio</strong>.
+            </p>
+            <div class="seg-tabs" role="tablist" id="llmTabs" aria-label="Local AI apps"></div>
+            <div class="panel-white guide-panel" id="llmPanel" role="tabpanel" style="margin-top: 12px;">
+              <p class="muted">Loading Local AI setup guides&hellip;</p>
+            </div>
+
+            <div style="font-weight: 600; font-size: 14px; margin-top: 16px;">Which model fits my computer?</div>
+            <p class="muted" style="margin: 2px 0 8px;">
+              Not sure? Pick the first row &mdash; it runs on most laptops.
+            </p>
+            <div class="table-wrap">
+              <table class="model-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Computer</th>
+                    <th scope="col">Memory</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">LM Studio search</th>
+                    <th scope="col">Ollama command</th>
+                    <th scope="col">Context</th>
+                  </tr>
+                </thead>
+                <tbody id="modelTableBody">
+                  <tr><td colspan="6" class="muted">Loading recommendations&hellip;</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+
+        <details class="disclosure">
+          <summary>Advanced options</summary>
+          <div class="disclosure-body adv-grid">
+            <div>
+              <strong>Which conversations should Local AI read?</strong>
+              <div class="muted" style="margin-bottom: 6px;">Tier A = highest signal, B = useful, C = archive reference (slow).</div>
+              <label><input type="checkbox" class="tier-box" value="A" checked> Tier A</label>
+              <label><input type="checkbox" class="tier-box" value="B" checked> Tier B</label>
+              <label><input type="checkbox" class="tier-box" value="C"> Tier C</label>
+            </div>
+            <div>
+              <label for="limitInput"><strong>Only read the first</strong></label>
+              <input type="number" id="limitInput" min="1" step="1" placeholder="all" style="width: 90px;"> conversations
+              <div class="muted">Useful for a quick test run.</div>
+            </div>
+            <div>
+              <label><input type="checkbox" id="polishBox" checked> <strong>Polish context notes with Local AI</strong></label>
+              <div class="muted">Turn off for plain, deterministic Markdown notes.</div>
+            </div>
+            <div>
+              <label for="rawModeSelect" style="margin-bottom: 6px;"><strong>Keep original files by</strong></label>
+              <div>
+                <select id="rawModeSelect">
+                  <option value="">Vault default (hard links, saves space)</option>
+                  <option value="hardlink">Hard links (saves disk space)</option>
+                  <option value="copy">Full copies (safest, uses more space)</option>
+                  <option value="reference">Reference originals only (no copies)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- STEP 4: ORGANIZE -->
+      <section id="stepView4" role="tabpanel" aria-labelledby="stepTab4" hidden>
+        <h1 class="step-title">Ready to organize your context</h1>
+        <p class="step-subtitle" id="runHint">
+          Everything runs strictly on your computer. Progress is saved automatically at each stage.
+        </p>
+
+        <div class="panel">
+          <button type="button" class="btn btn-primary btn-full" id="runBtn">Organize My Context</button>
+          <div class="callout callout-error" id="formError" role="alert" hidden></div>
+
+          <div id="progressBox" hidden style="margin-top: 18px;">
+            <div class="progress-head">
+              <span id="stageLabel">Starting&hellip;</span>
+              <span class="mono" id="progressPct">0%</span>
+            </div>
+            <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar">
+              <div class="bar-fill" id="barFill"></div>
+            </div>
+            <div class="muted" id="progressDetail" aria-live="polite"></div>
+            <ol class="stage-list" id="stageList"></ol>
+          </div>
+        </div>
+
+        <div id="resultBox" hidden>
+          <div class="panel-white">
+            <h2 style="margin: 0 0 4px; font-size: 18px;" id="resultTitle">Your vault is ready.</h2>
+            <div class="muted mono" id="resultVault" style="font-size: 12.5px;"></div>
+            <ul class="summary-list" id="summaryList"></ul>
+
+            <div class="callout callout-warn" id="resultReview" hidden>
+              <strong id="resultReviewText">A few facts need a quick look.</strong>
+              <p style="margin: 4px 0 10px;">
+                yourcontext found facts that disagree or need confirmation. Settle them in Step 5 with one click each.
+              </p>
+              <button type="button" class="btn btn-primary btn-sm" id="resultReviewBtn">Go to Review &amp; Resolve &rarr;</button>
+            </div>
+
+            <div class="actions">
+              <button type="button" class="btn" id="openVaultBtn">Open Vault Folder</button>
+            </div>
+            <div class="callout" id="openVaultNote" hidden></div>
+          </div>
+
+          <div class="preview">
+            <div class="preview-head">
+              <div class="seg-tabs" role="tablist" id="previewTabs" aria-label="Exported files"></div>
+              <button type="button" class="btn btn-sm" id="copyBtn" disabled>Copy</button>
+            </div>
+            <pre id="previewContent" hidden></pre>
+            <div class="preview-empty" id="previewEmpty">Choose a file above to preview it.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 5: REVIEW & RESOLVE -->
+      <section id="stepView5" role="tabpanel" aria-labelledby="stepTab5" hidden>
+        <h1 class="step-title">Review &amp; Resolve</h1>
+        <p class="step-subtitle">
+          Settle conflicting facts, uncertain memories, or duplicate names with one click.
+          Your choices are saved in <code>20_context/resolutions.yaml</code> and
+          <code>20_context/aliases.yaml</code> so they stick on every rebuild.
+        </p>
+
+        <div class="panel">
+          <label class="field-label" for="rvVaultPath">Vault folder</label>
+          <div class="field-row" style="margin-top: 6px;">
+            <input type="text" id="rvVaultPath" autocomplete="off" spellcheck="false"
+                   placeholder="e.g. ~/yourcontext-vault">
+            <button type="button" class="btn" id="rvLoadBtn">Load</button>
+          </div>
+          <div class="field-status" id="rvStatus" aria-live="polite"></div>
+          <div class="rv-stats" id="rvStats"></div>
+          <div class="callout callout-error" id="rvError" role="alert" hidden></div>
+        </div>
+
+        <div class="review-section-head">
+          <h3 id="rvConflictsTitle">Conflicting Facts <span class="count-pill" id="rvConflictsCount">0</span></h3>
+        </div>
+        <p class="muted" style="margin: 0 0 8px;">Pick whichever statement is true for you today, or write your own rule.</p>
+        <div class="review-list" id="rvConflicts"></div>
+
+        <div class="review-section-head">
+          <h3 id="rvLowTitle">Uncertain Facts <span class="count-pill" id="rvLowCount">0</span></h3>
+        </div>
+        <p class="muted" style="margin: 0 0 8px;">Local AI wasn't sure about these, so they are left out until you keep or ignore them.</p>
+        <div class="review-list" id="rvLow"></div>
+
+        <div class="review-section-head">
+          <h3 id="rvAliasTitle">Duplicate Names <span class="count-pill" id="rvAliasCount">0</span></h3>
+        </div>
+        <p class="muted" style="margin: 0 0 8px;">Merge variations of the same tool or project into one consistent name.</p>
+        <div class="review-list" id="rvAliases"></div>
+
+        <div class="apply-panel">
+          <h3 style="margin: 0 0 4px; font-size: 16px;" id="rvApplyTitle">Apply Changes &amp; Rebuild Exports</h3>
+          <p class="muted" style="margin: 0;" id="rvApplyHint">
+            When you're done choosing, rebuild your context notes and CLAUDE.md, AGENTS.md, and context bundle.
+          </p>
+          <div class="apply-row">
+            <button type="button" class="btn btn-primary" id="rvApplyBtn">Apply Changes &amp; Rebuild Exports</button>
+            <label class="muted" style="display: inline-flex; align-items: center; gap: 6px;">
+              <input type="checkbox" id="rvPolish" disabled>
+              <span id="rvPolishLabel">Polish with Local AI (scan in Step 3 to enable)</span>
+            </label>
+          </div>
+          <div class="callout" id="rvApplyResult" role="status" hidden></div>
+
+          <div class="preview">
+            <div class="preview-head">
+              <div class="seg-tabs" role="tablist" id="rvPreviewTabs" aria-label="Exported files"></div>
+              <button type="button" class="btn btn-sm" id="rvCopyBtn" disabled>Copy</button>
+            </div>
+            <pre id="rvPreviewContent" hidden></pre>
+            <div class="preview-empty" id="rvPreviewEmpty">Load your vault to preview its exports.</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="step-footer">
+    <button type="button" class="btn" id="footerBack">&larr; Back</button>
+    <div class="footer-meta">
+      <span id="footerStepLabel">Step 1 of 5</span>
+      <span aria-hidden="true"> &middot; </span>
+      <span>127.0.0.1 local only</span>
+    </div>
+    <button type="button" class="btn btn-primary" id="footerNext">Continue &rarr;</button>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var tokenMeta = document.querySelector('meta[name="yourcontext-token"]');
+  var TOKEN = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
+  var PREVIEW_FILES = ["CLAUDE.md", "AGENTS.md", "context-bundle.md"];
+  var TOTAL_STEPS = 5;
+
+  var TAB_NAMES = {
+    claude: "Claude",
+    chatgpt: "ChatGPT",
+    gemini: "Google Gemini",
+    claude_code: "Claude Code",
+    local_docs: "Local Docs"
+  };
+  var TAB_SUBS = {
+    claude: "Anthropic JSON ZIP",
+    chatgpt: "OpenAI data export",
+    gemini: "Google Takeout",
+    claude_code: "Local session logs",
+    local_docs: "Markdown, PDF, DOCX"
+  };
+  var LLM_TAB_NAMES = {
+    lmstudio: "LM Studio (Recommended)",
+    ollama: "Ollama",
+    llama_server: "llama-server"
+  };
+
+  var state = {
+    step: 1,
+    maxReached: 1,
+    guides: [],
+    pickedFiles: [],
+    runners: [],
+    selectedRunner: null,
+    selectedModel: null,
+    vaultTouched: false,
+    polling: null,
+    pollBusy: false,
+    lastVault: null,
+    llmGuides: [],
+    review: null,
+    reviewVault: null,
+    reviewBusy: false,
+    rvTouched: false
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) { node.removeChild(node.firstChild); }
+  }
+
+  function fmtNum(value) {
+    var n = Number(value || 0);
+    return isFinite(n) ? n.toLocaleString() : "0";
+  }
+
+  function fmtBytes(value) {
+    var n = Number(value || 0);
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    var i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+    return (i === 0 ? String(Math.round(n)) : n.toFixed(1)) + " " + units[i];
+  }
+
+  // Render guide text with **bold** and `code` safely (never via innerHTML).
+  function appendRich(parent, text) {
+    var re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    var last = 0;
+    var match;
+    text = String(text || "");
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > last) {
+        parent.appendChild(document.createTextNode(text.slice(last, match.index)));
+      }
+      var token = match[0];
+      if (token.charAt(0) === "*") {
+        parent.appendChild(el("strong", null, token.slice(2, -2)));
+      } else {
+        parent.appendChild(el("code", null, token.slice(1, -1)));
+      }
+      last = match.index + token.length;
+    }
+    if (last < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(last)));
+    }
+    return parent;
+  }
+
+  function api(path, options) {
+    options = options || {};
+    var init = {
+      method: options.method || "GET",
+      headers: { "X-YourContext-Token": TOKEN },
+      cache: "no-store",
+      credentials: "same-origin",
+      redirect: "error"
+    };
+    if (options.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.text().then(function (raw) {
+        var data = {};
+        try { data = raw ? JSON.parse(raw) : {}; } catch (e) { data = {}; }
+        if (!res.ok) {
+          var err = new Error(data.error || ("Something went wrong (HTTP " + res.status + ")."));
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
+    }, function () {
+      throw new Error("Can't reach yourcontext. Is it still running in your terminal?");
+    });
+  }
+
+  function debounce(fn, wait) {
+    var timer = null;
+    return function () {
+      if (timer) { clearTimeout(timer); }
+      timer = setTimeout(fn, wait);
+    };
+  }
+
+  function showFormError(message) {
+    var box = $("formError");
+    if (!message) { box.hidden = true; box.textContent = ""; return; }
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  function setStatus(id, message, kind) {
+    var node = $(id);
+    node.textContent = message || "";
+    node.className = "field-status" + (kind ? " " + kind : "");
+  }
+
+  // ---------------------------------------------------------------- Stepper Navigation
+
+  function goToStep(stepNum) {
+    var n = Math.max(1, Math.min(TOTAL_STEPS, Number(stepNum) || 1));
+    state.step = n;
+    if (n > state.maxReached) { state.maxReached = n; }
+
+    for (var i = 1; i <= TOTAL_STEPS; i += 1) {
+      var view = $("stepView" + i);
+      var tab = $("stepTab" + i);
+      var dot = $("stepDot" + i);
+      var active = i === n;
+      var done = i < n;
+      view.hidden = !active;
+      tab.classList.toggle("active", active);
+      tab.classList.toggle("done", done);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+      tab.tabIndex = active ? 0 : -1;
+      dot.textContent = done ? "\u2713" : String(i);
+    }
+
+    $("footerStepLabel").textContent = "Step " + n + " of " + TOTAL_STEPS;
+    $("footerBack").style.visibility = n === 1 ? "hidden" : "visible";
+    $("footerNext").style.visibility = n === TOTAL_STEPS ? "hidden" : "visible";
+    if (n === 4) {
+      var open = openCount(state.review);
+      $("footerNext").textContent = open > 0 ? "Review & Resolve (" + open + ") \u2192" : "Review & Resolve \u2192";
+    } else {
+      $("footerNext").textContent = "Continue \u2192";
+    }
+
+    if (n === 5) {
+      syncPolishOption();
+      if (!$("rvVaultPath").value.trim()) {
+        $("rvVaultPath").value = state.lastVault || $("vaultPath").value.trim();
+      }
+      loadReview(false);
+    }
+    window.scrollTo(0, 0);
+  }
+
+  // ---------------------------------------------------------------- Step 1: Guides
+
+  function renderGuide(guide) {
+    var panel = $("guidePanel");
+    clear(panel);
+    panel.setAttribute("aria-label", guide.name);
+    panel.appendChild(el("h3", null, "How to export from " + (TAB_NAMES[guide.id] || guide.name)));
+    if (guide.export_url && /^https:\/\//i.test(guide.export_url)) {
+      var link = el("a", "btn btn-primary btn-sm",
+        "Open " + (TAB_NAMES[guide.id] || guide.name) + " export page \u2197");
+      link.href = guide.export_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      var linkWrap = el("p");
+      linkWrap.style.margin = "10px 0 4px";
+      linkWrap.appendChild(link);
+      panel.appendChild(linkWrap);
+    }
+    var list = el("ol");
+    (guide.steps || []).forEach(function (step) {
+      list.appendChild(appendRich(el("li"), step));
+    });
+    panel.appendChild(list);
+    if (guide.output_hint) {
+      var meta = el("p", "guide-meta");
+      meta.appendChild(el("strong", null, "What you'll get: "));
+      appendRich(meta, guide.output_hint);
+      panel.appendChild(meta);
+    }
+    if (guide.tip) {
+      var tip = el("div", "callout callout-tip");
+      tip.style.marginBottom = "0";
+      tip.appendChild(el("strong", null, "Note: "));
+      appendRich(tip, guide.tip);
+      panel.appendChild(tip);
+    }
+  }
+
+  function selectGuide(id) {
+    var tabs = $("guideTabs").querySelectorAll(".provider-tile");
+    Array.prototype.forEach.call(tabs, function (tab) {
+      var on = tab.getAttribute("data-id") === id;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+    });
+    for (var i = 0; i < state.guides.length; i += 1) {
+      if (state.guides[i].id === id) { renderGuide(state.guides[i]); }
+    }
+  }
+
+  function loadGuides() {
+    return api("/api/guides").then(function (data) {
+      state.guides = data.guides || [];
+      if (data.exports_folder_name) {
+        $("exportsFolderName").textContent = data.exports_folder_name;
+      }
+      var tabs = $("guideTabs");
+      clear(tabs);
+      state.guides.forEach(function (guide) {
+        var tile = el("button", "provider-tile");
+        tile.type = "button";
+        tile.setAttribute("role", "tab");
+        tile.setAttribute("data-id", guide.id);
+        tile.appendChild(el("span", "provider-tile-name", TAB_NAMES[guide.id] || guide.name));
+        if (TAB_SUBS[guide.id]) {
+          tile.appendChild(el("span", "provider-tile-sub", TAB_SUBS[guide.id]));
+        }
+        tile.addEventListener("click", function () { selectGuide(guide.id); });
+        tabs.appendChild(tile);
+      });
+      if (state.guides.length) { selectGuide(state.guides[0].id); }
+    }).catch(function (err) {
+      var panel = $("guidePanel");
+      clear(panel);
+      panel.appendChild(el("p", "muted", "Couldn't load the export guides: " + err.message));
+    });
+  }
+
+  // ---------------------------------------------------------------- Step 2: Folders
+
+  function renderPickedFiles() {
+    var box = $("pickedFilesBox");
+    var list = $("pickedFilesList");
+    clear(list);
+    if (!state.pickedFiles.length) {
+      box.hidden = true;
+      $("exportsPath").disabled = false;
+      return;
+    }
+    $("pickedFilesCount").textContent = String(state.pickedFiles.length);
+    state.pickedFiles.slice(0, 12).forEach(function (p) { list.appendChild(el("li", "mono", p)); });
+    if (state.pickedFiles.length > 12) {
+      list.appendChild(el("li", null, "\u2026and " + (state.pickedFiles.length - 12) + " more"));
+    }
+    box.hidden = false;
+    $("exportsPath").disabled = true;
+    setStatus("exportsStatus", "", "");
+  }
+
+  function checkExports() {
+    if (state.pickedFiles.length) { return Promise.resolve(); }
+    var path = $("exportsPath").value.trim();
+    if (!path) {
+      setStatus("exportsStatus", "", "");
+      return Promise.resolve();
+    }
+    return api("/api/check-path", { method: "POST", body: { path: path, kind: "source" } })
+      .then(function (data) {
+        if ($("exportsPath").value.trim() !== path) { return; }
+        if (!data.exists) {
+          setStatus("exportsStatus", "Folder not found. Check the path or click Choose.", "bad");
+        } else if (data.is_dir) {
+          setStatus("exportsStatus", "Folder found.", "ok");
+        } else {
+          setStatus("exportsStatus", "File found (yourcontext will read just this file).", "ok");
+        }
+      })
+      .catch(function (err) { setStatus("exportsStatus", err.message, "bad"); });
+  }
+
+  function checkVault() {
+    var path = $("vaultPath").value.trim();
+    var warn = $("vaultWarning");
+    if (!path) {
+      setStatus("vaultStatus", "", "");
+      warn.hidden = true;
+      return Promise.resolve();
+    }
+    return api("/api/check-path", { method: "POST", body: { path: path, kind: "vault" } })
+      .then(function (data) {
+        if ($("vaultPath").value.trim() !== path) { return; }
+        showVaultWarning(data.cloud_warning);
+        if (data.exists && !data.is_dir) {
+          setStatus("vaultStatus", "This is a file, not a folder. Please choose a folder.", "bad");
+        } else if (data.vault_initialized) {
+          setStatus("vaultStatus", "Existing vault found. New exports will be added to it.", "ok");
+          autoReviewVault(path);
+        } else if (data.exists) {
+          setStatus("vaultStatus", "Folder found. yourcontext will set up your vault inside it.", "ok");
+        } else {
+          setStatus("vaultStatus", "New folder. We'll create it automatically.", "ok");
+        }
+      })
+      .catch(function (err) { setStatus("vaultStatus", err.message, "bad"); });
+  }
+
+  function showVaultWarning(message) {
+    var warn = $("vaultWarning");
+    clear(warn);
+    if (!message) { warn.hidden = true; return; }
+    warn.appendChild(el("strong", null, "Cloud-synced folder detected. "));
+    warn.appendChild(document.createTextNode(message));
+    warn.hidden = false;
+  }
+
+  function browse(mode, kind, title) {
+    return api("/api/browse", { method: "POST", body: { mode: mode, kind: kind, title: title } });
+  }
+
+  function onBrowseExports() {
+    var btn = $("exportsBrowse");
+    btn.disabled = true;
+    setStatus("exportsStatus", "A folder chooser window is open (check behind this browser window)\u2026", "");
+    browse("folder", "source", "Choose the folder with your AI exports")
+      .then(function (data) {
+        if (data.path) {
+          state.pickedFiles = [];
+          renderPickedFiles();
+          $("exportsPath").value = data.path;
+          return checkExports();
+        }
+        setStatus("exportsStatus", "No folder chosen. You can also paste the path above.", "");
+        return checkExports();
+      })
+      .catch(function (err) { setStatus("exportsStatus", err.message, "bad"); })
+      .then(function () { btn.disabled = false; });
+  }
+
+  function onPickFiles() {
+    setStatus("exportsStatus", "A file chooser window is open (check behind this browser window)\u2026", "");
+    browse("files", "source", "Choose your AI export files")
+      .then(function (data) {
+        if (data.paths && data.paths.length) {
+          state.pickedFiles = data.paths.slice();
+          renderPickedFiles();
+        } else {
+          setStatus("exportsStatus", "No files chosen.", "");
+        }
+      })
+      .catch(function (err) { setStatus("exportsStatus", err.message, "bad"); });
+  }
+
+  function onBrowseVault() {
+    var btn = $("vaultBrowse");
+    btn.disabled = true;
+    setStatus("vaultStatus", "A folder chooser window is open (check behind this browser window)\u2026", "");
+    browse("folder", "vault", "Choose where to keep your organized vault")
+      .then(function (data) {
+        if (data.path) {
+          state.vaultTouched = true;
+          $("vaultPath").value = data.path;
+          showVaultWarning(data.cloud_warning);
+        }
+        return checkVault();
+      })
+      .catch(function (err) { setStatus("vaultStatus", err.message, "bad"); })
+      .then(function () { btn.disabled = false; });
+  }
+
+  function loadDefaults() {
+    return api("/api/defaults").then(function (data) {
+      if (!$("vaultPath").value.trim() && data.vault) {
+        $("vaultPath").value = data.vault;
+      }
+      if (!$("exportsPath").value.trim() && data.exports_exists && data.exports) {
+        $("exportsPath").value = data.exports;
+      }
+      checkExports();
+      checkVault();
+    }).catch(function () { /* defaults are optional */ });
+  }
+
+  // ---------------------------------------------------------------- Step 3: Local AI
+
+  function aiMode() {
+    var checked = document.querySelector('input[name="aiMode"]:checked');
+    return checked ? checked.value : "archive";
+  }
+
+  function setAiMode(mode) {
+    var radios = document.querySelectorAll('input[name="aiMode"]');
+    Array.prototype.forEach.call(radios, function (r) { r.checked = r.value === mode; });
+    syncAiMode();
+  }
+
+  function syncAiMode() {
+    var mode = aiMode();
+    $("choiceArchive").classList.toggle("selected", mode === "archive");
+    $("choiceAi").classList.toggle("selected", mode === "ai");
+    updateRunHint();
+  }
+
+  function renderRunners() {
+    var list = $("runnerList");
+    clear(list);
+    state.runners.forEach(function (runner) {
+      var row = el("label", "runner" + (state.selectedRunner === runner ? " selected" : ""));
+      var left = el("div", "runner-left");
+      var radio = el("input");
+      radio.type = "radio";
+      radio.name = "runnerPick";
+      radio.checked = state.selectedRunner === runner;
+      radio.addEventListener("change", function () {
+        state.selectedRunner = runner;
+        state.selectedModel = runner.default_model;
+        setAiMode("ai");
+        renderRunners();
+      });
+      left.appendChild(radio);
+      var info = el("div");
+      info.appendChild(el("div", "runner-name", runner.name));
+      info.appendChild(el("div", "runner-url mono", runner.base_url));
+      left.appendChild(info);
+      row.appendChild(left);
+
+      if (runner.models && runner.models.length) {
+        var select = el("select");
+        select.setAttribute("aria-label", "Model for " + runner.name);
+        runner.models.forEach(function (m) {
+          var opt = el("option", null, m);
+          opt.value = m;
+          select.appendChild(opt);
+        });
+        if (state.selectedRunner === runner && state.selectedModel) {
+          select.value = state.selectedModel;
+        }
+        select.addEventListener("change", function () {
+          state.selectedRunner = runner;
+          state.selectedModel = select.value;
+          setAiMode("ai");
+          renderRunners();
+        });
+        row.appendChild(select);
+      } else {
+        row.appendChild(el("span", "muted", "Running, but no model is loaded yet."));
+      }
+      list.appendChild(row);
+    });
+  }
+
+  function onScan() {
+    var btn = $("scanBtn");
+    btn.disabled = true;
+    $("scanStatus").textContent = "Checking 127.0.0.1 for LM Studio, Ollama, and llama-server\u2026";
+    api("/api/detect")
+      .then(function (data) {
+        state.runners = data.runners || [];
+        var usable = state.runners.filter(function (r) { return r.models && r.models.length; });
+        state.selectedRunner = usable.length ? usable[0] : null;
+        state.selectedModel = usable.length ? usable[0].default_model : null;
+        renderRunners();
+        if (usable.length) {
+          $("scanStatus").textContent = "Ready: using " + usable[0].name +
+            " (" + state.selectedModel + ").";
+          setAiMode("ai");
+        } else if (state.runners.length) {
+          $("scanStatus").textContent = "Found a Local AI app, but no model is loaded yet.";
+        } else {
+          $("scanStatus").textContent = "No Local AI detected. Start LM Studio, Ollama, or " +
+            "llama-server with a model loaded, or continue with Organize & Archive Only.";
+          $("llmHelp").open = true;
+          setAiMode("archive");
+        }
+      })
+      .catch(function (err) { $("scanStatus").textContent = err.message; })
+      .then(function () { btn.disabled = false; });
+  }
+
+  function markSelectedSeg(container, id) {
+    Array.prototype.forEach.call(container.querySelectorAll(".seg-tab"), function (tab) {
+      var on = tab.getAttribute("data-id") === id;
+      tab.setAttribute("aria-selected", on ? "true" : "false");
+      tab.tabIndex = on ? 0 : -1;
+    });
+  }
+
+  function renderLlmGuide(guide) {
+    var panel = $("llmPanel");
+    clear(panel);
+    panel.setAttribute("aria-label", guide.name);
+    panel.appendChild(el("h3", null, guide.name));
+    if (guide.best_for) {
+      var best = el("p", "guide-meta");
+      best.appendChild(el("strong", null, "Best for: "));
+      appendRich(best, guide.best_for);
+      panel.appendChild(best);
+    }
+    if (guide.download_url && /^https:\/\//i.test(guide.download_url)) {
+      var shortName = (LLM_TAB_NAMES[guide.id] || guide.name).replace(/\s*\(.*\)$/, "");
+      var link = el("a", "btn btn-primary btn-sm", "Download " + shortName + " \u2197");
+      link.href = guide.download_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      var wrap = el("p");
+      wrap.style.margin = "10px 0 4px";
+      wrap.appendChild(link);
+      panel.appendChild(wrap);
+    }
+    var list = el("ol");
+    (guide.steps || []).forEach(function (step) {
+      list.appendChild(appendRich(el("li"), step));
+    });
+    panel.appendChild(list);
+    if (guide.default_url) {
+      var addr = el("p", "guide-meta");
+      addr.appendChild(el("strong", null, "Local address: "));
+      addr.appendChild(el("code", null, guide.default_url));
+      addr.appendChild(document.createTextNode(" (this computer only)"));
+      panel.appendChild(addr);
+    }
+    if (guide.tip) {
+      var tip = el("div", "callout callout-tip");
+      tip.style.marginBottom = "0";
+      tip.appendChild(el("strong", null, "Note: "));
+      appendRich(tip, guide.tip);
+      panel.appendChild(tip);
+    }
+  }
+
+  function selectLlmGuide(id) {
+    markSelectedSeg($("llmTabs"), id);
+    state.llmGuides.forEach(function (g) { if (g.id === id) { renderLlmGuide(g); } });
+  }
+
+  function renderModelTable(models) {
+    var body = $("modelTableBody");
+    clear(body);
+    if (!models.length) {
+      var none = el("tr");
+      var cell = el("td", "muted", "No recommendations available.");
+      cell.colSpan = 6;
+      none.appendChild(cell);
+      body.appendChild(none);
+      return;
+    }
+    models.forEach(function (m) {
+      var row = el("tr");
+      var who = el("td");
+      who.appendChild(el("strong", null, m.tier_label));
+      if (m.notes) { who.appendChild(el("small", null, m.notes)); }
+      row.appendChild(who);
+      row.appendChild(el("td", null, m.memory_hint));
+      row.appendChild(el("td", null, m.model_name));
+      var search = el("td");
+      search.appendChild(el("code", null, m.lm_studio_search));
+      row.appendChild(search);
+      var cmd = el("td");
+      cmd.appendChild(el("code", null, m.ollama_command));
+      row.appendChild(cmd);
+      row.appendChild(el("td", null, fmtNum(m.context_tokens)));
+      body.appendChild(row);
+    });
+  }
+
+  function loadLlmGuides() {
+    return api("/api/llm-guides").then(function (data) {
+      state.llmGuides = data.guides || [];
+      var tabs = $("llmTabs");
+      clear(tabs);
+      state.llmGuides.forEach(function (guide) {
+        var tab = el("button", "seg-tab", LLM_TAB_NAMES[guide.id] || guide.name);
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("data-id", guide.id);
+        tab.addEventListener("click", function () { selectLlmGuide(guide.id); });
+        tabs.appendChild(tab);
+      });
+      if (state.llmGuides.length) { selectLlmGuide(state.llmGuides[0].id); }
+      renderModelTable(data.models || []);
+    }).catch(function (err) {
+      var panel = $("llmPanel");
+      clear(panel);
+      panel.appendChild(el("p", "muted", "Couldn't load the Local AI guides: " + err.message));
+    });
+  }
+
+  // ---------------------------------------------------------------- Step 4: Organize
+
+  function updateRunHint() {
+    var hint = aiMode() === "ai"
+      ? (state.selectedRunner
+        ? "Will organize your exports locally, then use " + state.selectedRunner.name +
+          " to build CLAUDE.md, AGENTS.md, and your context bundle."
+        : "Go back to Step 3 and scan for a running Local AI, or switch to Organize & Archive Only.")
+      : "Will deduplicate, classify, and archive your exports locally. No Local AI needed.";
+    $("runHint").textContent = hint;
+  }
+
+  function collectRunPayload() {
+    var inputs = state.pickedFiles.length
+      ? state.pickedFiles.slice()
+      : [$("exportsPath").value.trim()].filter(function (v) { return v; });
+    if (!inputs.length) {
+      throw new Error("Please choose your Exports folder in Step 2 first.");
+    }
+    var vault = $("vaultPath").value.trim();
+    if (!vault) {
+      throw new Error("Please choose your Organized vault folder in Step 2 first.");
+    }
+    var skip = aiMode() !== "ai";
+    var baseUrl = null;
+    var model = null;
+    if (!skip) {
+      if (!state.selectedRunner) {
+        throw new Error("Click \u201CCheck if Local AI is running\u201D in Step 3 first, or switch to " +
+          "\u201COrganize & Archive Only\u201D.");
+      }
+      baseUrl = state.selectedRunner.base_url;
+      model = state.selectedModel || null;
+    }
+    var tiers = [];
+    Array.prototype.forEach.call(document.querySelectorAll(".tier-box"), function (box) {
+      if (box.checked) { tiers.push(box.value); }
+    });
+    if (!tiers.length) {
+      if (!skip) { throw new Error("Advanced options: select at least one tier (A, B, or C)."); }
+      tiers = ["A", "B"];
+    }
+    var limitRaw = $("limitInput").value.trim();
+    var limit = null;
+    if (limitRaw) {
+      limit = parseInt(limitRaw, 10);
+      if (!isFinite(limit) || limit < 1 || String(limit) !== limitRaw) {
+        throw new Error("Advanced options: the limit must be a whole number of 1 or more.");
+      }
+    }
+    var rawMode = $("rawModeSelect").value || null;
+    return {
+      inputs: inputs,
+      vault: vault,
+      skip_llm: skip,
+      base_url: baseUrl,
+      model: model,
+      tiers: tiers,
+      limit: limit,
+      no_synth_llm: !$("polishBox").checked,
+      raw_mode: rawMode
+    };
+  }
+
+  function onRun() {
+    showFormError("");
+    var payload;
+    try {
+      payload = collectRunPayload();
+    } catch (err) {
+      showFormError(err.message);
+      return;
+    }
+    $("runBtn").disabled = true;
+    $("resultBox").hidden = true;
+    api("/api/run", { method: "POST", body: payload })
+      .then(function () {
+        state.lastVault = payload.vault;
+        $("progressBox").hidden = false;
+        startPolling();
+      })
+      .catch(function (err) {
+        showFormError(err.message);
+        $("runBtn").disabled = false;
+        if (err.status === 409) { startPolling(); }
+      });
+  }
+
+  function startPolling() {
+    stopPolling();
+    $("progressBox").hidden = false;
+    pollOnce();
+    state.polling = setInterval(pollOnce, 700);
+  }
+
+  function stopPolling() {
+    if (state.polling) { clearInterval(state.polling); state.polling = null; }
+  }
+
+  function pollOnce() {
+    if (state.pollBusy) { return; }
+    state.pollBusy = true;
+    api("/api/job")
+      .then(function (job) {
+        renderJob(job);
+        if (job.status !== "running") {
+          stopPolling();
+          $("runBtn").disabled = false;
+          if (job.status === "done") {
+            showResult(job);
+          } else if (job.status === "error") {
+            showFormError("yourcontext stopped: " + (job.error || "unknown error"));
+          }
+        }
+      })
+      .catch(function (err) {
+        $("progressDetail").textContent = err.message;
+      })
+      .then(function () { state.pollBusy = false; });
+  }
+
+  function renderJob(job) {
+    if (job.status === "idle") { $("progressBox").hidden = true; return; }
+    var count = job.stage_count || 0;
+    var index = job.stage_index || 0;
+    var frac = job.total ? Math.min(1, (job.completed || 0) / job.total) : 0;
+    var pctVal = 0;
+    if (job.status === "done") {
+      pctVal = 100;
+    } else if (count) {
+      pctVal = Math.max(0, Math.min(99, Math.round(((index - 1 + frac) / count) * 100)));
+    }
+    $("barFill").style.width = pctVal + "%";
+    $("bar").setAttribute("aria-valuenow", String(pctVal));
+    $("progressPct").textContent = pctVal + "%";
+    if (job.status === "done") {
+      $("stageLabel").textContent = "Complete";
+    } else if (job.status === "error") {
+      $("stageLabel").textContent = "Stopped during: " + (job.stage_label || "setup");
+    } else {
+      $("stageLabel").textContent = (index ? "Stage " + index + " of " + count + ": " : "") +
+        (job.stage_label || "Starting\u2026");
+    }
+    var detail = "";
+    if (job.status === "running") {
+      if (job.total) {
+        detail = fmtNum(job.completed) + " of " + fmtNum(job.total);
+        if (job.label) { detail += " \u2014 " + job.label; }
+      } else {
+        detail = job.label || "Working\u2026";
+      }
+    }
+    $("progressDetail").textContent = detail;
+
+    var list = $("stageList");
+    clear(list);
+    (job.stages || []).forEach(function (stage, i) {
+      var pos = i + 1;
+      var cls = "";
+      var icon = "";
+      if (job.status === "done" || pos < index) { cls = "done"; icon = "\u2713"; }
+      else if (pos === index && job.status === "error") { cls = "failed"; icon = "!"; }
+      else if (pos === index) { cls = "active"; }
+      var li = el("li", cls);
+      li.appendChild(el("span", "stage-icon", icon));
+      li.appendChild(el("span", null, stage.label));
+      list.appendChild(li);
+    });
+  }
+
+  function summaryLines(s) {
+    var lines = [];
+    var tiers = s.tier_counts || {};
+    lines.push("Scanned " + fmtNum(s.files_scanned) + " files (" +
+      fmtBytes(s.total_bytes) + ") and skipped " + fmtNum(s.duplicates_skipped) + " duplicates.");
+    lines.push("Archived " + fmtNum(s.archive_docs_written) +
+      " conversations and documents (" + fmtNum(s.total_docs) + " total in vault).");
+    lines.push("Classified by signal: " + fmtNum(tiers.A) + " Tier A, " +
+      fmtNum(tiers.B) + " Tier B, and " + fmtNum(tiers.C) + " Tier C.");
+    if (s.skipped_llm) {
+      lines.push("Local AI was skipped. Run again with Local AI anytime to build CLAUDE.md and AGENTS.md.");
+    } else {
+      lines.push("Local AI" + (s.model ? " (" + s.model + ")" : "") + " extracted " +
+        fmtNum(s.claims_extracted) + " new durable facts.");
+      var notes = "Updated " + fmtNum(s.context_files_updated) + " context notes";
+      if (s.unresolved_conflicts) {
+        notes += " (" + fmtNum(s.unresolved_conflicts) + " conflicting facts waiting in Review & Resolve)";
+      }
+      lines.push(notes + ".");
+      var names = (s.exports || []).map(function (e) { return e.name; });
+      if (names.length) { lines.push("Built exports: " + names.join(", ") + "."); }
+    }
+    if (s.warnings) {
+      lines.push(fmtNum(s.warnings) + " files could not be read (see 90_review/triage-report.md).");
+    }
+    if (s.ingest_errors) {
+      lines.push(fmtNum(s.ingest_errors) + " items could not be organized.");
+    }
+    return lines;
+  }
+
+  function showResult(job) {
+    var s = job.summary || {};
+    state.lastVault = s.vault || job.vault || state.lastVault;
+    $("resultTitle").textContent = "Your private vault is ready.";
+    $("resultVault").textContent = state.lastVault || "";
+    var list = $("summaryList");
+    clear(list);
+    summaryLines(s).forEach(function (line) { list.appendChild(el("li", null, line)); });
+    $("openVaultNote").hidden = true;
+    $("resultBox").hidden = false;
+    mainPreview.refresh(state.lastVault);
+    updateReviewBadge();
+    autoReviewVault(state.lastVault);
+  }
+
+  // Self-contained export previewer (used in Step 4 and Step 5)
+  function makePreview(ids) {
+    var p = { vault: null, present: {}, active: null, text: "" };
+
+    p.message = function (message) {
+      p.text = "";
+      $(ids.copy).disabled = true;
+      $(ids.content).hidden = true;
+      $(ids.empty).textContent = message;
+      $(ids.empty).hidden = false;
+    };
+
+    p.renderTabs = function () {
+      var tabs = $(ids.tabs);
+      clear(tabs);
+      PREVIEW_FILES.forEach(function (name) {
+        var tab = el("button", "seg-tab");
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-selected", p.active === name ? "true" : "false");
+        tab.appendChild(document.createTextNode(name));
+        if (p.present[name] === false) {
+          tab.appendChild(el("span", "tab-missing", " (not built)"));
+        }
+        tab.addEventListener("click", function () { p.load(name); });
+        tabs.appendChild(tab);
+      });
+    };
+
+    p.load = function (name) {
+      p.active = name;
+      p.renderTabs();
+      if (!p.vault) { p.message("Run yourcontext first to create this file."); return; }
+      if (p.present[name] === false) {
+        p.message(name + " hasn't been created yet. Run with Local AI (Step 3) or click " +
+          "\u201CApply Changes & Rebuild Exports\u201D in Step 5.");
+        return;
+      }
+      var vault = p.vault;
+      p.message("Loading " + name + "\u2026");
+      api("/api/preview?vault=" + encodeURIComponent(vault) + "&file=" + encodeURIComponent(name))
+        .then(function (data) {
+          if (p.active !== name || p.vault !== vault) { return; }
+          p.text = data.content || "";
+          var pre = $(ids.content);
+          pre.textContent = p.text || "(This file is empty.)";
+          pre.hidden = false;
+          $(ids.empty).hidden = true;
+          $(ids.copy).disabled = !p.text;
+        })
+        .catch(function (err) {
+          if (p.active === name && p.vault === vault) { p.message(err.message); }
+        });
+    };
+
+    p.refresh = function (vault) {
+      if (!vault) { return; }
+      p.vault = vault;
+      api("/api/status?vault=" + encodeURIComponent(vault))
+        .then(function (status) {
+          if (p.vault !== vault) { return; }
+          var present = {};
+          (status.exports || []).forEach(function (e) { present[e.name] = !!e.exists; });
+          p.present = present;
+          var keep = p.active && present[p.active] ? p.active : null;
+          PREVIEW_FILES.forEach(function (f) { if (!keep && present[f]) { keep = f; } });
+          p.load(keep || "CLAUDE.md");
+        })
+        .catch(function () {
+          if (p.vault !== vault) { return; }
+          p.present = {};
+          p.load(p.active || "CLAUDE.md");
+        });
+    };
+
+    p.copy = function () {
+      var btn = $(ids.copy);
+      var text = p.text;
+      if (!text) { return; }
+      var done = function (ok) {
+        btn.textContent = ok ? "Copied" : "Copy failed";
+        setTimeout(function () { btn.textContent = "Copy"; }, 1800);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); },
+          function () { done(fallbackCopy(text)); });
+      } else {
+        done(fallbackCopy(text));
+      }
+    };
+
+    return p;
+  }
+
+  var mainPreview = makePreview({
+    tabs: "previewTabs", content: "previewContent", empty: "previewEmpty", copy: "copyBtn"
+  });
+  var reviewPreview = makePreview({
+    tabs: "rvPreviewTabs", content: "rvPreviewContent", empty: "rvPreviewEmpty", copy: "rvCopyBtn"
+  });
+
+  // ---------------------------------------------------------------- Step 5: Review & Resolve
+
+  function showRvError(message) {
+    var box = $("rvError");
+    box.textContent = message || "";
+    box.hidden = !message;
+  }
+
+  function openCount(review) {
+    if (!review) { return 0; }
+    if (typeof review.open_count === "number") { return review.open_count; }
+    return (review.conflicts || []).filter(function (c) { return !c.resolution; }).length +
+      (review.low_confidence || []).filter(function (r) { return !r.decision; }).length +
+      (review.alias_suggestions || []).filter(function (a) { return !a.accepted; }).length;
+  }
+
+  function updateReviewBadge() {
+    var count = openCount(state.review);
+    var badge = $("reviewBadge");
+    badge.textContent = String(count);
+    badge.hidden = count === 0;
+    $("stepTab5").setAttribute("aria-label", "Review & Resolve" +
+      (count ? " (" + count + " item" + (count === 1 ? "" : "s") + " waiting)" : ""));
+    var showInResult = count > 0 && !!state.lastVault && state.reviewVault === state.lastVault;
+    $("resultReview").hidden = !showInResult;
+    if (showInResult) {
+      $("resultReviewText").textContent = count === 1
+        ? "1 item needs a quick look."
+        : count + " items need a quick look.";
+    }
+    if (state.step === 4) {
+      $("footerNext").textContent = count > 0 ? "Review & Resolve (" + count + ") \u2192" : "Review & Resolve \u2192";
+    }
+  }
+
+  function autoReviewVault(vault) {
+    if (!vault) { return; }
+    if (state.rvTouched && $("rvVaultPath").value.trim()) { return; }
+    $("rvVaultPath").value = vault;
+    loadReview(true);
+  }
+
+  function loadReview(quiet) {
+    var vault = $("rvVaultPath").value.trim();
+    if (!vault) {
+      if (!quiet) {
+        setStatus("rvStatus", "Enter your vault folder above (from Step 2), then click Load.", "bad");
+      }
+      return Promise.resolve();
+    }
+    if (!quiet) {
+      showRvError("");
+      setStatus("rvStatus", "Loading items to review\u2026", "");
+    }
+    return api("/api/review?vault=" + encodeURIComponent(vault))
+      .then(function (data) {
+        if ($("rvVaultPath").value.trim() !== vault) { return; }
+        state.reviewVault = vault;
+        setReview(data);
+        var count = openCount(data);
+        setStatus("rvStatus", count
+          ? "Loaded. " + count + " item" + (count === 1 ? "" : "s") + " waiting for review."
+          : "Loaded. All caught up — nothing waiting for review.", "ok");
+        if (!quiet || state.step === 5) { reviewPreview.refresh(vault); }
+      })
+      .catch(function (err) {
+        if (quiet) { return; }
+        state.reviewVault = null;
+        setReview(null);
+        setStatus("rvStatus", err.message, "bad");
+      });
+  }
+
+  function setReview(review) {
+    state.review = review;
+    renderReview();
+    updateReviewBadge();
+  }
+
+  function setReviewBusy(on) {
+    state.reviewBusy = on;
+    Array.prototype.forEach.call($("stepView5").querySelectorAll("button, input"), function (n) {
+      if (n.id !== "rvPolish" && n.id !== "rvCopyBtn") { n.disabled = on; }
+    });
+    syncPolishOption();
+  }
+
+  function reviewAction(path, payload, doneMessage) {
+    if (state.reviewBusy) { return; }
+    if (!state.reviewVault) {
+      showRvError("Load your vault first (enter its folder above and click Load).");
+      return;
+    }
+    payload.vault = state.reviewVault;
+    showRvError("");
+    setReviewBusy(true);
+    api(path, { method: "POST", body: payload })
+      .then(function (data) {
+        setReview(data.review);
+        setStatus("rvStatus", doneMessage +
+          " Click \u201CApply Changes & Rebuild Exports\u201D when ready.", "ok");
+      })
+      .catch(function (err) { showRvError(err.message); })
+      .then(function () { setReviewBusy(false); });
+  }
+
+  function pct(value) {
+    var n = Number(value || 0);
+    return Math.round(Math.max(0, Math.min(1, n)) * 100) + "%";
+  }
+
+  function baseName(path) {
+    var parts = String(path || "").split(/[\\/]/);
+    return parts[parts.length - 1] || "";
+  }
+
+  function emptyState(text) {
+    return el("div", "empty-state", text);
+  }
+
+  function actionButton(label, chosen, onClick) {
+    var btn = el("button", "btn btn-sm " + (chosen ? "btn-ok" : "btn-primary"), label);
+    btn.type = "button";
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function renderConflict(c) {
+    var resolution = c.resolution || null;
+    var winners = resolution ? (resolution.winner_claim_ids || []) : [];
+    var override = resolution ? resolution.override_statement : null;
+    var card = el("article", "review-card" + (resolution ? " decided" : ""));
+    var head = el("div", "review-card-head");
+    head.appendChild(el("h4", null, c.subject || "Conflicting facts"));
+    if (c.kind) { head.appendChild(el("span", "pill", c.kind)); }
+    if (resolution) {
+      head.appendChild(el("span", "pill pill-ok", "Decided"));
+    }
+    card.appendChild(head);
+    card.appendChild(el("p", "muted", "Which statement is true today?"));
+
+    (c.claims || []).forEach(function (claim, idx) {
+      var letter = String.fromCharCode(65 + (idx % 26));
+      var chosen = !override && winners.indexOf(claim.id) !== -1;
+      var opt = el("div", "option" + (chosen ? " chosen" : ""));
+      var body = el("div", "option-body");
+      body.appendChild(el("div", "option-label", "Option " + letter));
+      body.appendChild(el("p", "option-text", claim.statement));
+      var meta = [claim.valid_from ? "Since " + claim.valid_from : "Undated",
+        pct(claim.confidence) + " confidence"];
+      if (claim.source_archive) { meta.push("From " + baseName(claim.source_archive)); }
+      body.appendChild(el("div", "option-meta", meta.join(" \u00b7 ")));
+      if (claim.evidence_quote && claim.evidence_quote !== claim.statement) {
+        body.appendChild(el("blockquote", "evidence", "\u201C" + claim.evidence_quote + "\u201D"));
+      }
+      opt.appendChild(body);
+      opt.appendChild(actionButton(chosen ? "Kept" : "Keep this", chosen,
+        function () {
+          reviewAction("/api/review/resolve",
+            { conflict_id: c.id, winner_claim_ids: [claim.id] },
+            "Saved option " + letter + " for \u201C" + (c.subject || c.id) + "\u201D.");
+        }));
+      card.appendChild(opt);
+    });
+
+    var own = el("details", "own-rule");
+    own.open = !!override;
+    own.appendChild(el("summary", null, override
+      ? "Using your own rule (edit)"
+      : "None of these? Write your own rule"));
+    var row = el("div", "field-row");
+    var input = el("input");
+    input.type = "text";
+    input.maxLength = 4000;
+    input.placeholder = "e.g. Keep answers concise unless I ask for detail.";
+    input.setAttribute("aria-label", "Your own rule for " + (c.subject || c.id));
+    input.value = override || "";
+    var save = actionButton("Save rule", !!override, function () {
+      var text = input.value.trim();
+      if (!text) {
+        showRvError("Type your rule first, or pick one of the options above.");
+        input.focus();
+        return;
+      }
+      reviewAction("/api/review/resolve", { conflict_id: c.id, override_statement: text },
+        "Saved your rule for \u201C" + (c.subject || c.id) + "\u201D.");
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); save.click(); }
+    });
+    row.appendChild(input);
+    row.appendChild(save);
+    own.appendChild(row);
+    card.appendChild(own);
+    return card;
+  }
+
+  function renderLowConfidence(item) {
+    var decision = item.decision || null;
+    var card = el("article", "review-card" + (decision ? " decided" : ""));
+    var head = el("div", "review-card-head");
+    head.appendChild(el("h4", null, item.subject || "Uncertain fact"));
+    head.appendChild(el("span", "pill", pct(item.confidence) + " confidence"));
+    if (decision === "promoted") {
+      head.appendChild(el("span", "pill pill-ok", "Keeping"));
+    } else if (decision === "rejected") {
+      head.appendChild(el("span", "pill pill-no", "Ignoring"));
+    }
+    card.appendChild(head);
+    card.appendChild(el("p", "option-text", item.statement));
+    if (item.source_archive) {
+      card.appendChild(el("div", "option-meta", "From " + baseName(item.source_archive)));
+    }
+    var buttons = el("div", "btn-row");
+    buttons.appendChild(actionButton(
+      decision === "promoted" ? "Kept" : "Keep (Promote)",
+      decision === "promoted",
+      function () {
+        reviewAction("/api/review/promote", { claim_id: item.id }, "Saved: keeping this fact.");
+      }));
+    var ignore = el("button", "btn btn-sm" + (decision === "rejected" ? " btn-ok" : ""),
+      decision === "rejected" ? "Ignored" : "Ignore (Reject)");
+    ignore.type = "button";
+    ignore.addEventListener("click", function () {
+      reviewAction("/api/review/reject", { claim_id: item.id, reason: "Ignored in Review & Resolve" },
+        "Saved: ignoring this fact.");
+    });
+    buttons.appendChild(ignore);
+    card.appendChild(buttons);
+    return card;
+  }
+
+  function renderAlias(s) {
+    var accepted = !!s.accepted;
+    var card = el("article", "review-card" + (accepted ? " decided" : ""));
+    var head = el("div", "review-card-head");
+    head.appendChild(el("h4", null, s.canonical));
+    if (accepted) {
+      head.appendChild(el("span", "pill pill-ok", "Merged"));
+    }
+    card.appendChild(head);
+    var names = el("p", "option-text");
+    names.appendChild(document.createTextNode("Also written as: "));
+    (s.aliases || []).forEach(function (a, i) {
+      if (i) { names.appendChild(document.createTextNode(", ")); }
+      names.appendChild(el("code", null, a));
+    });
+    card.appendChild(names);
+    card.appendChild(el("p", "muted", "Merging normalizes all notes to \u201C" + s.canonical + "\u201D."));
+    var buttons = el("div", "btn-row");
+    buttons.appendChild(actionButton(accepted ? "Merged" : "Merge Alias", accepted,
+      function () {
+        reviewAction("/api/review/alias", { canonical: s.canonical, aliases: s.aliases || [] },
+          "Saved: merged into \u201C" + s.canonical + "\u201D.");
+      }));
+    card.appendChild(buttons);
+    return card;
+  }
+
+  function renderReview() {
+    var r = state.review;
+    var conflicts = r ? r.conflicts || [] : [];
+    var low = r ? r.low_confidence || [] : [];
+    var aliases = r ? r.alias_suggestions || [] : [];
+    var notLoaded = "Load your vault above to see items waiting for review.";
+
+    $("rvConflictsCount").textContent = String(conflicts.length);
+    $("rvLowCount").textContent = String(low.length);
+    $("rvAliasCount").textContent = String(aliases.length);
+
+    var cBox = $("rvConflicts");
+    clear(cBox);
+    if (!r) { cBox.appendChild(emptyState(notLoaded)); }
+    else if (!conflicts.length) { cBox.appendChild(emptyState("No conflicting facts.")); }
+    else { conflicts.forEach(function (c) { cBox.appendChild(renderConflict(c)); }); }
+
+    var lBox = $("rvLow");
+    clear(lBox);
+    if (!r) { lBox.appendChild(emptyState(notLoaded)); }
+    else if (!low.length) { lBox.appendChild(emptyState("No uncertain facts.")); }
+    else { low.forEach(function (item) { lBox.appendChild(renderLowConfidence(item)); }); }
+
+    var aBox = $("rvAliases");
+    clear(aBox);
+    if (!r) { aBox.appendChild(emptyState(notLoaded)); }
+    else if (!aliases.length) { aBox.appendChild(emptyState("No duplicate names found.")); }
+    else { aliases.forEach(function (s) { aBox.appendChild(renderAlias(s)); }); }
+
+    var stats = $("rvStats");
+    clear(stats);
+    if (r) {
+      stats.appendChild(el("span", "pill", conflicts.length + " conflicts"));
+      stats.appendChild(el("span", "pill", low.length + " uncertain"));
+      stats.appendChild(el("span", "pill", aliases.length + " aliases"));
+      stats.appendChild(el("span", "pill pill-ok", "Saved: " + fmtNum(r.resolved_count) +
+        " resolved, " + fmtNum(r.promoted_count) + " kept, " + fmtNum(r.rejected_count) + " ignored"));
+    }
+
+    var pending = r && typeof r.pending_count === "number" ? r.pending_count : 0;
+    $("rvApplyHint").textContent = pending
+      ? "You have " + pending + " saved decision" + (pending === 1 ? "" : "s") +
+        " ready to apply. Rebuild now to update CLAUDE.md, AGENTS.md, and your context bundle."
+      : "When you're done choosing, rebuild your context notes and CLAUDE.md, AGENTS.md, and context bundle.";
+  }
+
+  function syncPolishOption() {
+    var box = $("rvPolish");
+    var label = $("rvPolishLabel");
+    if (state.selectedRunner && aiMode() === "ai") {
+      box.disabled = state.reviewBusy;
+      label.textContent = "Polish with Local AI (" + state.selectedRunner.name +
+        (state.selectedModel ? ", " + state.selectedModel : "") + ")";
+    } else {
+      box.checked = false;
+      box.disabled = true;
+      label.textContent = "Polish with Local AI (scan in Step 3 to enable)";
+    }
+  }
+
+  function onApply() {
+    if (state.reviewBusy) { return; }
+    var vault = state.reviewVault || $("rvVaultPath").value.trim();
+    if (!vault) {
+      showRvError("Choose your vault folder above and click Load first.");
+      return;
+    }
+    var useAi = $("rvPolish").checked && !!state.selectedRunner && aiMode() === "ai";
+    var payload = {
+      vault: vault,
+      no_synth_llm: !useAi,
+      base_url: useAi ? state.selectedRunner.base_url : null,
+      model: useAi ? (state.selectedModel || null) : null
+    };
+    var result = $("rvApplyResult");
+    result.hidden = true;
+    showRvError("");
+    setReviewBusy(true);
+    $("rvApplyBtn").textContent = "Rebuilding\u2026";
+    api("/api/review/apply", { method: "POST", body: payload })
+      .then(function (data) {
+        state.reviewVault = vault;
+        setReview(data.review);
+        var names = (data.exports || []).map(function (e) { return e.name; });
+        var msg = "Updated " + fmtNum(data.files_updated) + " context notes" +
+          (names.length ? " and rebuilt " + names.join(", ") : "") + ". ";
+        msg += data.unresolved_conflicts
+          ? fmtNum(data.unresolved_conflicts) + " conflict" +
+            (data.unresolved_conflicts === 1 ? " still needs" : "s still need") + " a decision."
+          : "No conflicts remaining.";
+        result.className = "callout callout-ok";
+        result.textContent = msg;
+        result.hidden = false;
+        reviewPreview.refresh(vault);
+        if (state.lastVault === vault && !$("resultBox").hidden) { mainPreview.refresh(vault); }
+      })
+      .catch(function (err) {
+        result.className = "callout callout-error";
+        result.textContent = err.message;
+        result.hidden = false;
+      })
+      .then(function () {
+        $("rvApplyBtn").textContent = "Apply Changes & Rebuild Exports";
+        setReviewBusy(false);
+      });
+  }
+
+  function fallbackCopy(text) {
+    var area = el("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(area);
+    return ok;
+  }
+
+  function onOpenVault() {
+    var note = $("openVaultNote");
+    if (!state.lastVault) { return; }
+    api("/api/open-folder", { method: "POST", body: { path: state.lastVault } })
+      .then(function (data) {
+        if (data.opened) { note.hidden = true; return; }
+        note.className = "callout";
+        note.textContent = "Couldn't open automatically. Your vault is at: " + state.lastVault;
+        note.hidden = false;
+      })
+      .catch(function (err) {
+        note.className = "callout callout-error";
+        note.textContent = err.message;
+        note.hidden = false;
+      });
+  }
+
+  function resumeJob() {
+    return api("/api/job").then(function (job) {
+      if (job.status === "running") {
+        state.lastVault = job.vault;
+        $("runBtn").disabled = true;
+        goToStep(4);
+        startPolling();
+      } else if (job.status === "done") {
+        renderJob(job);
+        $("progressBox").hidden = false;
+        showResult(job);
+      }
+    }).catch(function () { /* nothing to resume */ });
+  }
+
+  // ---------------------------------------------------------------- Wiring
+
+  function init() {
+    if (!TOKEN || TOKEN.indexOf("{{") === 0) {
+      $("tokenError").hidden = false;
+      return;
+    }
+
+    for (var i = 1; i <= TOTAL_STEPS; i += 1) {
+      (function (stepIndex) {
+        $("stepTab" + stepIndex).addEventListener("click", function () { goToStep(stepIndex); });
+      })(i);
+    }
+    $("footerBack").addEventListener("click", function () { goToStep(state.step - 1); });
+    $("footerNext").addEventListener("click", function () { goToStep(state.step + 1); });
+
+    $("exportsBrowse").addEventListener("click", onBrowseExports);
+    $("pickFilesBtn").addEventListener("click", onPickFiles);
+    $("clearPickedFiles").addEventListener("click", function () {
+      state.pickedFiles = [];
+      renderPickedFiles();
+      checkExports();
+    });
+    $("vaultBrowse").addEventListener("click", onBrowseVault);
+    $("exportsPath").addEventListener("input", debounce(checkExports, 450));
+    $("vaultPath").addEventListener("input", debounce(function () {
+      state.vaultTouched = true;
+      checkVault();
+    }, 450));
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="aiMode"]'), function (r) {
+      r.addEventListener("change", syncAiMode);
+    });
+    $("scanBtn").addEventListener("click", onScan);
+    $("runBtn").addEventListener("click", onRun);
+    $("copyBtn").addEventListener("click", function () { mainPreview.copy(); });
+    $("openVaultBtn").addEventListener("click", onOpenVault);
+
+    $("resultReviewBtn").addEventListener("click", function () {
+      if (state.lastVault) { $("rvVaultPath").value = state.lastVault; }
+      goToStep(5);
+    });
+    $("rvLoadBtn").addEventListener("click", function () { loadReview(false); });
+    $("rvVaultPath").addEventListener("input", function () { state.rvTouched = true; });
+    $("rvVaultPath").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); loadReview(false); }
+    });
+    $("rvApplyBtn").addEventListener("click", onApply);
+    $("rvCopyBtn").addEventListener("click", function () { reviewPreview.copy(); });
+
+    goToStep(1);
+    syncAiMode();
+    renderReview();
+    loadGuides();
+    loadLlmGuides();
+    loadDefaults();
+    resumeJob();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
