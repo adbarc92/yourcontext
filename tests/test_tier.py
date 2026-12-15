@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ctxvault.db import ArchiveDocRow, ManifestDB
-from ctxvault.models import ArchiveFrontmatter, parse_frontmatter_doc, render_frontmatter_doc
-from ctxvault.tier import run_tier
-from ctxvault.vault import init_vault
+from yourcontext.db import ArchiveDocRow, ManifestDB
+from yourcontext.models import ArchiveFrontmatter, parse_frontmatter_doc, render_frontmatter_doc
+from yourcontext.tier import run_tier
+from yourcontext.vault import init_vault
 
 
 def _write_archive_doc(

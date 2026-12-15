@@ -10,14 +10,15 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from ctxvault.cli import app
-from ctxvault.config import PipelineConfig, VaultConfig, save_config
-from ctxvault.db import ArchiveDocRow, ManifestDB
-from ctxvault.export import run_export
-from ctxvault.extract import run_extract
-from ctxvault.ingest import run_ingest
-from ctxvault.llm import extract_json_payload
-from ctxvault.models import (
+from tests.conftest import MockOpenAIServer
+from yourcontext.cli import app
+from yourcontext.config import PipelineConfig, VaultConfig, save_config
+from yourcontext.db import ArchiveDocRow, ManifestDB
+from yourcontext.export import run_export
+from yourcontext.extract import run_extract
+from yourcontext.ingest import run_ingest
+from yourcontext.llm import extract_json_payload
+from yourcontext.models import (
     ArchiveFrontmatter,
     Claim,
     ContextFrontmatter,
@@ -25,11 +26,10 @@ from ctxvault.models import (
     parse_frontmatter_doc,
     render_frontmatter_doc,
 )
-from ctxvault.synthesize import run_synthesize
-from ctxvault.tier import run_tier
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
-from tests.conftest import MockOpenAIServer
+from yourcontext.synthesize import run_synthesize
+from yourcontext.tier import run_tier
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 runner = CliRunner()
 
@@ -182,7 +182,7 @@ def test_synthesize_human_owned_disposition_empty_targets_and_stale_clearing(
         "updated_at: '2026-01-01T00:00:00Z'\n"
         "source_claim_count: 1\n"
         "---\n\n"
-        "<!-- ctxvault:begin -->\nOld rejected claim.\n<!-- ctxvault:end -->\n",
+        "<!-- yourcontext:begin -->\nOld rejected claim.\n<!-- yourcontext:end -->\n",
         encoding="utf-8",
     )
 

@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from ctxvault.config import VaultConfig, load_config, save_config
-from ctxvault.security import LoopbackError, create_local_http_client, validate_loopback_url
+from yourcontext.config import VaultConfig, load_config, save_config
+from yourcontext.security import LoopbackError, create_local_http_client, validate_loopback_url
 
 
 @pytest.mark.parametrize(

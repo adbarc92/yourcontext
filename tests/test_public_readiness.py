@@ -53,6 +53,8 @@ def test_public_docs_contain_zero_personal_references() -> None:
         REPO_ROOT / "SECURITY.md",
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "docs" / "architecture.md",
+        REPO_ROOT / "docs" / "export-guides.md",
+        REPO_ROOT / "docs" / "llm-setup.md",
         REPO_ROOT / "pyproject.toml",
     ]
     for path in public_files:
@@ -61,14 +63,20 @@ def test_public_docs_contain_zero_personal_references() -> None:
             assert marker not in content_lower, (
                 f"Personal marker {marker!r} leaked into {path.name}"
             )
+        assert "ctxvault" not in content_lower, (
+            f"Stale working name 'ctxvault' found in {path.name}"
+        )
+        assert "ctx-vault" not in content_lower, (
+            f"Stale working name 'ctx-vault' found in {path.name}"
+        )
 
 
 def test_readme_covers_demo_guided_run_chatgpt_cross_platform_and_models() -> None:
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     lower = readme.lower()
-    assert "ctxvault demo" in lower
-    assert "ctxvault run" in lower
-    assert "ctxvault status" in lower
+    assert "yourcontext demo" in lower
+    assert "yourcontext run" in lower
+    assert "yourcontext status" in lower
     assert "chatgpt" in lower
     assert "claude" in lower
     assert "lm studio" in lower

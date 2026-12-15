@@ -1,4 +1,4 @@
-"""Frozen oracle tests for interactive terminal wizard (`ctxvault start`), `guides`, and `ui`."""
+"""Frozen oracle tests for interactive terminal wizard (`yourcontext start`), `guides`, and `ui`."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ from typing import Any
 
 from typer.testing import CliRunner
 
-from ctxvault.cli import app
-from ctxvault.detect import DetectedRunner
-from ctxvault.wizard import run_wizard
 from tests.conftest import MockOpenAIServer
+from yourcontext.cli import app
+from yourcontext.detect import DetectedRunner
+from yourcontext.wizard import run_wizard
 
 runner = CliRunner()
 
@@ -69,7 +69,7 @@ def test_wizard_cpu_only_with_native_picker_and_no_llm(
     assert result.vault_dir == vault.resolve()
     assert result.used_llm is False
     assert result.archive_docs > 0
-    assert (vault / ".ctxvault" / "config.toml").is_file()
+    assert (vault / ".yourcontext" / "config.toml").is_file()
     assert opened == [vault.resolve()]
 
 
@@ -135,8 +135,8 @@ def test_wizard_full_pipeline_with_auto_detected_local_llm(
 def test_readme_highlights_visual_ui_wizard_and_gemini() -> None:
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     lower = readme.lower()
-    assert "ctxvault ui" in lower
-    assert "ctxvault start" in lower
-    assert "ctxvault guides" in lower
+    assert "yourcontext ui" in lower
+    assert "yourcontext start" in lower
+    assert "yourcontext guides" in lower
     assert "gemini" in lower
     assert "export-guides.md" in lower

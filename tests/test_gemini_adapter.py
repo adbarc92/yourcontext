@@ -6,11 +6,11 @@ import json
 import zipfile
 from pathlib import Path
 
-from ctxvault.ingest import run_ingest
-from ctxvault.models import parse_frontmatter_doc
-from ctxvault.tier import run_tier
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
+from yourcontext.ingest import run_ingest
+from yourcontext.models import parse_frontmatter_doc
+from yourcontext.tier import run_tier
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 
 def test_gemini_takeout_json_activity_zip_and_tier_b(tmp_path: Path) -> None:

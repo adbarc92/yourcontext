@@ -1,16 +1,16 @@
 # How to export your AI history
 
-ctxvault works from the files you download from each AI service. This page walks you through getting them, one click at a time.
+yourcontext works from the files you download from each AI service. This page walks you through getting them, one click at a time.
 
 ## Before you start: make ONE exports folder
 
 1. Create a single folder called `AI-Exports` on your computer.
 2. Every time you download an export below, drop the `.zip` file (or your notes) straight into that folder.
-3. No need to unzip anything — ctxvault reads the `.zip` files directly.
+3. No need to unzip anything — yourcontext reads the `.zip` files directly.
 
 > **Tip:** Put this folder somewhere that is **not** synced to the cloud (avoid OneDrive, Dropbox, iCloud Drive, Google Drive, Box, and MEGA folders). Your chat history is private.
 
-When you have everything, point ctxvault at that one folder.
+When you have everything, point yourcontext at that one folder.
 
 ---
 
@@ -96,7 +96,7 @@ When you have everything, point ctxvault at that one folder.
 
 **Steps:**
 
-1. Gather notes, write-ups, or documents you want ctxvault to learn from.
+1. Gather notes, write-ups, or documents you want yourcontext to learn from.
 2. Supported files include Markdown (`.md`), plain text (`.txt`), PDF (`.pdf`), and Word (`.docx`).
 3. Copy them into your `AI-Exports` folder. Sub-folders are fine.
 

@@ -2,9 +2,9 @@ import socket
 
 import pytest
 
-from ctxvault.doctor import run_doctor
-from ctxvault.security import LoopbackError
 from tests.conftest import MockOpenAIServer
+from yourcontext.doctor import run_doctor
+from yourcontext.security import LoopbackError
 
 
 def test_doctor_happy_path_with_usage_metrics(mock_openai_server: MockOpenAIServer) -> None:

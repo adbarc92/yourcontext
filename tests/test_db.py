@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-from ctxvault.db import ManifestDB, ManifestEntry, StateDB, TriageRun
+from yourcontext.db import ManifestDB, ManifestEntry, StateDB, TriageRun
 
 
 def test_manifest_db_round_trip_and_wal_mode(tmp_path: Path) -> None:

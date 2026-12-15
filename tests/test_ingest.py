@@ -10,11 +10,11 @@ from pathlib import Path
 from docx import Document
 from pypdf import PdfWriter
 
-from ctxvault.db import ManifestDB
-from ctxvault.ingest import run_ingest
-from ctxvault.models import parse_frontmatter_doc
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
+from yourcontext.db import ManifestDB
+from yourcontext.ingest import run_ingest
+from yourcontext.models import parse_frontmatter_doc
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 
 def _make_pdf(path: Path, *, text: str | None) -> None:

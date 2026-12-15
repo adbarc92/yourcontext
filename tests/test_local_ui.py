@@ -1,4 +1,4 @@
-"""Frozen oracle tests for hardened loopback-only Local Web UI (`ctxvault ui`)."""
+"""Frozen oracle tests for hardened loopback-only Local Web UI (`yourcontext ui`)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import httpx
 
-from ctxvault.ui import LocalUiServer
+from yourcontext.ui import LocalUiServer
 
 
 def test_local_ui_security_headers_csp_zero_cdn_and_auth_enforcement() -> None:
@@ -33,7 +33,7 @@ def test_local_ui_security_headers_csp_zero_cdn_and_auth_enforcement() -> None:
             # 2. Missing or wrong token on /api/* -> 403
             assert client.get("/api/guides").status_code == 403
             assert (
-                client.get("/api/guides", headers={"X-CtxVault-Token": "wrong"}).status_code
+                client.get("/api/guides", headers={"X-YourContext-Token": "wrong"}).status_code
                 == 403
             )
 
@@ -41,14 +41,14 @@ def test_local_ui_security_headers_csp_zero_cdn_and_auth_enforcement() -> None:
             bad_origin = client.get(
                 "/api/guides",
                 headers={
-                    "X-CtxVault-Token": srv.auth_token,
+                    "X-YourContext-Token": srv.auth_token,
                     "Origin": "https://evil.example.com",
                 },
             )
             assert bad_origin.status_code == 403
 
             # 4. Valid token -> 200 with all provider guides
-            good = client.get("/api/guides", headers={"X-CtxVault-Token": srv.auth_token})
+            good = client.get("/api/guides", headers={"X-YourContext-Token": srv.auth_token})
             assert good.status_code == 200
             guide_ids = {g["id"] for g in good.json()["guides"]}
             assert {"claude", "chatgpt", "gemini", "claude_code", "local_docs"} <= guide_ids
@@ -60,11 +60,11 @@ def test_local_ui_browse_check_path_run_job_and_safe_preview(
 ) -> None:
     vault = tmp_path / "ui_vault"
     with LocalUiServer(port=0) as srv:
-        headers = {"X-CtxVault-Token": srv.auth_token}
+        headers = {"X-YourContext-Token": srv.auth_token}
         with httpx.Client(base_url=srv.url, trust_env=False, timeout=10.0) as client:
             # Browse endpoint invokes native picker + reports cloud-sync warning
             fake_onedrive = tmp_path / "OneDrive" / "Vault"
-            with patch("ctxvault.ui.pick_folder", return_value=fake_onedrive):
+            with patch("yourcontext.ui.pick_folder", return_value=fake_onedrive):
                 r_browse = client.post(
                     "/api/browse",
                     headers=headers,
@@ -99,7 +99,7 @@ def test_local_ui_browse_check_path_run_job_and_safe_preview(
                 time.sleep(0.1)
 
             assert job_state.get("status") == "done", job_state
-            assert (vault / ".ctxvault" / "config.toml").is_file()
+            assert (vault / ".yourcontext" / "config.toml").is_file()
             assert list((vault / "10_archive").rglob("*.md"))
 
             # Status endpoint reports archive docs
@@ -114,7 +114,7 @@ def test_local_ui_browse_check_path_run_job_and_safe_preview(
             r_bad = client.get(
                 "/api/preview",
                 headers=headers,
-                params={"vault": str(vault), "file": "../.ctxvault/config.toml"},
+                params={"vault": str(vault), "file": "../.yourcontext/config.toml"},
             )
             assert r_bad.status_code in {400, 403}
 

@@ -5,15 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from ctxvault.detect import DetectedRunner, detect_local_runners
-from ctxvault.guides import (
+from tests.conftest import MockOpenAIServer
+from yourcontext.detect import DetectedRunner, detect_local_runners
+from yourcontext.guides import (
     PROVIDER_GUIDES,
     check_cloud_sync_path,
     get_provider_guide,
     render_guides_markdown,
 )
-from ctxvault.picker import pick_folder
-from tests.conftest import MockOpenAIServer
+from yourcontext.picker import pick_folder
 
 
 def test_provider_guides_cover_all_major_providers_and_doc_exists() -> None:
@@ -51,16 +51,16 @@ def test_pick_folder_uses_tkinter_when_available_and_handles_headless_fallback(
     chosen = tmp_path / "picked_exports"
     chosen.mkdir()
 
-    with patch("ctxvault.picker._tk_ask_directory", return_value=str(chosen)):
+    with patch("yourcontext.picker._tk_ask_directory", return_value=str(chosen)):
         result = pick_folder(title="Choose exports folder")
     assert result == chosen
 
     # User cancels dialog -> returns None cleanly
-    with patch("ctxvault.picker._tk_ask_directory", return_value=""):
+    with patch("yourcontext.picker._tk_ask_directory", return_value=""):
         assert pick_folder(title="Choose exports folder") is None
 
     # Headless / tkinter error -> returns None cleanly without crashing
-    with patch("ctxvault.picker._tk_ask_directory", side_effect=RuntimeError("no display")):
+    with patch("yourcontext.picker._tk_ask_directory", side_effect=RuntimeError("no display")):
         assert pick_folder(title="Choose exports folder") is None
 
 
