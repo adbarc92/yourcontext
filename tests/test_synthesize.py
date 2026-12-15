@@ -8,10 +8,10 @@ from typing import Any
 
 import pytest
 
-from ctxvault.models import Claim, parse_frontmatter_doc
-from ctxvault.synthesize import DirtyContextError, run_synthesize
-from ctxvault.vault import init_vault
 from tests.conftest import MockOpenAIServer
+from yourcontext.models import Claim, parse_frontmatter_doc
+from yourcontext.synthesize import DirtyContextError, run_synthesize
+from yourcontext.vault import init_vault
 
 
 def _make_claim(
@@ -94,9 +94,9 @@ def test_synthesize_dirty_git_guard_and_split_ownership_preservation(tmp_path: P
         "<!-- manual:begin -->\n"
         "My hand-written intro MUST survive byte-for-byte.\n"
         "<!-- manual:end -->\n\n"
-        "<!-- ctxvault:begin -->\n"
+        "<!-- yourcontext:begin -->\n"
         "Old generated text to replace.\n"
-        "<!-- ctxvault:end -->\n\n"
+        "<!-- yourcontext:end -->\n\n"
         "Trailing human footer MUST survive too.\n",
         encoding="utf-8",
     )
@@ -127,7 +127,7 @@ def test_synthesize_dirty_git_guard_and_split_ownership_preservation(tmp_path: P
     # Human manual file is untouched byte-for-byte
     assert manual_file.read_text(encoding="utf-8") == manual_text
 
-    # Mixed file preserved manual blocks + human export_targets + replaced ctxvault block
+    # Mixed file preserved manual blocks + human export_targets + replaced yourcontext block
     updated_pref = pref_file.read_text(encoding="utf-8")
     meta, body = parse_frontmatter_doc(updated_pref)
     assert meta["export_targets"] == ["claude"]

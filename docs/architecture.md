@@ -1,6 +1,6 @@
-# ctxvault Architecture
+# yourcontext Architecture
 
-This document explains how `ctxvault` turns a pile of AI chat exports, coding-agent
+This document explains how `yourcontext` turns a pile of AI chat exports, coding-agent
 transcripts, and loose documents into a curated, Git-backed Markdown **context vault**, and
 then compiles that vault into compact files (`CLAUDE.md`, `AGENTS.md`, `context-bundle.md`)
 that you can hand to any assistant.
@@ -8,7 +8,7 @@ that you can hand to any assistant.
 Design principles:
 
 1. **Plain files first.** Everything you read or edit is Markdown + YAML in a normal Git
-   repository. Machine state lives in `.ctxvault/` and can be rebuilt.
+   repository. Machine state lives in `.yourcontext/` and can be rebuilt.
 2. **Local only.** The only network calls go to a loopback LLM server (see
    [`SECURITY.md`](../SECURITY.md)).
 3. **Deterministic where possible, LLM where useful.** Triage, ingest, tiering, and export
@@ -34,7 +34,7 @@ my-vault/
 │   ├── documents/
 │   └── artifacts/
 ├── 20_context/              # The curated "brain": synthesized + human-edited context
-│   ├── manual/              # 100% human-owned. ctxvault never writes here.
+│   ├── manual/              # 100% human-owned. yourcontext never writes here.
 │   ├── projects/
 │   ├── topics/
 │   ├── entities/
@@ -48,13 +48,13 @@ my-vault/
 │   ├── AGENTS.md
 │   └── context-bundle.md
 ├── 90_review/               # Reports for you to read (triage, conflicts, low-confidence, ...)
-├── .ctxvault/               # Machine state. Git-ignored. Rebuildable.
+├── .yourcontext/               # Machine state. Git-ignored. Rebuildable.
 │   ├── config.toml          # LLM endpoint, budgets, triage guardrails
 │   ├── manifest.sqlite      # Stage 0/1 file manifest, hashes, ingest records
 │   ├── state.sqlite         # Stage 2/3 tiers, chunk checkpoints
 │   ├── claims.jsonl         # Append-only extracted claims (the knowledge-graph seed)
 │   └── logs/
-└── .gitignore               # Ignores .ctxvault/ and 00_raw/assets/
+└── .gitignore               # Ignores .yourcontext/ and 00_raw/assets/
 ```
 
 Because `10_archive/`, `20_context/`, and `30_exports/` are plain Markdown under Git, you
@@ -78,7 +78,7 @@ editor or note-taking app that understands `[[WikiLinks]]`.
  Stage 2  tier        ── deterministic A/B/C signal tiers ──► frontmatter + state.sqlite
       │
       ▼
- Stage 3a extract     ── local LLM, chunked, checkpointed ──► .ctxvault/claims.jsonl
+ Stage 3a extract     ── local LLM, chunked, checkpointed ──► .yourcontext/claims.jsonl
       │
       ▼
  Stage 3b synthesize  ── merge, dedupe, resolve, WikiLink ──► 20_context/ + 90_review/
@@ -150,7 +150,7 @@ sketches, and likely near-duplicates are listed in `90_review/near-duplicates.md
 - Each chunk is sent to your **loopback** OpenAI-compatible server with a strict JSON
   schema prompt. Responses are validated; invalid output gets one bounded repair retry
   and is otherwise recorded as a failed chunk (re-tried on the next run).
-- Every accepted claim is appended to **`.ctxvault/claims.jsonl`** with full provenance:
+- Every accepted claim is appended to **`.yourcontext/claims.jsonl`** with full provenance:
 
   ```json
   {"id": "...", "doc_id": "...", "chunk_idx": 0, "source_archive": "10_archive/...",
@@ -189,19 +189,19 @@ sketches, and likely near-duplicates are listed in `90_review/near-duplicates.md
   (`pipeline.export_claude_budget_bytes`, `export_agents_budget_bytes`,
   `export_bundle_budget_bytes`). Whatever doesn't fit is listed in a compact overflow
   index instead of being silently dropped.
-- Strips internal `<!-- ctxvault:begin/end -->` markers so the output is clean.
+- Strips internal `<!-- yourcontext:begin/end -->` markers so the output is clean.
 - Output: `30_exports/CLAUDE.md`, `30_exports/AGENTS.md`, `30_exports/context-bundle.md`.
 
 ---
 
 ## Split ownership: humans and the machine share `20_context/`
 
-`20_context/` is edited by both you and ctxvault. Four mechanisms keep that safe:
+`20_context/` is edited by both you and yourcontext. Four mechanisms keep that safe:
 
 ### 1. `manual/` is human-only
 
 Anything under `20_context/manual/` is never created, modified, or cleaned up by
-ctxvault. Files there are still exported when they declare `export_targets` in their
+yourcontext. Files there are still exported when they declare `export_targets` in their
 frontmatter, so this is the place for hand-written instructions you want in every
 `CLAUDE.md`:
 
@@ -233,10 +233,10 @@ export_targets: [claude, agents, bundle]
 
 My own notes above the block are preserved verbatim.
 
-<!-- ctxvault:begin -->
+<!-- yourcontext:begin -->
 - Uses SQLite for local state. [[SQLite]]
 - Prefers deterministic exports over LLM summaries.
-<!-- ctxvault:end -->
+<!-- yourcontext:end -->
 
 And notes below it are preserved too.
 ```
@@ -257,7 +257,7 @@ promoted_claims: [clm_lowconf1]          # include despite low confidence
 ```
 
 Conflict IDs and claim IDs come from `90_review/conflicts.md`, `low-confidence.md`, and
-`disposition.md`. ctxvault reads this file and **never** writes to it.
+`disposition.md`. yourcontext reads this file and **never** writes to it.
 
 ### 4. `aliases.yaml`: canonical entity names
 
@@ -269,14 +269,14 @@ entities:
 ```
 
 Aliases collapse spelling variants into one canonical entity and one `[[WikiLink]]`
-target. ctxvault proposes candidates in `90_review/alias-suggestions.md` but never edits
+target. yourcontext proposes candidates in `90_review/alias-suggestions.md` but never edits
 `aliases.yaml` itself.
 
 ---
 
 ## Knowledge-graph-ready hooks
 
-ctxvault doesn't ship a graph database, but the vault is structured so a graph or search
+yourcontext doesn't ship a graph database, but the vault is structured so a graph or search
 index can be derived from it later without re-processing your sources:
 
 | Hook | Where | Use |
@@ -284,14 +284,14 @@ index can be derived from it later without re-processing your sources:
 | Stable `id` + `created_at` / `updated_at` frontmatter | Every `10_archive/` and `20_context/` file | Node identity and temporal ordering |
 | `logical_id`, `source_hash`, `source_relpath` | `10_archive/` frontmatter | Provenance back to the original export |
 | `[[WikiLinks]]` to canonical entities | `20_context/` machine blocks | Edges; works out of the box in Markdown tools with backlink support |
-| `.ctxvault/claims.jsonl` | Append-only JSONL | Typed, sourced, dated, confidence-scored assertions with `entities`, ready to load as a property graph or embed for retrieval |
+| `.yourcontext/claims.jsonl` | Append-only JSONL | Typed, sourced, dated, confidence-scored assertions with `entities`, ready to load as a property graph or embed for retrieval |
 | `aliases.yaml` | `20_context/` | Entity resolution table |
 
 ---
 
-## Extending ctxvault
+## Extending yourcontext
 
 New sources are added by implementing the `SourceAdapter` protocol in
-`src/ctxvault/adapters/__init__.py` and registering the adapter for Stage 1. See
+`src/yourcontext/adapters/__init__.py` and registering the adapter for Stage 1. See
 [`CONTRIBUTING.md`](../CONTRIBUTING.md#adding-a-new-sourceadapter) for a step-by-step
 guide.

@@ -1,9 +1,9 @@
 from pathlib import Path
 
-from ctxvault.db import ManifestDB
-from ctxvault.reports import write_triage_reports
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
+from yourcontext.db import ManifestDB
+from yourcontext.reports import write_triage_reports
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 
 def test_triage_reports_full_vs_zero_leak_redacted(tmp_path: Path) -> None:

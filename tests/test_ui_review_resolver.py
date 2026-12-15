@@ -7,17 +7,17 @@ from pathlib import Path
 import httpx
 import yaml
 
-from ctxvault.models import Claim
-from ctxvault.review_api import (
+from yourcontext.models import Claim
+from yourcontext.review_api import (
     accept_alias,
     load_review_state,
     promote_claim,
     reject_claim,
     resolve_conflict,
 )
-from ctxvault.synthesize import run_synthesize
-from ctxvault.ui import LocalUiServer
-from ctxvault.vault import init_vault
+from yourcontext.synthesize import run_synthesize
+from yourcontext.ui import LocalUiServer
+from yourcontext.vault import init_vault
 
 
 def _make_claim(
@@ -123,7 +123,7 @@ def test_local_ui_llm_guides_and_visual_review_endpoints(tmp_path: Path) -> None
     vault = _seed_review_vault(tmp_path)
 
     with LocalUiServer(port=0) as srv:
-        headers = {"X-CtxVault-Token": srv.auth_token}
+        headers = {"X-YourContext-Token": srv.auth_token}
         with httpx.Client(base_url=srv.url, trust_env=False, timeout=10.0) as client:
             # 1. Index HTML includes Local AI setup section and Review & Resolve UI
             home = client.get("/")

@@ -8,13 +8,13 @@ from typing import Any
 
 from typer.testing import CliRunner
 
-from ctxvault.cli import app
-from ctxvault.extract import run_extract
-from ctxvault.progress import create_progress_reporter
-from ctxvault.tier import run_tier
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
 from tests.conftest import MockOpenAIServer
+from yourcontext.cli import app
+from yourcontext.extract import run_extract
+from yourcontext.progress import create_progress_reporter
+from yourcontext.tier import run_tier
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 runner = CliRunner()
 
@@ -41,7 +41,7 @@ def test_progress_reporter_callbacks_and_non_tty_safety(
     assert events[-1][1] > 0
 
     # Verify extract progress callback fires too
-    from ctxvault.ingest import run_ingest
+    from yourcontext.ingest import run_ingest
 
     run_ingest(vault)
     run_tier(vault)
@@ -73,13 +73,13 @@ def test_progress_reporter_callbacks_and_non_tty_safety(
     assert extract_events[-1][0] == extract_events[-1][1]
 
 
-def test_ctxvault_demo_runs_end_to_end_offline(tmp_path: Path) -> None:
+def test_yourcontext_demo_runs_end_to_end_offline(tmp_path: Path) -> None:
     demo_dir = tmp_path / "demo_run"
     result = runner.invoke(app, ["demo", str(demo_dir)])
     assert result.exit_code == 0, result.output
 
     vault_dir = demo_dir / "vault"
-    assert (vault_dir / ".ctxvault" / "config.toml").is_file()
+    assert (vault_dir / ".yourcontext" / "config.toml").is_file()
     assert list((vault_dir / "10_archive").rglob("*.md"))
     assert list((vault_dir / "20_context").rglob("*.md"))
     assert (vault_dir / "30_exports" / "CLAUDE.md").is_file()
@@ -88,7 +88,7 @@ def test_ctxvault_demo_runs_end_to_end_offline(tmp_path: Path) -> None:
     assert (vault_dir / "90_review" / "disposition.md").is_file()
 
 
-def test_ctxvault_status_dashboard_reports_vault_state(tmp_path: Path) -> None:
+def test_yourcontext_status_dashboard_reports_vault_state(tmp_path: Path) -> None:
     demo_dir = tmp_path / "demo_status"
     r_demo = runner.invoke(app, ["demo", str(demo_dir)])
     assert r_demo.exit_code == 0, r_demo.output
@@ -103,7 +103,7 @@ def test_ctxvault_status_dashboard_reports_vault_state(tmp_path: Path) -> None:
     assert "export" in lower
 
 
-def test_ctxvault_run_guided_pipeline_cpu_only_and_full(
+def test_yourcontext_run_guided_pipeline_cpu_only_and_full(
     tmp_path: Path,
     synthetic_corpus: Path,
     mock_openai_server: MockOpenAIServer,
@@ -115,7 +115,7 @@ def test_ctxvault_run_guided_pipeline_cpu_only_and_full(
         ["run", str(synthetic_corpus), "--vault", str(vault_cpu), "--skip-llm", "--no-git"],
     )
     assert r_cpu.exit_code == 0, r_cpu.output
-    assert (vault_cpu / ".ctxvault" / "config.toml").is_file()
+    assert (vault_cpu / ".yourcontext" / "config.toml").is_file()
     assert list((vault_cpu / "10_archive").rglob("*.md"))
 
     # 2. Full guided run with mock loopback server -> produces 30_exports/CLAUDE.md
@@ -127,7 +127,7 @@ def test_ctxvault_run_guided_pipeline_cpu_only_and_full(
                     "subject_kind": "preferences",
                     "kind": "rule",
                     "statement": "Prefer concise, verified output.",
-                    "entities": ["ctxvault"],
+                    "entities": ["yourcontext"],
                     "confidence": 0.9,
                 }
             ]

@@ -1,6 +1,6 @@
-# Contributing to ctxvault
+# Contributing to yourcontext
 
-Thanks for helping! ctxvault handles extremely private data, so contributions are held to
+Thanks for helping! yourcontext handles extremely private data, so contributions are held to
 two non-negotiable rules:
 
 1. **Never weaken the privacy guarantees** in [`SECURITY.md`](SECURITY.md) (loopback-only
@@ -16,16 +16,16 @@ Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/), and Git.
 **macOS / Linux (`bash` / `zsh`):**
 
 ```bash
-git clone https://github.com/ctxvault/ctxvault.git
-cd ctxvault
+git clone https://github.com/adbarc92/yourcontext.git
+cd yourcontext
 uv sync
 ```
 
 **Windows (`pwsh`):**
 
 ```powershell
-git clone https://github.com/ctxvault/ctxvault.git
-Set-Location ctxvault
+git clone https://github.com/adbarc92/yourcontext.git
+Set-Location yourcontext
 uv sync
 ```
 
@@ -51,16 +51,16 @@ uv run python -m mypy src tests
 
 `tests/test_public_readiness.py` also checks that the public docs (`README.md`, `LICENSE`,
 `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `pyproject.toml`) contain no
-personal paths or identifying details. Keep examples generic (`~/ctx-vault`,
-`$HOME\ctx-vault`, `~/exports`).
+personal paths or identifying details. Keep examples generic (`~/yourcontext-vault`,
+`$HOME\yourcontext-vault`, `~/exports`).
 
 ## Project layout
 
 ```text
-src/ctxvault/
+src/yourcontext/
 ├── cli.py            # Typer CLI (init, triage, doctor, ingest, tier, extract, synthesize, export, ...)
 ├── security.py       # Loopback-only URL validation + httpx client factory
-├── config.py         # .ctxvault/config.toml schema (pydantic)
+├── config.py         # .yourcontext/config.toml schema (pydantic)
 ├── triage.py         # Stage 0: hashing, bucketing, zip guards
 ├── reports.py        # Full + redacted triage reports
 ├── ingest.py         # Stage 1: adapter dispatch, logical-ID dedupe, raw assets
@@ -82,7 +82,7 @@ See [`docs/architecture.md`](docs/architecture.md) for how the stages fit togeth
 
 Adapters turn one manifest entry (a file on disk or a zip member) into zero or more
 normalized Markdown documents for `10_archive/`. The protocol is defined in
-[`src/ctxvault/adapters/__init__.py`](src/ctxvault/adapters/__init__.py):
+[`src/yourcontext/adapters/__init__.py`](src/yourcontext/adapters/__init__.py):
 
 ```python
 class SourceAdapter(Protocol):
@@ -102,7 +102,7 @@ class SourceAdapter(Protocol):
 
 ### Step 1: Create the adapter module
 
-Create `src/ctxvault/adapters/<your_source>.py`. A minimal example for a hypothetical
+Create `src/yourcontext/adapters/<your_source>.py`. A minimal example for a hypothetical
 `notes-export.json` format:
 
 ```python
@@ -116,15 +116,15 @@ from typing import BinaryIO
 
 import ijson
 
-from ctxvault.adapters import (
+from yourcontext.adapters import (
     NormalizedDoc,
     entry_display_relpath,
     entry_source_hash,
     make_doc_id,
     normalize_timestamp,
 )
-from ctxvault.config import PipelineConfig
-from ctxvault.db import ManifestEntry
+from yourcontext.config import PipelineConfig
+from yourcontext.db import ManifestEntry
 
 
 class NotesExportAdapter:
@@ -180,18 +180,18 @@ Guidelines:
 
 ### Step 2: Register it for Stage 1
 
-Add an instance to `DEFAULT_ADAPTERS` in `src/ctxvault/ingest.py`. Order matters: the
+Add an instance to `DEFAULT_ADAPTERS` in `src/yourcontext/ingest.py`. Order matters: the
 **first** adapter whose `can_handle()` returns `True` wins, so place specific adapters
 before the generic `DocumentArtifactAdapter`.
 
 If your format can't be recognized by the existing Stage 0 buckets in
-`src/ctxvault/triage.py` (`AdapterBucket` in `src/ctxvault/db.py`), add a bucket and a
+`src/yourcontext/triage.py` (`AdapterBucket` in `src/yourcontext/db.py`), add a bucket and a
 classification rule there too, and update the redacted report allow-lists in
 `reports.py` if needed.
 
 ### Step 3: Pick a `source_type` and tier
 
-Stage 2 assigns signal tiers from `source_type` (`src/ctxvault/tier.py`):
+Stage 2 assigns signal tiers from `source_type` (`src/yourcontext/tier.py`):
 
 - Tier A types: curated memories / rules (e.g. `anthropic_memory`, `claude_code_rules`).
 - Tier B types: conversations and documents (e.g. `anthropic_chat`, `document`).
@@ -223,13 +223,13 @@ or source type in `docs/architecture.md`.
 
 - [ ] `pytest`, `ruff check .`, and `mypy src tests` all pass locally
 - [ ] New behaviour has synthetic-only tests
-- [ ] No new network calls outside `ctxvault.security.create_local_http_client`
+- [ ] No new network calls outside `yourcontext.security.create_local_http_client`
 - [ ] No writes outside the vault directory; source inputs stay read-only
 - [ ] Docs updated (`README.md`, `docs/architecture.md`, `SECURITY.md` if the threat model changed)
 - [ ] No personal paths, usernames, machine details, or real data anywhere in the diff
 
 ## Reporting bugs
 
-Open an issue with your OS, Python version, ctxvault version, the command you ran, and,
+Open an issue with your OS, Python version, yourcontext version, the command you ran, and,
 if relevant, the **redacted** `90_review/triage-stats-safe.md`. Please do not attach
 `triage-report.md` or any vault content. Security issues: see [`SECURITY.md`](SECURITY.md).

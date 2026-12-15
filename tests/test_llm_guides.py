@@ -6,14 +6,14 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from ctxvault.cli import app
-from ctxvault.llm_guides import (
+from yourcontext.cli import app
+from yourcontext.llm_guides import (
     LLM_SETUP_GUIDES,
     MODEL_RECOMMENDATIONS,
     get_llm_setup_guide,
     render_llm_setup_markdown,
 )
-from ctxvault.wizard import run_wizard
+from yourcontext.wizard import run_wizard
 
 runner = CliRunner()
 
@@ -27,7 +27,7 @@ def test_llm_setup_guides_cli_and_markdown_doc() -> None:
     md = render_llm_setup_markdown()
     assert "LM Studio" in md and "Ollama" in md and "127.0.0.1" in md
 
-    # CLI: `ctxvault guides llm`, `ctxvault guides lmstudio`, `ctxvault guides ollama`
+    # CLI: `yourcontext guides llm`, `yourcontext guides lmstudio`, `yourcontext guides ollama`
     r_llm = runner.invoke(app, ["guides", "llm"])
     assert r_llm.exit_code == 0, r_llm.output
     assert "LM Studio" in r_llm.output

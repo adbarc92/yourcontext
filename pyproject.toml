@@ -3,13 +3,13 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "ctxvault"
+name = "yourcontext"
 version = "0.1.0"
-description = "Turn messy Claude, Claude Code, and ChatGPT exports into a private, local, Git-backed Markdown context vault and compiled CLAUDE.md / AGENTS.md"
+description = "Turn messy Claude, Claude Code, ChatGPT, and Google Gemini exports into a private, local, Git-backed Markdown context vault and compiled CLAUDE.md / AGENTS.md"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
-authors = [{ name = "ctxvault contributors" }]
+authors = [{ name = "yourcontext contributors" }]
 keywords = [
     "llm",
     "context",
@@ -52,14 +52,14 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ctxvault/ctxvault"
-Repository = "https://github.com/ctxvault/ctxvault"
-Issues = "https://github.com/ctxvault/ctxvault/issues"
-Documentation = "https://github.com/ctxvault/ctxvault/blob/main/docs/architecture.md"
-Security = "https://github.com/ctxvault/ctxvault/blob/main/SECURITY.md"
+Homepage = "https://github.com/adbarc92/yourcontext"
+Repository = "https://github.com/adbarc92/yourcontext"
+Issues = "https://github.com/adbarc92/yourcontext/issues"
+Documentation = "https://github.com/adbarc92/yourcontext/blob/main/docs/architecture.md"
+Security = "https://github.com/adbarc92/yourcontext/blob/main/SECURITY.md"
 
 [project.scripts]
-ctxvault = "ctxvault.cli:app"
+yourcontext = "yourcontext.cli:app"
 
 [dependency-groups]
 dev = [
@@ -70,7 +70,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/ctxvault"]
+packages = ["src/yourcontext"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

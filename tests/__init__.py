@@ -1,1 +1,1 @@
-"""Synthetic test suite for ctxvault."""
+"""Synthetic test suite for yourcontext."""

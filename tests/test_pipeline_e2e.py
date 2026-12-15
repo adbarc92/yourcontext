@@ -8,8 +8,8 @@ from typing import Any
 
 from typer.testing import CliRunner
 
-from ctxvault.cli import app
 from tests.conftest import MockOpenAIServer
+from yourcontext.cli import app
 
 runner = CliRunner()
 
@@ -72,7 +72,7 @@ def test_full_cli_pipeline_end_to_end_synthetic(
         ],
     )
     assert r_extract.exit_code == 0, r_extract.output
-    assert (vault / ".ctxvault" / "claims.jsonl").is_file()
+    assert (vault / ".yourcontext" / "claims.jsonl").is_file()
 
     # 6. synthesize (--no-llm deterministic mode via CLI)
     r_synth = runner.invoke(app, ["synthesize", "--vault", str(vault), "--no-llm"])
@@ -95,7 +95,7 @@ def test_cli_handles_malformed_config_and_loopback_errors_cleanly(tmp_path: Path
     vault = tmp_path / "broken_vault"
     r_init = runner.invoke(app, ["init", str(vault), "--no-git"])
     assert r_init.exit_code == 0
-    (vault / ".ctxvault" / "config.toml").write_text("not = [valid toml", encoding="utf-8")
+    (vault / ".yourcontext" / "config.toml").write_text("not = [valid toml", encoding="utf-8")
 
     r_ingest = runner.invoke(app, ["ingest", "--vault", str(vault)])
     assert r_ingest.exit_code == 1

@@ -1,13 +1,13 @@
 # Security & Privacy Policy
 
-`ctxvault` processes some of the most sensitive data you own: years of AI chat history,
+`yourcontext` processes some of the most sensitive data you own: years of AI chat history,
 coding-agent transcripts, memories, and personal documents. This document describes the
 threat model the tool is designed around, the guarantees it enforces in code, and what
 remains **your** responsibility.
 
 ## Threat model at a glance
 
-| Concern | What ctxvault does |
+| Concern | What yourcontext does |
 | --- | --- |
 | Data leaving your machine over the network | Every HTTP call is hard-locked to loopback (`127.0.0.1`, `localhost`, `::1`) |
 | Accidental use of cloud API keys / proxies | Environment variables and proxy settings are never inherited (`trust_env=False`) |
@@ -18,37 +18,37 @@ remains **your** responsibility.
 
 ## 1. Loopback-only HTTP enforcement
 
-The only network traffic ctxvault ever produces is to a **local** OpenAI-compatible LLM
+The only network traffic yourcontext ever produces is to a **local** OpenAI-compatible LLM
 server (LM Studio, Ollama, `llama-server`, etc.) during `doctor`, `extract`, and the
 optional LLM-assisted mode of `synthesize`.
 
-This is enforced in `src/ctxvault/security.py`:
+This is enforced in `src/yourcontext/security.py`:
 
 - **Host allow-list.** Every endpoint URL is parsed and rejected unless its host is exactly
   `127.0.0.1`, `localhost`, or `::1`. Any other host — including LAN addresses — raises a
   `LoopbackError` and the command exits with code `2`.
 - **No credentials, query strings, or fragments** are permitted in the endpoint URL, and only
   the `http` / `https` schemes are accepted.
-- **Validated twice.** The URL is checked when `.ctxvault/config.toml` is loaded *and* again
+- **Validated twice.** The URL is checked when `.yourcontext/config.toml` is loaded *and* again
   when the HTTP client is created, so a hand-edited config or a `--base-url` flag cannot
   bypass the guard.
 - **No environment inheritance.** The HTTP client is constructed as
-  `httpx.Client(base_url=..., trust_env=False)`. As a result ctxvault **ignores**:
+  `httpx.Client(base_url=..., trust_env=False)`. As a result yourcontext **ignores**:
   - `OPENAI_API_KEY`, `OPENAI_BASE_URL`
   - `ANTHROPIC_API_KEY`
   - `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`
   - `.netrc` files and system CA / proxy overrides picked up via environment variables
 
-  Having a cloud API key in your shell cannot cause ctxvault to send your data to a cloud
+  Having a cloud API key in your shell cannot cause yourcontext to send your data to a cloud
   provider, and a configured proxy cannot silently relay loopback traffic elsewhere.
 
-> **Note:** "loopback" guarantees the *ctxvault process* only talks to your own machine. It is
+> **Note:** "loopback" guarantees the *yourcontext process* only talks to your own machine. It is
 > your responsibility to make sure the local model server you run is itself local (for
 > example, not a port-forward or tunnel to a remote GPU box).
 
 ## 2. Read-only handling of source inputs
 
-`ctxvault triage` and `ctxvault ingest` treat everything you point them at as **read-only**:
+`yourcontext triage` and `yourcontext ingest` treat everything you point them at as **read-only**:
 
 - Source files and export archives are opened for reading only; nothing is renamed, moved,
   rewritten, or deleted.
@@ -71,7 +71,7 @@ This is enforced in `src/ctxvault/security.py`:
 | **Member count** | Archives with more than `triage.max_zip_members` (default 50,000) entries are skipped. |
 | **Nested / non-zip archives** | Reported for manual handling, never auto-extracted. |
 
-All thresholds live in `.ctxvault/config.toml` under `[triage]`.
+All thresholds live in `.yourcontext/config.toml` under `[triage]`.
 
 ## 3. Share-safe reports vs. local-only reports
 
@@ -84,11 +84,11 @@ Stage 0 triage writes two reports to `90_review/`:
 
 When filing an issue, attach `triage-stats-safe.md` (and review it first). Never attach
 `triage-report.md`, anything from `10_archive/`, `20_context/`, `30_exports/`, or the
-`.ctxvault/` directory.
+`.yourcontext/` directory.
 
 ## 4. Where to keep your vault
 
-ctxvault guarantees what *it* does on the network. It cannot stop *other* software from
+yourcontext guarantees what *it* does on the network. It cannot stop *other* software from
 reading the files it writes. We strongly recommend:
 
 - **Keep your private vault outside cloud-synced folders** (OneDrive, iCloud Drive, Dropbox,
@@ -98,13 +98,13 @@ reading the files it writes. We strongly recommend:
   cloud-backed assistant, because that assistant may read and upload its contents.
 - **Do not push the vault to a public Git remote.** The vault is a Git repository for local
   history and diffs. If you add a remote, make it private and self-controlled.
-- `.ctxvault/` (SQLite manifests, `claims.jsonl`, logs) and `00_raw/assets/` are
+- `.yourcontext/` (SQLite manifests, `claims.jsonl`, logs) and `00_raw/assets/` are
   `.gitignore`d by default. Keep it that way.
 - Consider full-disk encryption on the machine that hosts your vault.
 
 ## 5. Backups & disclaimer
 
-ctxvault is a local tool provided under the MIT License **without warranty of any kind**.
+yourcontext is a local tool provided under the MIT License **without warranty of any kind**.
 Although source inputs are handled read-only, you are responsible for your own data:
 
 - Keep an independent backup of your original exports before you run any tool on them.
@@ -116,7 +116,7 @@ Although source inputs are handled read-only, you are responsible for your own d
 
 ## Reporting a vulnerability
 
-If you find a way to make ctxvault send data off-host, modify a source input, escape the
+If you find a way to make yourcontext send data off-host, modify a source input, escape the
 vault directory, or bypass an archive guard, please report it privately:
 
 1. Use GitHub's **"Report a vulnerability"** (private security advisory) on this repository.

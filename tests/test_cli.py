@@ -2,8 +2,8 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from ctxvault.cli import app
 from tests.conftest import MockOpenAIServer
+from yourcontext.cli import app
 
 runner = CliRunner()
 
@@ -17,7 +17,7 @@ def test_cli_init_triage_and_doctor_end_to_end(
 
     init_res = runner.invoke(app, ["init", str(vault), "--no-git", "--raw-mode", "hardlink"])
     assert init_res.exit_code == 0, init_res.output
-    assert (vault / ".ctxvault" / "config.toml").is_file()
+    assert (vault / ".yourcontext" / "config.toml").is_file()
 
     triage_res = runner.invoke(app, ["triage", str(synthetic_corpus), "--vault", str(vault)])
     assert triage_res.exit_code == 0, triage_res.output

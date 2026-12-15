@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from ctxvault.config import TriageConfig
-from ctxvault.db import ManifestDB
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
+from yourcontext.config import TriageConfig
+from yourcontext.db import ManifestDB
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 
 def _snapshot_tree(root: Path) -> dict[str, str]:

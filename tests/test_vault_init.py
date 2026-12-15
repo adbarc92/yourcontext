@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from ctxvault.config import load_config
-from ctxvault.vault import init_vault
+from yourcontext.config import load_config
+from yourcontext.vault import init_vault
 
 
 def test_init_vault_creates_expected_layout_and_git(tmp_path: Path) -> None:
@@ -30,7 +30,7 @@ def test_init_vault_creates_expected_layout_and_git(tmp_path: Path) -> None:
     assert load_config(paths.config_path).raw_mode == "hardlink"
 
     gitignore = (vault / ".gitignore").read_text(encoding="utf-8")
-    assert ".ctxvault/" in gitignore
+    assert ".yourcontext/" in gitignore
     assert "00_raw/assets/" in gitignore
 
 

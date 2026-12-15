@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ctxvault.config import PipelineConfig, VaultConfig, save_config
-from ctxvault.export import run_export
-from ctxvault.models import ContextFrontmatter, render_frontmatter_doc
-from ctxvault.vault import init_vault
+from yourcontext.config import PipelineConfig, VaultConfig, save_config
+from yourcontext.export import run_export
+from yourcontext.models import ContextFrontmatter, render_frontmatter_doc
+from yourcontext.vault import init_vault
 
 
 def _write_ctx_file(

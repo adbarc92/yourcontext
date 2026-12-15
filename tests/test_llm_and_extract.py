@@ -9,19 +9,19 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from ctxvault.config import LlmConfig
-from ctxvault.db import ArchiveDocRow, ManifestDB, StateDB
-from ctxvault.extract import EXTRACT_PROMPT_VERSION, run_extract
-from ctxvault.llm import LocalLlmClient, chunk_text
-from ctxvault.models import (
+from tests.conftest import MockOpenAIServer
+from yourcontext.config import LlmConfig
+from yourcontext.db import ArchiveDocRow, ManifestDB, StateDB
+from yourcontext.extract import EXTRACT_PROMPT_VERSION, run_extract
+from yourcontext.llm import LocalLlmClient, chunk_text
+from yourcontext.models import (
     ArchiveFrontmatter,
     Claim,
     estimate_tokens_text,
     render_frontmatter_doc,
 )
-from ctxvault.security import LoopbackError
-from ctxvault.vault import init_vault
-from tests.conftest import MockOpenAIServer
+from yourcontext.security import LoopbackError
+from yourcontext.vault import init_vault
 
 
 class _MiniSchema(BaseModel):

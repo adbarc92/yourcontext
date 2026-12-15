@@ -7,12 +7,12 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from ctxvault.db import ManifestDB
-from ctxvault.ingest import run_ingest
-from ctxvault.models import parse_frontmatter_doc
-from ctxvault.tier import run_tier
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
+from yourcontext.db import ManifestDB
+from yourcontext.ingest import run_ingest
+from yourcontext.models import parse_frontmatter_doc
+from yourcontext.tier import run_tier
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 
 def _build_chatgpt_conversation(

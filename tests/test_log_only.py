@@ -8,8 +8,8 @@ from typing import Any
 
 from typer.testing import CliRunner
 
-from ctxvault.cli import app
 from tests.conftest import MockOpenAIServer
+from yourcontext.cli import app
 
 runner = CliRunner()
 
@@ -123,8 +123,8 @@ def test_log_only_hides_canary_paths_filenames_and_chat_content_across_pipeline(
     assert stat_data["ok"] is True
     assert stat_data["archive_docs"] == 2
 
-    # 9. Verify detailed logs WERE written inside <vault>/.ctxvault/logs/
-    log_files = list((vault / ".ctxvault" / "logs").glob("*.log"))
+    # 9. Verify detailed logs WERE written inside <vault>/.yourcontext/logs/
+    log_files = list((vault / ".yourcontext" / "logs").glob("*.log"))
     assert len(log_files) >= 6
 
     # 10. Error path under --log-only MUST NOT leak path or private text in exception message
@@ -136,7 +136,7 @@ def test_log_only_hides_canary_paths_filenames_and_chat_content_across_pipeline(
     assert err_data["ok"] is False
     assert err_data["error_type"] == "FileNotFoundError"
 
-    # 11. End-to-end `ctxvault run --log-only --skip-llm` on a fresh vault
+    # 11. End-to-end `yourcontext run --log-only --skip-llm` on a fresh vault
     vault_run = tmp_path / "SECRET_RUN_VAULT"
     r_run = runner.invoke(
         app,
@@ -155,4 +155,4 @@ def test_log_only_hides_canary_paths_filenames_and_chat_content_across_pipeline(
     run_data = _assert_zero_leaks(r_run.output)
     assert run_data["ok"] is True
     assert run_data["docs_written"] == 2
-    assert list((vault_run / ".ctxvault" / "logs").glob("run-*.log"))
+    assert list((vault_run / ".yourcontext" / "logs").glob("run-*.log"))

@@ -1,4 +1,4 @@
-"""Shared synthetic fixtures for ctxvault tests (zero real user data)."""
+"""Shared synthetic fixtures for yourcontext tests (zero real user data)."""
 
 from __future__ import annotations
 

@@ -7,10 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from ctxvault.config import PipelineConfig, VaultConfig, load_config, save_config
-from ctxvault.db import ArchiveDocRow, ManifestDB, StateDB
-from ctxvault.doctor import run_doctor
-from ctxvault.models import (
+from tests.conftest import MockOpenAIServer
+from yourcontext.config import PipelineConfig, VaultConfig, load_config, save_config
+from yourcontext.db import ArchiveDocRow, ManifestDB, StateDB
+from yourcontext.doctor import run_doctor
+from yourcontext.models import (
     ArchiveFrontmatter,
     Claim,
     ContextFrontmatter,
@@ -20,9 +21,8 @@ from ctxvault.models import (
     render_frontmatter_doc,
     slugify,
 )
-from ctxvault.triage import run_triage
-from ctxvault.vault import init_vault
-from tests.conftest import MockOpenAIServer
+from yourcontext.triage import run_triage
+from yourcontext.vault import init_vault
 
 
 def test_triage_direct_claude_root_case_insensitive_claude_md_and_empty_zip(
