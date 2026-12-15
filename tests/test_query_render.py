@@ -513,6 +513,9 @@ def test_sanitize_text_vault_tilde_wsl_spaced_windows_paths_and_idempotency() ->
             'Quoted win: "C:\\Users\\alice\\OneDrive - Personal\\Proj\\plan.md" and '
             "'C:\\Program Files (x86)\\My App\\config.toml'.",
             "Unquoted spaced win: C:\\Users\\alice\\OneDrive - Personal\\Proj\\plan.md.",
+            "Mid-sentence spaced win: Check "
+            "C:\\Users\\alice\\OneDrive - Personal\\Proj\\plan.md and "
+            "C:\\Program Files (x86)\\My App\\config.toml for details.",
             "Unquoted forward win: D:/My Vault/OneDrive - Personal/notes.md.",
             "Normal prose after path: See C:\\Users\\alice\\plan.md and then write summary.md.",
             "Prose words: Look in 10_archive and .yourcontext later; ~50 items; drive C: is fine.",
@@ -537,16 +540,22 @@ def test_sanitize_text_vault_tilde_wsl_spaced_windows_paths_and_idempotency() ->
         "OneDrive",
         "Personal\\Proj\\plan.md",
         "Program Files (x86)",
+        "My App",
+        "config.toml",
         "My Vault",
         "C:\\Users\\alice\\plan.md",
         "token=secret123",
     ):
         assert leaked not in scrubbed
 
+    assert (
+        "Mid-sentence spaced win: Check [REDACTED_PATH] and [REDACTED_PATH] for details."
+        in scrubbed
+    )
     assert "and then write summary.md." in scrubbed
     assert "Look in 10_archive and .yourcontext later; ~50 items; drive C: is fine." in scrubbed
     assert "https://example.com/cb?[REDACTED_QUERY]" in scrubbed
-    assert counts.paths == 16
+    assert counts.paths == 18
     assert counts.url_queries == 1
 
     # M2 idempotency: second pass over already-scrubbed text must emit zero new redactions.

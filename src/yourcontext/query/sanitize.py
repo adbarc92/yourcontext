@@ -51,7 +51,7 @@ _WIN_SEG_WORD = (
     r"""|[^\s"'`<>|/\\:;?,*\[\]()]"""
     r"""|\([^\s"'`<>|/\\:;?,*\[\]()]*\))+"""
 )
-_WIN_DIR_WORD = rf"(?!\S*\.[A-Za-z][A-Za-z0-9]{{0,7}}[.,;:!?]?(?=[ \t])){_WIN_SEG_WORD}"
+_WIN_DIR_WORD = rf"(?![^\s/\\]*\.[A-Za-z][A-Za-z0-9]{{0,7}}[.,;:!?]?(?=[ \t])){_WIN_SEG_WORD}"
 _WIN_SPACED_DIR = rf"{_WIN_DIR_WORD}(?:[ \t]+{_WIN_DIR_WORD}){{1,6}}"
 _WIN_ANY_DIR = rf"{_WIN_DIR_WORD}(?:[ \t]+{_WIN_DIR_WORD}){{0,6}}"
 _WIN_FILE_WITH_EXT = (
