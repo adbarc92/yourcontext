@@ -208,6 +208,7 @@ Prefer full control? Every stage is its own command and can be re-run independen
 | `yourcontext extract --vault <vault> [--tiers A,B] [--limit N]` | 3a | Resumable claim extraction into `.yourcontext/claims.jsonl` | Yes |
 | `yourcontext synthesize --vault <vault> [--no-llm]` | 3b | Merge claims into `20_context/` + review queues in `90_review/` | Optional |
 | `yourcontext export --vault <vault> [--format all]` | 4 | Budgeted `CLAUDE.md` / `AGENTS.md` / `context-bundle.md` | No |
+| `yourcontext query --vault <vault> --terms <a,b>` (or `--spec <file.yaml>`) | — | Read-only surgical topic search; writes a private brief and a redacted share-safe brief to `90_review/extracts/<slug>/` ([details](#-surgical-topic-queries-yourcontext-query)) | Optional (`--local-llm`) |
 | `yourcontext run <paths...> --vault <vault>` | 0–4 | Guided end-to-end pipeline | Yes |
 | `yourcontext status --vault <vault>` | — | Dashboard of vault and pipeline state | No |
 | `yourcontext demo` | 0–4 | Full pipeline on synthetic sample data | No |
@@ -247,6 +248,89 @@ yourcontext export --vault $Vault --format all
 - Record your decisions in `20_context/resolutions.yaml` and `20_context/aliases.yaml`.
 - Write anything you always want included in `20_context/manual/`.
 - Commit, then re-run `yourcontext synthesize` and `yourcontext export`. Your edits are never overwritten.
+
+---
+
+## 🔎 Surgical topic queries: `yourcontext query`
+
+Sometimes you don't want your whole context, just everything you ever said about **one
+topic** (say, a side project you brainstormed across dozens of chats). `yourcontext query`
+searches your vault **read-only** and writes a focused brief you can paste into any
+assistant, including a cloud one, without handing it your vault layout, file names, or raw
+chats.
+
+It scans `10_archive/`, `20_context/`, and `.yourcontext/claims.jsonl` (optionally
+`30_exports/`), ranks matching chat turns and sections deterministically (BM25 plus
+title/table/list/heading bonuses and signal-tier weights), collapses near-duplicates, and
+writes three files to `90_review/extracts/<slug>/`:
+
+| File | Who it's for | What's in it |
+| --- | --- | --- |
+| `<slug>.private.md` | **You only. Never share.** | Titles, vault-relative paths, full timestamps, scores, and unredacted excerpts |
+| `<slug>.share-safe.md` | Safe to paste into other tools | Opaque `[DOC-###]` / `[CLAIM-###]` handles, a source label, a coarsened date, and redacted excerpts, capped at 48 KB by default |
+| `<slug>.manifest.json` | Scripts and audits | Counts, handles, scores, matched terms, and redaction totals; no paths, titles, or document IDs |
+
+No LLM is needed. Add `--local-llm` to have your **loopback** model write a synthesis (for
+example a comparison table citing `[DOC-###]` handles) on top of the excerpts.
+
+**macOS / Linux (`bash` / `zsh`):**
+
+```bash
+yourcontext query --vault ~/yourcontext-vault --terms "garden planner,seed tracker" \
+  --boost "brainstorm*,decision" --penalize traceback --since 2025-01-01
+yourcontext query --init-spec > garden.yaml          # starter spec with every knob
+yourcontext query --vault ~/yourcontext-vault --spec garden.yaml --local-llm
+```
+
+**Windows (`pwsh`):**
+
+```powershell
+$Vault = "$HOME\yourcontext-vault"
+yourcontext query --vault $Vault --terms "garden planner,seed tracker" `
+  --boost "brainstorm*,decision" --penalize traceback --since 2025-01-01
+yourcontext query --init-spec > garden.yaml
+yourcontext query --vault $Vault --spec garden.yaml --local-llm
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--vault <vault>` | required | Vault to search (required unless `--init-spec`) |
+| `--terms <a,b>` | — | Comma-separated anchor terms. A document must hit at least one. Required unless `--spec` is given. `word*` matches a prefix |
+| `--spec <file.yaml>` | — | Full YAML QuerySpec (scope, matching, scoring, extraction, privacy, synthesis) |
+| `--boost <a,b>` | none | Comma-separated booster terms that raise the score |
+| `--penalize <a,b>` | none | Comma-separated penalty terms that lower the score (for example `traceback`) |
+| `--sources <a,b>` | all | Limit to these `10_archive/` subfolders (for example `anthropic-chats,documents`) |
+| `--tiers <A,B,C>` | `A,B` | Signal tiers to include from `10_archive/` |
+| `--since <YYYY-MM-DD>` / `--until <YYYY-MM-DD>` | none | Date bounds |
+| `--slug <name>` | from terms/spec | Output name (`^[a-z0-9][a-z0-9_-]{0,63}$`) |
+| `--out <dir>` | `90_review/extracts/<slug>/` | Custom output folder. Refused if it is inside `00_raw/`, `10_archive/`, `20_context/`, `30_exports/`, or `.yourcontext/` |
+| `--local-llm` | off | Synthesize over the top redacted excerpts with your loopback model |
+| `--base-url <url>` / `--model <id>` | vault config | Override the LLM endpoint and model. Non-loopback URLs are rejected with exit code 2 |
+| `--allow-llm-fallback` | off | If the local LLM fails, still write the deterministic brief instead of erroring |
+| `--init-spec` | — | Print a starter QuerySpec YAML to stdout and exit |
+| `--log-only` | off | Send all detail to `.yourcontext/logs/` and print only one JSON line of aggregate counts |
+
+With `--spec`, any of `--terms`, `--boost`, `--penalize`, `--sources`, `--tiers`, `--since`,
+`--until`, or `--slug` overrides the matching value in the file.
+
+**What the share-safe brief guarantees** (with the default `privacy` settings):
+
+- Excerpts are redacted before they are written and before anything is sent to your
+  local LLM: file paths become `[REDACTED_PATH]`, emails `[REDACTED_EMAIL]`, phone numbers
+  `[REDACTED_PHONE]`, API keys/tokens/JWTs `[REDACTED_SECRET]`, URL query strings
+  `?[REDACTED_QUERY]`, your OS username `[USER]`, and any `privacy.extra_redact_terms`
+  `[REDACTED_TERM]`.
+- Documents appear only as `[DOC-###]` handles with a source label and a month-level date
+  (`privacy.keep_dates_grain`: `day` | `month` | `none`); never titles, file names, or paths.
+- The LLM synthesis is re-redacted and gets at most 35% of the byte budget
+  (`privacy.max_share_safe_bytes`, default 49152). Documents that don't fit are counted,
+  not silently dropped.
+- Your vault is never modified, and the LLM call is loopback-only like every other stage.
+
+> ⚠️ Redaction is pattern-based. Absolute POSIX paths outside `/Users/`, `/home/`, and
+> `/mnt/<drive>/` (for example `/tmp/...` or `/Volumes/...`), names, and other free-text
+> details are **not** detected automatically. Add them to `privacy.extra_redact_terms` and
+> skim the share-safe file before you paste it anywhere.
 
 ---
 
@@ -331,6 +415,9 @@ but your server shouldn't be reachable from your network either.
   zip-bomb guards protect against hostile archives.
 - **Share-safe reporting.** `90_review/triage-stats-safe.md` contains only redacted
   aggregate stats (no paths or filenames). `triage-report.md` is for your eyes only.
+- **Share-safe topic briefs.** `yourcontext query` writes a redacted `.share-safe.md` that
+  uses opaque `[DOC-###]` handles instead of titles or paths, next to a `.private.md` that
+  stays on your machine. See [Surgical topic queries](#-surgical-topic-queries-yourcontext-query).
 - **No telemetry.** yourcontext never phones home.
 
 Full threat model: [SECURITY.md](SECURITY.md) · How it works: [docs/architecture.md](docs/architecture.md)

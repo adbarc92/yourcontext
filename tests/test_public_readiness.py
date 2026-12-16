@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import tomllib
 from pathlib import Path
+
+import typer
+import typer.core
+import typer.main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -84,3 +89,215 @@ def test_readme_covers_demo_guided_run_chatgpt_cross_platform_and_models() -> No
     assert "llama-server" in lower
     assert "macos" in lower or "linux" in lower
     assert "vram" in lower
+
+
+# ---------------------------------------------------------------------------
+# `yourcontext query` surface: docs, source, fixtures, and share-safe outputs
+# ---------------------------------------------------------------------------
+
+# Identity markers that must never appear anywhere in source or tests. Generic drive
+# prefixes (`c:\users`, `e:\`) are excluded here only because the query redaction tests
+# legitimately use synthetic Windows paths as canaries; docs and src still forbid them.
+IDENTITY_MARKERS: tuple[str, ...] = tuple(
+    m for m in FORBIDDEN_PERSONAL_MARKERS if m not in ("c:\\users", "e:\\")
+)
+
+_QUERY_ANCHOR = "zephyrquill"
+_QUERY_TITLE_CANARY = "QUERY_TITLE_CANARY_DO_NOT_SHARE"
+_QUERY_FILENAME = "query_filename_canary.md"
+_QUERY_DOC_ID = "doc_query_id_canary"
+
+
+def _query_cli_long_flags() -> list[str]:
+    from yourcontext.cli import app
+
+    group = typer.main.get_command(app)
+    assert isinstance(group, typer.core.TyperGroup)
+    command = group.commands["query"]
+    return [
+        opt
+        for param in command.params
+        if param.param_type_name == "option"
+        for opt in param.opts
+        if opt.startswith("--")
+    ]
+
+
+def test_query_docs_cover_every_shipped_flag_and_share_safe_guarantees() -> None:
+    flags = _query_cli_long_flags()
+    assert "--vault" in flags
+    assert "--terms" in flags
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    arch = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+
+    assert "| `yourcontext query" in readme, "query missing from the stage-by-stage CLI table"
+    for doc_name, text in (("README.md", readme), ("docs/architecture.md", arch)):
+        assert "yourcontext query" in text, f"`yourcontext query` undocumented in {doc_name}"
+        for flag in flags:
+            assert f"`{flag}" in text or f" {flag}" in text, (
+                f"Shipped `query` flag {flag} is undocumented in {doc_name}"
+            )
+        for term in (
+            ".private.md",
+            ".share-safe.md",
+            ".manifest.json",
+            "90_review/extracts/",
+            "[REDACTED_PATH]",
+            "[DOC-###]",
+            "loopback",
+        ):
+            assert term in text, f"{term!r} missing from `query` docs in {doc_name}"
+
+
+def test_query_source_and_tests_contain_zero_personal_references() -> None:
+    src_files = sorted(
+        p
+        for p in (REPO_ROOT / "src").rglob("*")
+        if p.is_file() and p.suffix in {".py", ".html", ".md", ".toml", ".yaml"}
+    )
+    assert any(p.parent.name == "query" for p in src_files)
+    for path in src_files:
+        content_lower = path.read_text(encoding="utf-8").lower()
+        for marker in FORBIDDEN_PERSONAL_MARKERS:
+            assert marker not in content_lower, (
+                f"Personal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
+            )
+
+    this_file = Path(__file__).resolve()
+    test_files = sorted(p for p in (REPO_ROOT / "tests").rglob("*.py") if p != this_file)
+    assert any(p.name.startswith("test_query_") for p in test_files)
+    for path in test_files:
+        content_lower = path.read_text(encoding="utf-8").lower()
+        for marker in IDENTITY_MARKERS:
+            assert marker not in content_lower, (
+                f"Personal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
+            )
+
+
+def _seed_synthetic_query_vault(vault: Path) -> None:
+    from yourcontext.models import render_frontmatter_doc
+    from yourcontext.vault import init_vault
+
+    init_vault(vault, use_git=False)
+    doc_path = vault / "10_archive" / "anthropic-chats" / _QUERY_FILENAME
+    doc_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "id": _QUERY_DOC_ID,
+        "logical_id": None,
+        "source_type": "anthropic_chat",
+        "source_hash": f"sha256:{_QUERY_DOC_ID}",
+        "source_relpath": _QUERY_FILENAME,
+        "created_at": "2026-04-12T11:55:00Z",
+        "updated_at": "2026-04-12T12:00:00Z",
+        "title": _QUERY_TITLE_CANARY,
+        "signal_tier": "A",
+        "token_estimate": 80,
+    }
+    body = (
+        "## Human (2026-04-12T11:55:00Z)\n\n"
+        "What did we decide about pricing?\n\n"
+        "## Assistant (2026-04-12T12:00:00Z)\n\n"
+        f"The {_QUERY_ANCHOR} decisions:\n\n"
+        f"- {_QUERY_ANCHOR} pricing stays flat; email fixture.owner@example.com.\n"
+        f"- {_QUERY_ANCHOR} notes live in C:\\Users\\fixture-user\\Documents\\plan.md "
+        "and /home/fixture-user/notes.md.\n"
+        f"- {_QUERY_ANCHOR} callback https://example.com/cb?token=abc123def456 "
+        "uses key sk-fixture0123456789abcdef.\n\n"
+        f"| Plan | {_QUERY_ANCHOR} cost |\n"
+        "| --- | --- |\n"
+        "| Basic | $5 |\n"
+    )
+    doc_path.write_text(render_frontmatter_doc(meta, body), encoding="utf-8")
+
+    # Unrelated filler docs give BM25 a realistic corpus so the anchor term is selective.
+    filler_topics = ("sourdough starter", "tomato soil", "maple joinery", "bike gears")
+    for idx, topic in enumerate(filler_topics):
+        filler = vault / "10_archive" / "documents" / f"filler_{idx}.md"
+        filler.parent.mkdir(parents=True, exist_ok=True)
+        filler_meta = {**meta, "id": f"doc_filler_{idx}", "title": f"Filler {idx}"}
+        filler.write_text(
+            render_frontmatter_doc(filler_meta, f"# Filler {idx}\n\nNotes about {topic}.\n"),
+            encoding="utf-8",
+        )
+
+
+def _tree_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_query_share_safe_outputs_leak_no_vault_structure_or_pii(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from yourcontext.cli import app
+
+    vault = tmp_path / "vault"
+    _seed_synthetic_query_vault(vault)
+    archive_before = _tree_bytes(vault / "10_archive")
+    runner = CliRunner()
+
+    res = runner.invoke(
+        app, ["query", "--vault", str(vault), "--terms", _QUERY_ANCHOR, "--slug", "oracle"]
+    )
+    assert res.exit_code == 0, res.output
+
+    out_dir = vault / "90_review" / "extracts" / "oracle"
+    assert (out_dir / "oracle.private.md").is_file()
+    share_safe = (out_dir / "oracle.share-safe.md").read_text(encoding="utf-8")
+    manifest_raw = (out_dir / "oracle.manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(manifest_raw)
+    assert manifest["docs_in_share_safe"] == 1
+    assert "[DOC-001]" in share_safe
+
+    for placeholder in (
+        "[REDACTED_PATH]",
+        "[REDACTED_EMAIL]",
+        "[REDACTED_QUERY]",
+        "[REDACTED_SECRET]",
+    ):
+        assert placeholder in share_safe, f"{placeholder} not applied in share-safe output"
+
+    forbidden = (
+        str(vault),
+        vault.as_posix(),
+        str(tmp_path),
+        "10_archive",
+        _QUERY_FILENAME,
+        _QUERY_DOC_ID,
+        _QUERY_TITLE_CANARY,
+        "fixture.owner@example.com",
+        "fixture-user",
+        "token=abc123def456",
+        "sk-fixture0123456789abcdef",
+        "2026-04-12",  # default month grain coarsens day-level timestamps
+    )
+    for text_name, text in (("share-safe", share_safe), ("manifest", manifest_raw)):
+        for needle in forbidden:
+            assert needle not in text, f"{needle!r} leaked into query {text_name} output"
+
+    # K1: non-loopback endpoints are refused before any output is written.
+    bad = runner.invoke(
+        app,
+        [
+            "query",
+            "--vault",
+            str(vault),
+            "--terms",
+            _QUERY_ANCHOR,
+            "--slug",
+            "oracle-cloud",
+            "--local-llm",
+            "--allow-llm-fallback",
+            "--base-url",
+            "https://api.example.com/v1",
+        ],
+    )
+    assert bad.exit_code == 2
+    assert not (vault / "90_review" / "extracts" / "oracle-cloud").exists()
+
+    # Read-only: the query never mutates archived sources.
+    assert _tree_bytes(vault / "10_archive") == archive_before

@@ -159,7 +159,7 @@ def test_sanitize_text_redacts_paths_pii_secrets_queries_and_custom_terms(
     )
     raw = "\n".join(
         [
-            r"Win backslash: E:\PrivateVault\secret.md and UNC \\fileserver\share\notes.txt",
+            r"Win backslash: E:\FixtureVault\secret.md and UNC \\fileserver\share\notes.txt",
             "Win forward: C:/Users/alice/file.txt and POSIX /Users/alice/foo and /home/bob/bar",
             "Emails: alice@example.com and bob.smith+work@acme.co.uk",
             "Phones: (555) 123-4567 and 555-867-5309 and +1-800-555-0199",
@@ -179,7 +179,7 @@ def test_sanitize_text_redacts_paths_pii_secrets_queries_and_custom_terms(
 
     scrubbed, counts = sanitize_text(raw, privacy, extra_usernames=("alice", "al", "user"))
 
-    assert r"E:\PrivateVault" not in scrubbed
+    assert r"E:\FixtureVault" not in scrubbed
     assert "fileserver" not in scrubbed
     assert "C:/Users" not in scrubbed
     assert "/Users/alice" not in scrubbed
@@ -237,7 +237,7 @@ def test_dual_output_hides_paths_and_titles_in_share_safe_and_manifest(tmp_path:
         title=secret_title,
         relpath=secret_relpath,
         excerpt_text=(
-            "Brainstorm notes stored at E:\\PrivateVault\\notes.md "
+            "Brainstorm notes stored at E:\\FixtureVault\\notes.md "
             "and contact alice@example.com."
         ),
     )
@@ -278,7 +278,7 @@ def test_dual_output_hides_paths_and_titles_in_share_safe_and_manifest(tmp_path:
     assert secret_relpath not in share_safe_text
     assert "alice@example.com" not in share_safe_text
     assert "owner@example.org" not in share_safe_text
-    assert r"E:\PrivateVault" not in share_safe_text
+    assert r"E:\FixtureVault" not in share_safe_text
 
     assert secret_title not in manifest_raw
     assert secret_filename not in manifest_raw

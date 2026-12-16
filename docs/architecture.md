@@ -12,8 +12,8 @@ Design principles:
 2. **Local only.** The only network calls go to a loopback LLM server (see
    [`SECURITY.md`](../SECURITY.md)).
 3. **Deterministic where possible, LLM where useful.** Triage, ingest, tiering, and export
-   are fully deterministic. Only claim extraction (and optionally synthesis) uses a local
-   model.
+   are fully deterministic. Only claim extraction (and optionally synthesis and
+   `yourcontext query --local-llm`) uses a local model.
 4. **Humans own the final word.** Machine output never overwrites human-authored text.
 5. **Resumable at every stage.** Large archives (tens of GB) can be processed incrementally,
    and an interrupted run continues where it stopped.
@@ -191,6 +191,121 @@ sketches, and likely near-duplicates are listed in `90_review/near-duplicates.md
   index instead of being silently dropped.
 - Strips internal `<!-- yourcontext:begin/end -->` markers so the output is clean.
 - Output: `30_exports/CLAUDE.md`, `30_exports/AGENTS.md`, `30_exports/context-bundle.md`.
+
+---
+
+## Surgical queries: `yourcontext query` (read-only, side channel)
+
+`query` is not a pipeline stage. It is a read-only side channel that pulls everything about
+**one topic** out of an existing vault and turns it into a brief that can leave your machine
+(for example, pasted into a cloud assistant) without exposing the vault's structure, file
+names, or raw chats. It works on any initialized vault after `ingest`; synthesized context
+and `claims.jsonl` are used when they exist. The code lives in `src/yourcontext/query/`.
+
+```text
+ QuerySpec (--spec YAML and/or CLI flags)
+      │
+      ▼
+ scan       ── read-only: 10_archive/, 20_context/, claims.jsonl, (30_exports/ opt-in) ──► units
+      │
+      ▼
+ score      ── BM25 + structural bonuses + tier weights, near-dupe collapse ──► [DOC-###] / [CLAIM-###]
+      │
+      ▼
+ sanitize   ── secrets, paths, URL queries, emails, phones, username, extra terms, dates
+      │
+      ├──► (optional) loopback LLM synthesis over sanitized excerpts only
+      ▼
+ render     ── 90_review/extracts/<slug>/<slug>.{private.md, share-safe.md, manifest.json}
+```
+
+### Scan and score
+
+- **Layers.** `10_archive/` (filtered by `scope.include_archive_subdirs` / `--sources` and
+  `scope.tiers` / `--tiers`, default `A,B`; repeated snapshots of one `logical_id` collapse
+  to the newest), `20_context/**/*.md` (machine markers stripped), and
+  `.yourcontext/claims.jsonl`. `30_exports/` is off by default (`scope.include_exports`) so
+  compiled exports don't echo context that's already being scanned.
+- **Date bounds.** `--since` keeps archive docs with `updated_at >= since`; `--until` keeps
+  those with `created_at <= until`. Context docs use `updated_at` for both, and claims use
+  `valid_from` (else `extracted_at`).
+- **Units.** Chat archives are split into turns (`## Human`, `## Assistant`, ...); other
+  documents into `##` sections. Tool-call and truncation lines are stripped by default.
+- **Matching.** A unit must match at least `matching.min_anchor_hits` distinct anchors
+  (`--terms`, default 1; anchors in the document title count, and
+  `matching.require_all_anchors` makes every anchor mandatory). Boosters (`--boost`) add score and penalties (`--penalize`) subtract it.
+  Terms match on word boundaries; `word*` is a prefix match; terms containing `/ \ . _ -`
+  match literally; `matching.use_regex` or a per-term `regex: true` enables regexes.
+- **Scoring.** BM25 (`bm25_k1`, `bm25_b`) plus title/table/list/heading bonuses, per-tier
+  multipliers (`A: 1.35`, `B: 1.0`, `C: 0.6`), and a code-heavy penalty. Units below
+  `scoring.min_score` (default 2.0) are dropped.
+- **Excerpts.** Matching units are windowed with `neighbor_turns` of context, capped at
+  `max_excerpt_chars` without splitting Markdown tables, limited to `max_excerpts_per_doc`
+  and `max_docs` / `max_claims`, and near-duplicates (shingle Jaccard ≥
+  `near_dupe_threshold`) are collapsed. Each surviving document or claim gets an opaque
+  handle such as `[DOC-###]` or `[CLAIM-###]`.
+
+### Outputs and the share-safe boundary
+
+All three files are written atomically to `90_review/extracts/<slug>/` (or `--out`). A
+`--out` inside `00_raw/`, `10_archive/`, `20_context/`, `30_exports/`, or `.yourcontext/` is
+refused, so a query can never write into the layers it reads.
+
+| File | Contents |
+| --- | --- |
+| `<slug>.private.md` | Titles, vault-relative paths, full timestamps, scores, matched terms, and unredacted excerpts. Local only. |
+| `<slug>.share-safe.md` | Handles, a source label (archive subfolder or layer), a date coarsened to `privacy.keep_dates_grain` (`month` by default), scores, sanitized excerpts and claims, a redaction summary, and an overflow notice. Hard-capped at `privacy.max_share_safe_bytes` (default 49152). |
+| `<slug>.manifest.json` | Counts, per-handle layer, source label, coarse date, score, matched terms, excerpt counts, `redaction_counts`, and the LLM model's basename. No paths, titles, or document IDs. |
+
+The sanitizer (`query/sanitize.py`) runs on every excerpt, claim, intent, and LLM response
+before it reaches the share-safe file or the model:
+
+| Category | Replacement | Controlled by |
+| --- | --- | --- |
+| API keys and tokens (`sk-`, `sk-ant-`, `ghp_`, `gho_`, `github_pat_`, `AIza`, Slack `xox*`, AWS `AKIA`, JWTs, `Bearer` headers) | `[REDACTED_SECRET]` | `privacy.scrub_pii` |
+| Windows drive (`X:\`, `X:/`, quoted, and space-containing) and UNC paths; `/Users/`, `/home/`, `/mnt/<drive>/`, `~/`; vault-relative `00_raw/`, `10_archive/`, `20_context/`, `30_exports/`, `90_review/`, `.yourcontext/` | `[REDACTED_PATH]` | `privacy.redact_paths` |
+| URL query strings | `?[REDACTED_QUERY]` | `privacy.scrub_pii` |
+| Email addresses / phone numbers | `[REDACTED_EMAIL]` / `[REDACTED_PHONE]` | `privacy.scrub_pii` |
+| Current OS username (4+ characters) | `[USER]` | `privacy.scrub_pii` |
+| `privacy.extra_redact_terms` | `[REDACTED_TERM]` | always |
+| Timestamps on turn headers | coarsened to `day` / `month` / removed | `privacy.keep_dates_grain` |
+
+Redaction is pattern-based. Other absolute POSIX paths (`/tmp/...`, `/var/...`,
+`/Volumes/...`), personal names, and free-text identifiers are not detected, so add them to
+`privacy.extra_redact_terms` and review the share-safe file before sharing it.
+
+When the budget is tight, documents cited by the LLM synthesis are kept first. The
+synthesis itself is capped at 35% of the budget, and everything that doesn't fit is
+counted in the overflow notice instead of being silently dropped.
+
+### Optional local-LLM synthesis
+
+`--local-llm` (or `synthesis.enabled: true`) sends only **sanitized** excerpts and claims
+(the top `synthesis.max_input_excerpts`, default 30) to the OpenAI-compatible server from
+`.yourcontext/config.toml`, or from `--base-url` / `--model`. The URL must be
+**loopback**. Anything else raises a loopback error (exit code 2) before any output is
+written, even with `--allow-llm-fallback`. Large inputs are map-reduced across chunks,
+`<think>` blocks are stripped, and the result is sanitized again before rendering. If the
+model fails, the command errors unless `--allow-llm-fallback` is set, in which case the
+deterministic brief is written and the fallback reason is reported.
+
+### CLI surface
+
+| Flag | Maps to |
+| --- | --- |
+| `--vault` | Vault root (required unless `--init-spec`) |
+| `--spec` | YAML `QuerySpec` file (`slug`, `intent`, `scope`, `matching`, `scoring`, `extraction`, `privacy`, `synthesis`) |
+| `--terms` / `--boost` / `--penalize` | `matching.anchors` (weight 1.0) / `matching.boosters` (1.0) / `matching.penalties` (-1.0), comma-separated. `--terms` or `--spec` is required |
+| `--sources` / `--tiers` | `scope.include_archive_subdirs` / `scope.tiers` |
+| `--since` / `--until` | `scope.since` / `scope.until` (`YYYY-MM-DD`) |
+| `--slug` | Output name. Defaults to the slugified terms (or the spec's `slug`) |
+| `--out` | Output directory instead of `90_review/extracts/<slug>/` |
+| `--local-llm` / `--base-url` / `--model` / `--allow-llm-fallback` | Loopback synthesis controls (see above) |
+| `--init-spec` | Print the starter spec YAML and exit |
+| `--log-only` | Route all output to `.yourcontext/logs/` and print one JSON line of aggregate counts |
+
+When `--spec` is combined with any of the scope/matching flags or `--slug`, those flags
+override the file's values, and every other section comes from the file.
 
 ---
 

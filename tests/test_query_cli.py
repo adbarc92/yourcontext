@@ -74,7 +74,7 @@ def _seed_vault(
     *,
     legacy: bool = False,
     canary_title: str = "YouTube Evergreen Niches Brainstorm",
-    canary_secret_text: str = "Email alice@example.com about E:\\PrivateVault\\niche_sheet.xlsx",
+    canary_secret_text: str = "Email alice@example.com about E:\\FixtureVault\\niche_sheet.xlsx",
 ) -> None:
     if legacy:
         meta_dir = vault / ".ctxvault"
@@ -362,7 +362,7 @@ def test_cli_query_local_llm_synthesis_and_loopback_guard(
         # Ensure input sent to local LLM was already pre-scrubbed
         messages_text = "\n".join(str(m.get("content", "")) for m in req.get("messages", []))
         assert "alice@example.com" not in messages_text
-        assert "E:\\PrivateVault" not in messages_text
+        assert "E:\\FixtureVault" not in messages_text
         assert "[DOC-001]" in messages_text
         assert "[CLAIM-001]" in messages_text
         table = (
@@ -370,7 +370,7 @@ def test_cli_query_local_llm_synthesis_and_loopback_guard(
             "| Niche | Source | Notes |\n"
             "| --- | --- | --- |\n"
             "| History explainers | [DOC-001] | Contact leak@example.com at "
-            "E:\\PrivateVault\\secret.md |\n"
+            "E:\\FixtureVault\\secret.md |\n"
         )
         return {
             "choices": [{"finish_reason": "stop", "message": {"content": table}}],
@@ -412,7 +412,7 @@ def test_cli_query_local_llm_synthesis_and_loopback_guard(
     assert "| History explainers | [DOC-001] |" in share_safe_text
     assert "<think>" not in share_safe_text
     assert "leak@example.com" not in share_safe_text
-    assert r"E:\PrivateVault\secret.md" not in share_safe_text
+    assert r"E:\FixtureVault\secret.md" not in share_safe_text
     assert "[REDACTED_EMAIL]" in share_safe_text
     assert "[REDACTED_PATH]" in share_safe_text
 
@@ -515,7 +515,7 @@ def test_cli_query_log_only_emits_safe_numeric_json(tmp_path: Path) -> None:
         vault,
         canary_title=secret_title,
         canary_secret_text=(
-            f"YouTube secret {secret_excerpt} alice@example.com E:\\PrivateVault\\secret_plan.md"
+            f"YouTube secret {secret_excerpt} alice@example.com E:\\FixtureVault\\secret_plan.md"
         ),
     )
 
@@ -542,7 +542,7 @@ def test_cli_query_log_only_emits_safe_numeric_json(tmp_path: Path) -> None:
         "90_review",
         "10_archive",
         "alice@example.com",
-        "PrivateVault",
+        "FixtureVault",
     ):
         assert forbidden not in res.output
 
