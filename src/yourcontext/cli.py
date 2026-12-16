@@ -723,7 +723,7 @@ def _parse_csv_terms(raw: str | None) -> list[str] | None:
 def query_cmd(
     vault: Annotated[
         Path | None,
-        typer.Option("--vault", help="Path to an initialized yourcontext or ctxvault vault."),
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
     ] = None,
     spec: Annotated[
         Path | None,

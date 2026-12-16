@@ -327,10 +327,14 @@ With `--spec`, any of `--terms`, `--boost`, `--penalize`, `--sources`, `--tiers`
   not silently dropped.
 - Your vault is never modified, and the LLM call is loopback-only like every other stage.
 
-> ⚠️ Redaction is pattern-based. Absolute POSIX paths outside `/Users/`, `/home/`, and
-> `/mnt/<drive>/` (for example `/tmp/...` or `/Volumes/...`), names, and other free-text
-> details are **not** detected automatically. Add them to `privacy.extra_redact_terms` and
-> skim the share-safe file before you paste it anywhere.
+Path redaction covers Windows drive and UNC paths, vault-relative paths, `~/`, `/mnt/<drive>/`,
+and the standard Unix/macOS roots `/Users/`, `/home/`, `/tmp/`, `/var/`, `/Volumes/`,
+`/private/`, `/etc/`, `/opt/`, `/srv/`, `/root/`, `/media/`, and `/run/`. Web URLs such as
+`https://example.com/tmp/page` keep their path (only the query string is redacted).
+
+> ⚠️ Redaction is pattern-based. Paths under other custom mount points, names, and other
+> free-text details are **not** detected automatically. Add them to
+> `privacy.extra_redact_terms` and skim the share-safe file before you paste it anywhere.
 
 ---
 

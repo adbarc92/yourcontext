@@ -73,6 +73,7 @@ _QUOTED_WIN_PATH = (
 _VAULT_REL_PREFIX = (
     r"(?:00_raw|10_archive|20_context|30_exports|90_review|\.yourcontext|\.ctxvault)"
 )
+_UNIX_ROOT = r"(?:Users|home|tmp|var|Volumes|private|etc|opt|srv|root|media|run)"
 _PATH_RE = re.compile(
     rf"(?:{_QUOTED_WIN_PATH}"
     rf"|{_WIN_SPACED_UNQUOTED}"
@@ -80,10 +81,12 @@ _PATH_RE = re.compile(
     rf"|(?<![A-Za-z])[A-Za-z]:\\{_PATH_TAIL}"
     rf"|(?<![A-Za-z])[A-Za-z]:/(?!/){_PATH_TAIL}"
     rf"|(?<![A-Za-z0-9._-])/mnt/[a-zA-Z]/{_PATH_TAIL}"
-    rf"|(?<![A-Za-z0-9._-])/(?:Users|home)/{_PATH_TAIL}"
+    rf"|(?P<unix>(?<![A-Za-z0-9._-])/{_UNIX_ROOT}/{_PATH_TAIL})"
     rf"|(?<![A-Za-z0-9._~-])~[/\\]{_PATH_TAIL}"
     rf"|(?<![A-Za-z0-9_]){_VAULT_REL_PREFIX}[/\\]{_PATH_TAIL})"
 )
+# Web URLs whose path segments look like Unix roots (`https://host/tmp/x`) must stay intact.
+_HTTP_URL_SPAN_RE = re.compile(r"""https?://[^\s"'`<>|)]+""")
 
 _URL_BASE_CHAR = r"""[^\s"'`<>|)\]?]"""
 _URL_QUERY_RE = re.compile(
@@ -246,6 +249,23 @@ def _sub_outside_placeholders(
     return ("".join(out_parts), total_hits)
 
 
+def _redact_paths(text: str) -> tuple[str, int]:
+    """Replace local paths with `[REDACTED_PATH]`, leaving Unix-root segments of URLs alone."""
+    url_spans = [m.span() for m in _HTTP_URL_SPAN_RE.finditer(text)]
+    hits = 0
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal hits
+        if match.group("unix") is not None:
+            start = match.start()
+            if any(lo < start < hi for lo, hi in url_spans):
+                return match.group(0)
+        hits += 1
+        return "[REDACTED_PATH]"
+
+    return (_PATH_RE.sub(_replace, text), hits)
+
+
 def _current_os_username() -> str:
     try:
         return getpass.getuser().strip()
@@ -322,7 +342,7 @@ def sanitize_text(
         secrets = bearer_hits + token_hits
 
     if privacy.redact_paths:
-        scrubbed, paths = _PATH_RE.subn("[REDACTED_PATH]", scrubbed)
+        scrubbed, paths = _redact_paths(scrubbed)
 
     if privacy.scrub_pii:
         scrubbed, url_queries = _URL_QUERY_RE.subn(r"\1?[REDACTED_QUERY]", scrubbed)

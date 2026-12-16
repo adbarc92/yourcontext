@@ -574,6 +574,62 @@ def test_sanitize_text_vault_tilde_wsl_spaced_windows_paths_and_idempotency() ->
     assert no_path_counts.paths == 0
 
 
+def test_sanitize_text_redacts_unix_and_macos_roots_but_keeps_url_paths() -> None:
+    privacy = QueryPrivacy(redact_paths=True, scrub_pii=True)
+    unix_paths = (
+        "/tmp/secret.txt",
+        "/var/log/vault.log",
+        "/Volumes/MyDrive/notes.md",
+        "/private/tmp/export.zip",
+        "/etc/hosts",
+        "/opt/local/secret.md",
+        "/srv/data/dump.sql",
+        "/root/.bashrc",
+        "/media/usb/backup.tar",
+        "/run/user/1000/socket",
+    )
+    raw = "\n".join(
+        [
+            *(f"Bare: see {p} now." for p in unix_paths),
+            'Quoted: "/tmp/quoted-file.txt" and `/var/lib/app/state.db`.',
+            "Parenthesized: (/opt/vault/data.md).",
+            "URL tmp: https://example.com/tmp/page and http://docs.example.org/var/guide.",
+            "URL query: https://example.org/var/status?token=secret&next=home.",
+            "URL port: https://example.com:8443/opt/download?token=abc and "
+            "IPv6 http://[::1]/etc/status.",
+            "Markdown link: [guide](https://example.com/Volumes/index.html).",
+            "Prose: walk/run and and/or and src/tmp/cache stay as-is.",
+        ]
+    )
+
+    scrubbed, counts = sanitize_text(raw, privacy)
+
+    for path in unix_paths:
+        assert path not in scrubbed
+    assert scrubbed.count("Bare: see [REDACTED_PATH] now.") == len(unix_paths)
+    for leaked in ("quoted-file", "/var/lib", "/opt/vault"):
+        assert leaked not in scrubbed
+    assert '"[REDACTED_PATH]' in scrubbed
+    assert "`[REDACTED_PATH]`" in scrubbed
+    assert "(/opt/vault" not in scrubbed
+
+    assert "https://example.com/tmp/page" in scrubbed
+    assert "http://docs.example.org/var/guide" in scrubbed
+    assert "https://example.org/var/status?[REDACTED_QUERY]" in scrubbed
+    assert "token=secret" not in scrubbed
+    assert "https://example.com:8443/opt/download?[REDACTED_QUERY]" in scrubbed
+    assert "http://[::1]/etc/status" in scrubbed
+    assert "(https://example.com/Volumes/index.html)" in scrubbed
+    assert "walk/run and and/or and src/tmp/cache stay as-is." in scrubbed
+
+    assert counts.paths == len(unix_paths) + 3
+    assert counts.url_queries == 2
+
+    scrubbed_twice, counts_twice = sanitize_text(scrubbed, privacy)
+    assert scrubbed_twice == scrubbed
+    assert counts_twice == RedactionCounts()
+
+
 def test_chat_turn_timestamps_coarsened_in_share_safe_but_kept_in_private(
     tmp_path: Path,
 ) -> None:

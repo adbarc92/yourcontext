@@ -263,16 +263,16 @@ before it reaches the share-safe file or the model:
 | Category | Replacement | Controlled by |
 | --- | --- | --- |
 | API keys and tokens (`sk-`, `sk-ant-`, `ghp_`, `gho_`, `github_pat_`, `AIza`, Slack `xox*`, AWS `AKIA`, JWTs, `Bearer` headers) | `[REDACTED_SECRET]` | `privacy.scrub_pii` |
-| Windows drive (`X:\`, `X:/`, quoted, and space-containing) and UNC paths; `/Users/`, `/home/`, `/mnt/<drive>/`, `~/`; vault-relative `00_raw/`, `10_archive/`, `20_context/`, `30_exports/`, `90_review/`, `.yourcontext/` | `[REDACTED_PATH]` | `privacy.redact_paths` |
+| Windows drive (`X:\`, `X:/`, quoted, and space-containing) and UNC paths; Unix/macOS roots `/Users/`, `/home/`, `/tmp/`, `/var/`, `/Volumes/`, `/private/`, `/etc/`, `/opt/`, `/srv/`, `/root/`, `/media/`, `/run/` (URL paths like `https://host/tmp/x` are left intact); `/mnt/<drive>/`, `~/`; vault-relative `00_raw/`, `10_archive/`, `20_context/`, `30_exports/`, `90_review/`, `.yourcontext/` | `[REDACTED_PATH]` | `privacy.redact_paths` |
 | URL query strings | `?[REDACTED_QUERY]` | `privacy.scrub_pii` |
 | Email addresses / phone numbers | `[REDACTED_EMAIL]` / `[REDACTED_PHONE]` | `privacy.scrub_pii` |
 | Current OS username (4+ characters) | `[USER]` | `privacy.scrub_pii` |
 | `privacy.extra_redact_terms` | `[REDACTED_TERM]` | always |
 | Timestamps on turn headers | coarsened to `day` / `month` / removed | `privacy.keep_dates_grain` |
 
-Redaction is pattern-based. Other absolute POSIX paths (`/tmp/...`, `/var/...`,
-`/Volumes/...`), personal names, and free-text identifiers are not detected, so add them to
-`privacy.extra_redact_terms` and review the share-safe file before sharing it.
+Redaction is pattern-based. Paths under other custom mount points, personal names, and
+free-text identifiers are not detected, so add them to `privacy.extra_redact_terms` and
+review the share-safe file before sharing it.
 
 When the budget is tight, documents cited by the LLM synthesis are kept first. The
 synthesis itself is capped at 35% of the budget, and everything that doesn't fit is

@@ -150,6 +150,28 @@ def test_query_docs_cover_every_shipped_flag_and_share_safe_guarantees() -> None
             assert term in text, f"{term!r} missing from `query` docs in {doc_name}"
 
 
+def test_cli_help_text_does_not_advertise_stale_ctxvault_name() -> None:
+    from yourcontext.cli import app
+
+    group = typer.main.get_command(app)
+    assert isinstance(group, typer.core.TyperGroup)
+    query_vault_help = next(
+        param.help or ""
+        for param in group.commands["query"].params
+        if isinstance(param, typer.core.TyperOption) and "--vault" in param.opts
+    )
+    assert "yourcontext vault" in query_vault_help
+    assert "ctxvault" not in query_vault_help.lower()
+
+    for name, command in group.commands.items():
+        assert "ctxvault" not in (command.help or "").lower(), f"`{name}` help says ctxvault"
+        for param in command.params:
+            if isinstance(param, typer.core.TyperOption):
+                assert "ctxvault" not in (param.help or "").lower(), (
+                    f"`{name} {param.opts[0]}` help advertises ctxvault"
+                )
+
+
 def test_query_source_and_tests_contain_zero_personal_references() -> None:
     src_files = sorted(
         p
@@ -203,7 +225,9 @@ def _seed_synthetic_query_vault(vault: Path) -> None:
         f"- {_QUERY_ANCHOR} notes live in C:\\Users\\fixture-user\\Documents\\plan.md "
         "and /home/fixture-user/notes.md.\n"
         f"- {_QUERY_ANCHOR} callback https://example.com/cb?token=abc123def456 "
-        "uses key sk-fixture0123456789abcdef.\n\n"
+        "uses key sk-fixture0123456789abcdef.\n"
+        f"- {_QUERY_ANCHOR} exports sit in /tmp/fixture-export/secret.txt and "
+        "/Volumes/FixtureDrive/notes.md; docs at https://example.com/tmp/page.\n\n"
         f"| Plan | {_QUERY_ANCHOR} cost |\n"
         "| --- | --- |\n"
         "| Basic | $5 |\n"
@@ -273,11 +297,16 @@ def test_query_share_safe_outputs_leak_no_vault_structure_or_pii(tmp_path: Path)
         "fixture-user",
         "token=abc123def456",
         "sk-fixture0123456789abcdef",
+        "/tmp/fixture-export",
+        "/Volumes/FixtureDrive",
+        "secret.txt",
         "2026-04-12",  # default month grain coarsens day-level timestamps
     )
     for text_name, text in (("share-safe", share_safe), ("manifest", manifest_raw)):
         for needle in forbidden:
             assert needle not in text, f"{needle!r} leaked into query {text_name} output"
+    # Unix-root segments inside web URLs are not mistaken for local paths.
+    assert "https://example.com/tmp/page" in share_safe
 
     # K1: non-loopback endpoints are refused before any output is written.
     bad = runner.invoke(
