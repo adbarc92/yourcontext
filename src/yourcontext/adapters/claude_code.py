@@ -46,7 +46,9 @@ def is_claude_code_jsonl_stream(stream: BinaryIO) -> bool:
             if not stripped:
                 continue
             checked += 1
-            if raw_line.endswith(b"\n"):
+            # A line is complete if it ends with LF or is shorter than the read cap
+            # (i.e. a final record without a trailing newline).
+            if raw_line.endswith(b"\n") or len(raw_line) < 256 * 1024:
                 try:
                     obj = json.loads(stripped)
                 except json.JSONDecodeError:

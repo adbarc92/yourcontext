@@ -45,7 +45,9 @@ def _iter_json_records(stream: BinaryIO) -> Iterator[dict[str, Any]]:
 
     if first_char == "[":
         try:
-            for item in ijson.items(stream, "item"):
+            # `use_float=True` yields floats (not Decimal) so fractional Unix timestamps
+            # are understood by `normalize_timestamp`.
+            for item in ijson.items(stream, "item", use_float=True):
                 if isinstance(item, dict):
                     yield item
             return
