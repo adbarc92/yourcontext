@@ -118,17 +118,20 @@ def _compact_claims_file(
         return
     kept: dict[str, Claim] = {}
     if claims_path.is_file():
-        for line in claims_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                claim = Claim.model_validate_json(stripped)
-            except ValueError:
-                continue
-            if (claim.doc_id, claim.chunk_idx) in replaced_chunks:
-                continue
-            kept[claim.id] = claim
+        # Iterate the file directly: `str.splitlines()` also splits on U+2028/U+2029,
+        # which may legitimately appear unescaped inside JSON strings.
+        with claims_path.open(encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    claim = Claim.model_validate_json(stripped)
+                except ValueError:
+                    continue
+                if (claim.doc_id, claim.chunk_idx) in replaced_chunks:
+                    continue
+                kept[claim.id] = claim
     kept.update(fresh_claims)
 
     claims_path.parent.mkdir(parents=True, exist_ok=True)

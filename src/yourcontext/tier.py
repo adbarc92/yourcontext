@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -236,7 +236,16 @@ def run_tier(
                 meta["token_estimate"] = token_est
                 md_path.write_text(render_frontmatter_doc(meta, body), encoding="utf-8")
 
-            if doc_id in existing_rows:
+            existing = existing_rows.get(doc_id)
+            if existing is not None and existing.archive_relpath != rel:
+                # File was renamed/moved: refresh the indexed path alongside tier metadata.
+                db.upsert_archive_doc(
+                    replace(
+                        existing, archive_relpath=rel, signal_tier=tier, token_estimate=token_est
+                    ),
+                    commit=False,
+                )
+            elif existing is not None:
                 db.update_archive_tier(doc_id, tier, token_est, commit=False)
             else:
                 db.upsert_archive_doc(

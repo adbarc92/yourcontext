@@ -11,16 +11,18 @@ When `--log-only` is active:
 from __future__ import annotations
 
 import json
+import re
 import sys
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from rich.console import Console
 
+from yourcontext.config import RawMode
 from yourcontext.vault import resolve_vault_paths
 
 
@@ -32,6 +34,13 @@ def _log_path_for(vault_dir: Path | None, command: str) -> Path:
         logs_dir = Path.cwd() / ".yourcontext_logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     return logs_dir / f"{command}-{ts}.log"
+
+
+_ERROR_TYPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_STRING_METRIC_ALLOWLIST: dict[str, Callable[[str], bool]] = {
+    "raw_mode": lambda v: v in get_args(RawMode),
+    "error_type": lambda v: _ERROR_TYPE_RE.fullmatch(v) is not None,
+}
 
 
 def emit_safe_metrics(
@@ -46,15 +55,11 @@ def emit_safe_metrics(
         if isinstance(val, (int, float, bool)) or val is None:
             payload[key] = val
         elif isinstance(val, str):
-            # Only allow short status/enum tokens (never paths or multi-word prose)
+            # Only explicitly allowlisted keys with validated enum/identifier values;
+            # any other string (paths, prose, private text) is dropped.
+            is_allowed = _STRING_METRIC_ALLOWLIST.get(key)
             cleaned = val.strip()
-            if (
-                len(cleaned) <= 48
-                and "/" not in cleaned
-                and "\\" not in cleaned
-                and "\n" not in cleaned
-                and "\r" not in cleaned
-            ):
+            if is_allowed is not None and is_allowed(cleaned):
                 payload[key] = cleaned
     sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
     sys.stdout.flush()
