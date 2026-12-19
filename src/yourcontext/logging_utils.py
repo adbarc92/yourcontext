@@ -11,17 +11,27 @@ When `--log-only` is active:
 from __future__ import annotations
 
 import json
+import re
 import sys
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from rich.console import Console
 
+from yourcontext.config import RawMode
 from yourcontext.vault import resolve_existing_vault_paths, resolve_vault_paths
+
+_ERROR_TYPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+# String metrics are emitted only for these keys, and only when the value passes its validator.
+_STRING_METRIC_ALLOWLIST: dict[str, Callable[[str], bool]] = {
+    "raw_mode": lambda value: value in get_args(RawMode),
+    "error_type": lambda value: _ERROR_TYPE_RE.fullmatch(value) is not None,
+}
 
 
 def _log_path_for(
@@ -53,16 +63,10 @@ def emit_safe_metrics(
         if isinstance(val, (int, float, bool)) or val is None:
             payload[key] = val
         elif isinstance(val, str):
-            # Only allow short status/enum tokens (never paths or multi-word prose)
-            cleaned = val.strip()
-            if (
-                len(cleaned) <= 48
-                and "/" not in cleaned
-                and "\\" not in cleaned
-                and "\n" not in cleaned
-                and "\r" not in cleaned
-            ):
-                payload[key] = cleaned
+            # Only explicitly allowlisted enum/identifier keys; any other string key is dropped.
+            is_allowed = _STRING_METRIC_ALLOWLIST.get(key)
+            if is_allowed is not None and is_allowed(val):
+                payload[key] = val
     sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
     sys.stdout.flush()
 

@@ -239,15 +239,17 @@ def _load_claims(claims_path: Path) -> list[Claim]:
     if not claims_path.is_file():
         return []
     deduped: dict[str, Claim] = {}
-    for line in claims_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            c = Claim.model_validate_json(stripped)
-            deduped[c.id] = c
-        except ValueError:
-            continue
+    # Iterate lines directly; str.splitlines() would also split on U+2028/U+2029.
+    with claims_path.open(encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                c = Claim.model_validate_json(stripped)
+                deduped[c.id] = c
+            except ValueError:
+                continue
     return [deduped[cid] for cid in sorted(deduped.keys())]
 
 
