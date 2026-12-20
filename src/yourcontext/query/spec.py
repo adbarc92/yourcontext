@@ -8,10 +8,9 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
-import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from yourcontext.models import SignalTier, slugify
+from yourcontext.models import SignalTier, slugify, yaml_safe_load
 
 _SLUG_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 _ISO_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
@@ -248,7 +247,7 @@ def compile_term_pattern(
 def load_query_spec(path: Path) -> QuerySpec:
     """Load and validate a QuerySpec from a YAML file."""
     raw_text = path.read_text(encoding="utf-8")
-    data = yaml.safe_load(raw_text)
+    data = yaml_safe_load(raw_text)
     if not isinstance(data, dict):
         raise ValueError(f"Query spec YAML must be a mapping: {path}")
     return QuerySpec.model_validate(data)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import re
 from typing import Any, Literal
@@ -29,6 +30,122 @@ ExportTarget = Literal["claude", "agents", "bundle"]
 
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
+
+# Prefer libyaml-backed C loaders/dumpers when available (same resolvers/representers).
+_YAML_SAFE_LOADER: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_SAFE_DUMPER: Any = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+# Fast-path frontmatter parser: strictly flat `key: value` lines with trivially-typed scalars.
+_FAST_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_FAST_PLAIN_ALPHA_RE = re.compile(r"[A-Za-z][A-Za-z0-9_./()+,-]*(?: [A-Za-z0-9_./()+,-]+)*")
+_FAST_PLAIN_DIGIT_RE = re.compile(r"[1-9][0-9A-Za-z]*")
+_FAST_INT_RE = re.compile(r"0|[1-9][0-9]*")
+_FAST_TIMESTAMP_RE = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]*))?"
+    r"(?:(Z)|([-+])([0-9]{2})(?::([0-9]{2}))?)?)?"
+)
+_FAST_FALLBACK_CHARS = frozenset("{['\"|>&*#\t")
+_FAST_NULL_WORDS: frozenset[str] = frozenset({"null", "Null", "NULL", "~"})
+_FAST_TRUE_WORDS: frozenset[str] = frozenset(
+    {"yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON"}
+)
+_FAST_FALSE_WORDS: frozenset[str] = frozenset(
+    {"no", "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF"}
+)
+_FAST_RESERVED_KEYS: frozenset[str] = _FAST_NULL_WORDS | _FAST_TRUE_WORDS | _FAST_FALSE_WORDS
+_FAST_MISS = object()
+
+
+def yaml_safe_load(text: str) -> Any:
+    """`yaml.safe_load` equivalent that uses the libyaml C loader when available."""
+    return yaml.load(text, Loader=_YAML_SAFE_LOADER)
+
+
+def _fast_timestamp(value: str) -> object:
+    match = _FAST_TIMESTAMP_RE.fullmatch(value)
+    if match is None:
+        return _FAST_MISS
+    (year, month, day, hour, minute, second, fraction, tz_z, tz_sign, tz_hour, tz_minute) = (
+        match.groups()
+    )
+    try:
+        if hour is None:
+            return dt.date(int(year), int(month), int(day))
+        micro = 0
+        if fraction:
+            micro = int(fraction[:6].ljust(6, "0"))
+        tzinfo: dt.tzinfo | None = None
+        if tz_sign:
+            delta = dt.timedelta(hours=int(tz_hour), minutes=int(tz_minute or 0))
+            if tz_sign == "-":
+                delta = -delta
+            tzinfo = dt.timezone(delta)
+        elif tz_z:
+            tzinfo = dt.UTC
+        return dt.datetime(
+            int(year),
+            int(month),
+            int(day),
+            int(hour),
+            int(minute),
+            int(second),
+            micro,
+            tzinfo=tzinfo,
+        )
+    except ValueError:
+        # Let the real loader produce the canonical behavior for invalid calendar values.
+        return _FAST_MISS
+
+
+def _fast_scalar(value: str) -> object:
+    if value in _FAST_NULL_WORDS:
+        return None
+    if value in _FAST_TRUE_WORDS:
+        return True
+    if value in _FAST_FALSE_WORDS:
+        return False
+    first = value[0]
+    if first.isdigit():
+        if _FAST_INT_RE.fullmatch(value):
+            return int(value)
+        if "-" in value:
+            return _fast_timestamp(value)
+        if _FAST_PLAIN_DIGIT_RE.fullmatch(value) and not value.isdigit():
+            return value
+        return _FAST_MISS
+    if _FAST_PLAIN_ALPHA_RE.fullmatch(value):
+        return value
+    return _FAST_MISS
+
+
+def _fast_parse_flat_yaml(raw_yaml: str) -> dict[str, Any] | None:
+    """Parse trivially flat `key: scalar` YAML, or return None to defer to the full loader."""
+    result: dict[str, Any] = {}
+    for line in raw_yaml.split("\n"):
+        if not line or line[0] == " " or "- " in line:
+            return None
+        if not _FAST_FALLBACK_CHARS.isdisjoint(line):
+            return None
+        key, sep, value = line.partition(": ")
+        if not sep or not value or key in _FAST_RESERVED_KEYS:
+            return None
+        if not _FAST_KEY_RE.fullmatch(key):
+            return None
+        if value != value.strip() or ": " in value or value.endswith(":"):
+            return None
+        parsed = _fast_scalar(value)
+        if parsed is _FAST_MISS:
+            return None
+        result[key] = parsed
+    return result
+
+
+def _load_frontmatter_yaml(raw_yaml: str) -> Any:
+    fast = _fast_parse_flat_yaml(raw_yaml)
+    if fast is not None:
+        return fast
+    return yaml.load(raw_yaml, Loader=_YAML_SAFE_LOADER)
 
 
 class ArchiveFrontmatter(BaseModel):
@@ -119,8 +236,9 @@ def deterministic_claim_id(
 
 def render_frontmatter_doc(metadata: dict[str, Any], body: str) -> str:
     """Serialize YAML frontmatter and Markdown body deterministically."""
-    yaml_text = yaml.safe_dump(
+    yaml_text: str = yaml.dump(
         metadata,
+        Dumper=_YAML_SAFE_DUMPER,
         sort_keys=False,
         allow_unicode=True,
         default_flow_style=False,
@@ -133,7 +251,7 @@ def render_frontmatter_doc(metadata: dict[str, Any], body: str) -> str:
 
 def parse_frontmatter_doc(text: str) -> tuple[dict[str, Any], str]:
     """Parse YAML frontmatter and body from a Markdown document."""
-    normalized = text.replace("\r\n", "\n")
+    normalized = text.replace("\r\n", "\n") if "\r" in text else text
     if not normalized.startswith("---\n"):
         return {}, normalized
     end_marker = "\n---\n"
@@ -141,10 +259,10 @@ def parse_frontmatter_doc(text: str) -> tuple[dict[str, Any], str]:
     if end_idx == -1:
         if normalized.endswith("\n---"):
             raw_yaml = normalized[4:-4]
-            parsed = yaml.safe_load(raw_yaml)
+            parsed = _load_frontmatter_yaml(raw_yaml)
             return (parsed if isinstance(parsed, dict) else {}), ""
         return {}, normalized
     raw_yaml = normalized[4:end_idx]
     body = normalized[end_idx + len(end_marker) :].lstrip("\n")
-    parsed = yaml.safe_load(raw_yaml)
+    parsed = _load_frontmatter_yaml(raw_yaml)
     return (parsed if isinstance(parsed, dict) else {}), body

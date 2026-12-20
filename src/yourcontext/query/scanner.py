@@ -64,6 +64,13 @@ _TRUNCATE_BLOB_TRAILER_RE = re.compile(
     re.IGNORECASE,
 )
 _TRUNCATED_MAX_LOOKAHEAD_LINES = 6
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_ARCHIVE_HEAD_BYTES = 4096
+_FRONTMATTER_END = "\n---\n"
+
+
+def _crlf_to_lf(text: str) -> str:
+    return text.replace("\r\n", "\n") if "\r" in text else text
 
 
 @dataclass(frozen=True)
@@ -150,7 +157,36 @@ def _safe_parse_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
     try:
         return parse_frontmatter_doc(raw_text)
     except yaml.YAMLError:
-        return {}, raw_text.replace("\r\n", "\n")
+        return {}, _crlf_to_lf(raw_text)
+
+
+def _read_text_head(path: Path) -> tuple[str, bool]:
+    """Read up to `_ARCHIVE_HEAD_BYTES` and decode like `Path.read_text(errors="replace")`.
+
+    Returns `(text, is_complete)`. Universal-newline translation matches text-mode reads.
+    """
+    with path.open("rb") as fh:
+        head = fh.read(_ARCHIVE_HEAD_BYTES)
+        is_complete = len(head) < _ARCHIVE_HEAD_BYTES or not fh.read(1)
+    text = head.decode("utf-8", errors="replace")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return (text, is_complete)
+
+
+def _parse_head_frontmatter(head_text: str) -> tuple[dict[str, Any], int] | None:
+    """Parse frontmatter fully contained in *head_text*; return `(meta, body_offset)`."""
+    if not head_text.startswith("---\n"):
+        return None
+    end_idx = head_text.find(_FRONTMATTER_END, 4)
+    if end_idx == -1:
+        return None
+    body_offset = end_idx + len(_FRONTMATTER_END)
+    try:
+        meta, _ = parse_frontmatter_doc(head_text[:body_offset])
+    except yaml.YAMLError:
+        return None
+    return (meta, body_offset)
 
 
 def _coerce_ts_str(value: Any) -> str:
@@ -266,7 +302,7 @@ def _compute_structure_metrics(text: str) -> tuple[bool, int, bool]:
     for idx, line in enumerate(lines):
         if not outside_fence[idx]:
             continue
-        if _SUBHEADING_RE.match(line):
+        if not has_subheading and line.startswith("###") and _SUBHEADING_RE.match(line):
             has_subheading = True
         if _LIST_ITEM_RE.match(line):
             list_item_count += 1
@@ -274,6 +310,7 @@ def _compute_structure_metrics(text: str) -> tuple[bool, int, bool]:
             not has_table
             and idx > 0
             and outside_fence[idx - 1]
+            and "-" in line
             and _TABLE_SEP_RE.match(line)
             and "|" in lines[idx - 1]
             and lines[idx - 1].strip()
@@ -296,7 +333,7 @@ def _build_query_unit(
     strip_tool_blocks: bool,
     strip_code_blocks: bool,
 ) -> QueryUnit:
-    normalized_raw = raw_body.replace("\r\n", "\n").strip()
+    normalized_raw = _crlf_to_lf(raw_body).strip()
     raw_char_count = len(normalized_raw)
 
     lines = normalized_raw.splitlines()
@@ -307,7 +344,8 @@ def _build_query_unit(
     n_lines = len(lines)
     while idx < n_lines:
         line = lines[idx]
-        opened = _parse_fence_open(line)
+        # Fence openers need a backtick/tilde; tool/truncation markers all need a literal `[`.
+        opened = _parse_fence_open(line) if ("`" in line or "~" in line) else None
         if opened is not None:
             fence_char, fence_len = opened
             block_lines = [line]
@@ -321,6 +359,11 @@ def _build_query_unit(
             code_char_count += len("\n".join(block_lines))
             if not strip_code_blocks:
                 kept_lines.extend(block_lines)
+            continue
+
+        if "[" not in line:
+            kept_lines.append(line)
+            idx += 1
             continue
 
         if (
@@ -369,7 +412,10 @@ def _build_query_unit(
         kept_lines.append(line)
         idx += 1
 
-    processed_text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
+    joined = "\n".join(kept_lines)
+    if "\n\n\n" in joined:
+        joined = _MULTI_BLANK_RE.sub("\n\n", joined)
+    processed_text = joined.strip()
     has_table, list_item_count, has_subheading = _compute_structure_metrics(processed_text)
 
     return QueryUnit(
@@ -393,7 +439,7 @@ def _split_chat_turns(body: str) -> list[tuple[str, str, str]]:
 
     Returns list of `(speaker, heading, raw_section_body)`.
     """
-    lines = body.replace("\r\n", "\n").splitlines()
+    lines = _crlf_to_lf(body).splitlines()
     turns: list[tuple[str, str, list[str]]] = []
     cur_speaker: str | None = None
     cur_heading = ""
@@ -463,7 +509,7 @@ def _split_h2_sections(body: str) -> list[tuple[str, str]]:
     Returns list of `(heading, raw_section_body)`. Whole-doc and preamble units use `""`
     as their heading so document titles and filename stems never leak into excerpts.
     """
-    lines = body.replace("\r\n", "\n").splitlines()
+    lines = _crlf_to_lf(body).splitlines()
     preamble_lines: list[str] = []
     sections: list[tuple[str, list[str]]] = []
     in_sections = False
@@ -607,8 +653,18 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
         for md_path in md_files:
             relpath = md_path.relative_to(paths.root).as_posix()
             size_bytes = md_path.stat().st_size
-            raw_text = md_path.read_text(encoding="utf-8", errors="replace")
-            meta, body = _safe_parse_frontmatter(raw_text)
+
+            # Read only the head first: tier/date filters usually reject before the full read.
+            head_text, head_is_complete = _read_text_head(md_path)
+            head_parsed = None if head_is_complete else _parse_head_frontmatter(head_text)
+            body: str | None
+            if head_is_complete:
+                meta, body = _safe_parse_frontmatter(head_text)
+            elif head_parsed is not None:
+                meta, body = head_parsed[0], None
+            else:
+                raw_text = md_path.read_text(encoding="utf-8", errors="replace")
+                meta, body = _safe_parse_frontmatter(raw_text)
 
             signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
             if signal_tier not in allowed_tiers:
@@ -622,6 +678,27 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
                 since=since,
                 until=until,
             ):
+                continue
+
+            if body is None and head_parsed is not None:
+                raw_text = md_path.read_text(encoding="utf-8", errors="replace")
+                body_offset = head_parsed[1]
+                if raw_text.startswith(head_text[:body_offset]):
+                    body = raw_text[body_offset:].lstrip("\n")
+                else:
+                    # File changed between reads: re-run the full parse and filters.
+                    meta, body = _safe_parse_frontmatter(raw_text)
+                    signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
+                    created_at = _coerce_ts_str(meta.get("created_at"))
+                    updated_at = _coerce_ts_str(meta.get("updated_at"))
+                    if signal_tier not in allowed_tiers or not _passes_date_bounds(
+                        since_ts=updated_at,
+                        until_ts=created_at,
+                        since=since,
+                        until=until,
+                    ):
+                        continue
+            if body is None:
                 continue
 
             doc_id, title = _resolve_doc_identity(
@@ -721,7 +798,7 @@ def _scan_context_layer(paths: VaultPaths, spec: QuerySpec) -> list[ScannedDoc]:
         ):
             continue
 
-        cleaned_body = _CONTEXT_MARKER_LINE_RE.sub("", body.replace("\r\n", "\n"))
+        cleaned_body = _CONTEXT_MARKER_LINE_RE.sub("", _crlf_to_lf(body))
         doc_id, title = _resolve_doc_identity(
             meta,
             cleaned_body,

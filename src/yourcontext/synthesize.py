@@ -6,12 +6,11 @@ import hashlib
 import re
 import subprocess
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
-
-import yaml
 
 from yourcontext.config import LlmConfig, load_config
 from yourcontext.db import StateDB
@@ -25,6 +24,7 @@ from yourcontext.models import (
     parse_frontmatter_doc,
     render_frontmatter_doc,
     slugify,
+    yaml_safe_load,
 )
 from yourcontext.security import validate_loopback_url
 from yourcontext.vault import resolve_vault_paths
@@ -177,7 +177,7 @@ def _load_aliases(aliases_path: Path) -> tuple[dict[str, str], set[str]]:
     explicit_canonicals: set[str] = set()
     if not aliases_path.is_file():
         return alias_map, explicit_canonicals
-    raw = yaml.safe_load(aliases_path.read_text(encoding="utf-8"))
+    raw = yaml_safe_load(aliases_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         return alias_map, explicit_canonicals
     entities = raw.get("entities")
@@ -218,7 +218,7 @@ def _extract_id_list(raw_list: Any) -> set[str]:
 def _load_resolutions(resolutions_path: Path) -> _Resolutions:
     if not resolutions_path.is_file():
         return _Resolutions(conflicts={}, rejected_ids=set(), promoted_ids=set())
-    raw = yaml.safe_load(resolutions_path.read_text(encoding="utf-8"))
+    raw = yaml_safe_load(resolutions_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         return _Resolutions(conflicts={}, rejected_ids=set(), promoted_ids=set())
     raw_conflicts = raw.get("conflicts")
@@ -332,6 +332,64 @@ def _statements_conflict(a: Claim, b: Claim) -> bool:
     neg_a = bool(_NEGATION_RE.search(norm_a))
     neg_b = bool(_NEGATION_RE.search(norm_b))
     return neg_a != neg_b
+
+
+_CONFLICT_KINDS: frozenset[str] = frozenset({"preference", "rule", "decision"})
+
+
+class _ClaimPairIndex:
+    """Per-group precomputed claim features + inverted index over entities/content tokens.
+
+    `_has_topical_overlap` is False for any pair sharing no lowercase entity and no content
+    token, so only pairs co-occurring in a posting list can ever supersede or conflict.
+    Candidates are returned in ascending group order to preserve deterministic iteration.
+    """
+
+    __slots__ = ("_ents", "_toks", "_norms", "_negs", "_features", "_posting")
+
+    def __init__(self, claims: Sequence[Claim]) -> None:
+        self._ents = [frozenset(e.lower() for e in c.entities if e.strip()) for c in claims]
+        self._toks = [frozenset(_content_tokens(c)) for c in claims]
+        self._norms = [" ".join(c.statement.lower().split()) for c in claims]
+        self._negs = [bool(_NEGATION_RE.search(norm)) for norm in self._norms]
+        self._features: list[list[tuple[str, str]]] = []
+        self._posting: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for idx, (ents, toks) in enumerate(zip(self._ents, self._toks, strict=True)):
+            feats = [("e", e) for e in ents]
+            feats.extend(("t", t) for t in toks)
+            self._features.append(feats)
+            for feat in feats:
+                self._posting[feat].append(idx)
+
+    def candidates(self, idx: int) -> list[int]:
+        """Return sorted group indices sharing at least one entity/token with *idx*."""
+        found: set[int] = set()
+        for feat in self._features[idx]:
+            found.update(self._posting[feat])
+        return sorted(found)
+
+    def topical_overlap(self, i: int, j: int) -> bool:
+        """Precomputed equivalent of `_has_topical_overlap(claims[i], claims[j])`."""
+        if self._ents[i] & self._ents[j]:
+            return True
+        toks_a = self._toks[i]
+        toks_b = self._toks[j]
+        shared = toks_a & toks_b
+        if len(shared) >= 2:
+            return True
+        return len(shared) == 1 and min(len(toks_a), len(toks_b)) <= 3
+
+    def statements_conflict(self, a: Claim, i: int, b: Claim, j: int) -> bool:
+        """Precomputed equivalent of `_statements_conflict(a, b)`."""
+        if self._norms[i] == self._norms[j]:
+            return False
+        if not self.topical_overlap(i, j):
+            return False
+        if a.replaces_previous or b.replaces_previous:
+            return True
+        if a.kind not in _CONFLICT_KINDS:
+            return False
+        return self._negs[i] != self._negs[j]
 
 
 def _conflict_id_for_claims(claims: list[Claim]) -> str:
@@ -738,39 +796,50 @@ def run_synthesize(
 
     for (_subj_lower, kind), group in sorted(groups.items()):
         # 1. Unambiguous temporal superseding (requires strict ISO dates + topical overlap!)
+        # Singleton groups have no pairs; larger groups only inspect feature-sharing pairs.
+        pair_index = _ClaimPairIndex(group) if len(group) > 1 else None
         superseded_ids: set[str] = set()
-        for newer in group:
-            if not newer.replaces_previous or not newer.valid_from:
-                continue
-            for older in group:
-                if older.id == newer.id or older.id in superseded_ids:
+        if pair_index is not None:
+            for newer_idx, newer in enumerate(group):
+                if not newer.replaces_previous or not newer.valid_from:
                     continue
-                if (
-                    older.valid_from
-                    and older.valid_from < newer.valid_from
-                    and _has_topical_overlap(newer, older)
-                ):
-                    superseded_ids.add(older.id)
-                    disposition[older.id] = f"superseded_by:{newer.id}"
-                    superseded_count += 1
+                for older_idx in pair_index.candidates(newer_idx):
+                    older = group[older_idx]
+                    if older.id == newer.id or older.id in superseded_ids:
+                        continue
+                    if (
+                        older.valid_from
+                        and older.valid_from < newer.valid_from
+                        and pair_index.topical_overlap(newer_idx, older_idx)
+                    ):
+                        superseded_ids.add(older.id)
+                        disposition[older.id] = f"superseded_by:{newer.id}"
+                        superseded_count += 1
 
-        remaining = [c for c in group if c.id not in superseded_ids]
-        if not remaining:
+        remaining_positions = [
+            pos for pos, c in enumerate(group) if c.id not in superseded_ids
+        ]
+        if not remaining_positions:
             continue
 
         # 2. Direct (non-transitive) conflict clustering with topical overlap guard
         visited: set[str] = set()
-        for idx, base in enumerate(remaining):
+        for base_pos in remaining_positions:
+            base = group[base_pos]
             if base.id in visited:
                 continue
             cluster = [base]
             visited.add(base.id)
-            for other in remaining[idx + 1 :]:
-                if other.id in visited:
-                    continue
-                if _statements_conflict(base, other):
-                    cluster.append(other)
-                    visited.add(other.id)
+            if pair_index is not None:
+                for other_pos in pair_index.candidates(base_pos):
+                    if other_pos <= base_pos:
+                        continue
+                    other = group[other_pos]
+                    if other.id in superseded_ids or other.id in visited:
+                        continue
+                    if pair_index.statements_conflict(base, base_pos, other, other_pos):
+                        cluster.append(other)
+                        visited.add(other.id)
 
             subj_key = (base.subject_kind, base.subject.lower())
             if subj_key not in subject_display_name or base.subject[0].isupper():

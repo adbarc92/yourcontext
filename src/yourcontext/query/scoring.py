@@ -12,6 +12,9 @@ from yourcontext.query.scanner import QueryUnit, ScannedClaim, ScannedDoc, ScanR
 from yourcontext.query.spec import QuerySpec, WeightedTerm, compile_term_pattern
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_TOKEN_CI_RE = re.compile(r"[a-zA-Z0-9]+")
+# Non-ASCII code points whose `str.lower()` expansion introduces ASCII letters.
+_LOWER_TO_ASCII_CHARS: tuple[str, ...] = ("İ", "K")
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 _TABLE_SEP_RE = re.compile(
@@ -84,6 +87,9 @@ class _PoolStats:
     avgdl: float
     anchor_idfs: tuple[float, ...]
     booster_idfs: tuple[float, ...]
+    # Sparse per-term `pool_unit_index -> tf` maps computed in the same pass as the IDFs.
+    anchor_tfs: tuple[dict[int, int], ...] = ()
+    booster_tfs: tuple[dict[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,14 @@ def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
+def _token_count(text: str) -> int:
+    """Return `len(_tokenize(text))` without materializing a lowercased copy."""
+    for ch in _LOWER_TO_ASCII_CHARS:
+        if ch in text:
+            return len(_TOKEN_RE.findall(text.lower()))
+    return len(_TOKEN_CI_RE.findall(text))
+
+
 def _compute_pool_stats(
     units: Sequence[QueryUnit],
     matchers: _CompiledMatchers,
@@ -173,20 +187,39 @@ def _compute_pool_stats(
                 avgdl=1.0,
                 anchor_idfs=tuple(0.0 for _ in matchers.anchors),
                 booster_idfs=tuple(0.0 for _ in matchers.boosters),
+                anchor_tfs=tuple({} for _ in matchers.anchors),
+                booster_tfs=tuple({} for _ in matchers.boosters),
             ),
             [],
         )
 
-    dls = [len(_tokenize(u.text)) for u in units]
+    texts = [u.text for u in units]
+    dls = [_token_count(t) for t in texts]
     avgdl = max(1.0, sum(dls) / n_units)
 
-    def _idf_for(ct: _CompiledTerm) -> float:
-        df = sum(1 for u in units if ct.pattern.search(u.text) is not None)
-        return math.log(1.0 + (n_units - df + 0.5) / (df + 0.5))
+    def _idf_and_tfs(ct: _CompiledTerm) -> tuple[float, dict[int, int]]:
+        # `findall` is non-empty exactly when `search` matches, so one pass yields df and tf.
+        findall = ct.pattern.findall
+        tfs: dict[int, int] = {}
+        for idx, text in enumerate(texts):
+            tf = len(findall(text))
+            if tf:
+                tfs[idx] = tf
+        df = len(tfs)
+        return (math.log(1.0 + (n_units - df + 0.5) / (df + 0.5)), tfs)
 
-    anchor_idfs = tuple(_idf_for(ct) for ct in matchers.anchors)
-    booster_idfs = tuple(_idf_for(ct) for ct in matchers.boosters)
-    return (_PoolStats(avgdl=avgdl, anchor_idfs=anchor_idfs, booster_idfs=booster_idfs), dls)
+    anchor_pairs = [_idf_and_tfs(ct) for ct in matchers.anchors]
+    booster_pairs = [_idf_and_tfs(ct) for ct in matchers.boosters]
+    return (
+        _PoolStats(
+            avgdl=avgdl,
+            anchor_idfs=tuple(idf for idf, _ in anchor_pairs),
+            booster_idfs=tuple(idf for idf, _ in booster_pairs),
+            anchor_tfs=tuple(tfs for _, tfs in anchor_pairs),
+            booster_tfs=tuple(tfs for _, tfs in booster_pairs),
+        ),
+        dls,
+    )
 
 
 def _bm25_tf(tf: int, dl: int, avgdl: float, k1: float, b: float) -> float:
@@ -214,22 +247,34 @@ def _score_unit(
     signal_tier: SignalTier,
     title_matched_anchors: frozenset[str],
     doc_unit_count: int,
+    pool_idx: int | None = None,
 ) -> _ScoredUnit | None:
     scoring = spec.scoring
     k1 = scoring.bm25_k1
     b = scoring.bm25_b
+    tf_key = -1 if pool_idx is None else pool_idx
+    sparse_anchors = pool_idx is not None and len(stats.anchor_tfs) == len(matchers.anchors)
+    sparse_boosters = pool_idx is not None and len(stats.booster_tfs) == len(matchers.boosters)
 
     score = 0.0
     unit_anchors: list[str] = []
-    for ct, idf in zip(matchers.anchors, stats.anchor_idfs, strict=True):
-        tf = len(ct.pattern.findall(unit.text))
+    for a_idx, (ct, idf) in enumerate(zip(matchers.anchors, stats.anchor_idfs, strict=True)):
+        tf = (
+            stats.anchor_tfs[a_idx].get(tf_key, 0)
+            if sparse_anchors
+            else len(ct.pattern.findall(unit.text))
+        )
         if tf > 0:
             unit_anchors.append(ct.term)
             score += ct.weight * idf * _bm25_tf(tf, dl, stats.avgdl, k1, b)
 
     unit_boosters: list[str] = []
-    for ct, idf in zip(matchers.boosters, stats.booster_idfs, strict=True):
-        tf = len(ct.pattern.findall(unit.text))
+    for b_idx, (ct, idf) in enumerate(zip(matchers.boosters, stats.booster_idfs, strict=True)):
+        tf = (
+            stats.booster_tfs[b_idx].get(tf_key, 0)
+            if sparse_boosters
+            else len(ct.pattern.findall(unit.text))
+        )
         if tf > 0:
             unit_boosters.append(ct.term)
             score += ct.weight * idf * _bm25_tf(tf, dl, stats.avgdl, k1, b)
@@ -567,6 +612,89 @@ def _is_near_duplicate(
     return any(_jaccard_similarity(shingles, prev) >= threshold for prev in kept_shingles)
 
 
+class _NearDupeIndex:
+    """Exact prefix-filtered inverted index equivalent to `_is_near_duplicate` over kept sets.
+
+    Shingles are interned to compact int IDs (collision-free) and each kept set indexes only
+    its sorted prefix. If `J(A, B) >= t`, the smallest shared ID lies within both prefixes, so
+    probing a candidate's prefix finds every kept set that could pass. Prefix lengths and the
+    length filter use a 1-element safety margin so float rounding can never drop a true match;
+    survivors are then verified with the exact same Jaccard arithmetic as `_jaccard_similarity`.
+    """
+
+    __slots__ = ("_threshold", "_intern", "_posting", "_kept")
+
+    def __init__(self, threshold: float) -> None:
+        self._threshold = threshold
+        self._intern: dict[tuple[str, ...], int] = {}
+        self._posting: dict[int, list[int]] = {}
+        self._kept: list[frozenset[int]] = []
+
+    def _encode(self, shingles: frozenset[tuple[str, ...]]) -> list[int]:
+        intern = self._intern
+        ids: list[int] = []
+        for sh in shingles:
+            sid = intern.get(sh)
+            if sid is None:
+                sid = len(intern)
+                intern[sh] = sid
+            ids.append(sid)
+        ids.sort()
+        return ids
+
+    def _prefix_len(self, size: int) -> int:
+        min_overlap = max(1, math.ceil(self._threshold * size) - 1)
+        return size - min_overlap + 1
+
+    def check_and_add(self, shingles: frozenset[tuple[str, ...]]) -> bool:
+        """Return True if *shingles* is a near-duplicate of a kept set; otherwise keep it."""
+        if not shingles:
+            # Empty sets have Jaccard 0.0 against everything and can never match later sets.
+            return False
+
+        threshold = self._threshold
+        ids = self._encode(shingles)
+        size = len(ids)
+        prefix = ids[: self._prefix_len(size)]
+        posting = self._posting
+        kept = self._kept
+
+        cand_set: frozenset[int] | None = None
+        min_len = threshold * size - 1.0
+        max_len = size / threshold + 1.0
+        seen: set[int] = set()
+        for sid in prefix:
+            plist = posting.get(sid)
+            if plist is None:
+                continue
+            for k in plist:
+                if k in seen:
+                    continue
+                seen.add(k)
+                prev = kept[k]
+                prev_len = len(prev)
+                if prev_len < min_len or prev_len > max_len:
+                    continue
+                if cand_set is None:
+                    cand_set = frozenset(ids)
+                intersection = len(cand_set & prev)
+                if intersection == 0:
+                    continue
+                union = size + prev_len - intersection
+                if intersection / union >= threshold:
+                    return True
+
+        kept_idx = len(kept)
+        kept.append(cand_set if cand_set is not None else frozenset(ids))
+        for sid in prefix:
+            plist = posting.get(sid)
+            if plist is None:
+                posting[sid] = [kept_idx]
+            else:
+                plist.append(kept_idx)
+        return False
+
+
 def _build_doc_excerpts(
     doc: ScannedDoc,
     scored_units: list[_ScoredUnit],
@@ -678,6 +806,7 @@ def _score_docs(
 
     for doc in scan.docs:
         n_doc_units = len(doc.units)
+        doc_start = dl_cursor
         doc_dls = dls[dl_cursor : dl_cursor + n_doc_units]
         dl_cursor += n_doc_units
 
@@ -701,6 +830,7 @@ def _score_docs(
                 signal_tier=doc.signal_tier,
                 title_matched_anchors=title_matched_anchors,
                 doc_unit_count=n_doc_units,
+                pool_idx=doc_start + pos,
             )
             if scored is not None:
                 scored_units.append(scored)
@@ -725,18 +855,16 @@ def _score_docs(
     candidates.sort(key=lambda c: c.doc.updated_at, reverse=True)
     candidates.sort(key=lambda c: c.best_score, reverse=True)
 
-    kept_shingles: list[frozenset[tuple[str, ...]]] = []
+    dupe_index = _NearDupeIndex(spec.extraction.near_dupe_threshold)
     surviving: list[tuple[ScannedDoc, float, list[MatchedExcerpt]]] = []
     duplicates_collapsed = 0
-    threshold = spec.extraction.near_dupe_threshold
 
     for cand in candidates:
         kept_excerpts: list[MatchedExcerpt] = []
         for built in cand.built_excerpts:
-            if _is_near_duplicate(built.shingles, kept_shingles, threshold):
+            if dupe_index.check_and_add(built.shingles):
                 duplicates_collapsed += 1
                 continue
-            kept_shingles.append(built.shingles)
             kept_excerpts.append(built.excerpt)
 
         if not kept_excerpts:
@@ -780,7 +908,7 @@ def _score_claims(
     stats, dls = _compute_pool_stats(claim_units, matchers)
 
     candidates: list[_CandidateClaim] = []
-    for claim, dl in zip(scan.claims, dls, strict=True):
+    for claim_idx, (claim, dl) in enumerate(zip(scan.claims, dls, strict=True)):
         scored = _score_unit(
             pos=0,
             unit=claim.unit,
@@ -791,6 +919,7 @@ def _score_claims(
             signal_tier="A",
             title_matched_anchors=frozenset(),
             doc_unit_count=1,
+            pool_idx=claim_idx,
         )
         if scored is None:
             continue
@@ -809,16 +938,14 @@ def _score_claims(
     candidates.sort(key=lambda c: c.claim.timestamp, reverse=True)
     candidates.sort(key=lambda c: c.score, reverse=True)
 
-    kept_shingles: list[frozenset[tuple[str, ...]]] = []
+    dupe_index = _NearDupeIndex(spec.extraction.near_dupe_threshold)
     surviving: list[_CandidateClaim] = []
     duplicates_collapsed = 0
-    threshold = spec.extraction.near_dupe_threshold
 
     for cand in candidates:
-        if _is_near_duplicate(cand.shingles, kept_shingles, threshold):
+        if dupe_index.check_and_add(cand.shingles):
             duplicates_collapsed += 1
             continue
-        kept_shingles.append(cand.shingles)
         surviving.append(cand)
 
     matched_claims = [

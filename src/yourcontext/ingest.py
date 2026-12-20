@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import shutil
 import tempfile
 import zipfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +38,8 @@ DEFAULT_ADAPTERS: tuple[SourceAdapter, ...] = (
 
 _BINARY_ASSET_WITH_TEXT_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".doc"})
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")
+_INMEMORY_ZIP_MEMBER_BYTES = 16 * 1024 * 1024
+_MAX_CACHED_ZIP_HANDLES = 32
 
 
 @dataclass(frozen=True)
@@ -89,21 +92,83 @@ def _find_zip_member_info(zf: zipfile.ZipFile, normalized_relpath: str) -> zipfi
         raise KeyError(f"Zip member not found: {normalized_relpath}") from None
 
 
+class _ZipHandleCache:
+    """Bounded cache of open `ZipFile` handles plus normalized member maps for one run."""
+
+    def __init__(self, max_handles: int = _MAX_CACHED_ZIP_HANDLES) -> None:
+        self._max_handles = max(1, max_handles)
+        self._handles: dict[Path, tuple[zipfile.ZipFile, dict[str, zipfile.ZipInfo]]] = {}
+
+    def get(self, src_path: Path) -> tuple[zipfile.ZipFile, dict[str, zipfile.ZipInfo]]:
+        cached = self._handles.get(src_path)
+        if cached is not None:
+            return cached
+        zf = zipfile.ZipFile(src_path, "r")
+        normalized: dict[str, zipfile.ZipInfo] = {}
+        for info in zf.infolist():
+            # First match wins, mirroring the linear fallback scan in `_find_zip_member_info`.
+            normalized.setdefault(info.filename.replace("\\", "/"), info)
+        if len(self._handles) >= self._max_handles:
+            oldest = next(iter(self._handles))
+            self._handles.pop(oldest)[0].close()
+        cached = (zf, normalized)
+        self._handles[src_path] = cached
+        return cached
+
+    def close(self) -> None:
+        handles = list(self._handles.values())
+        self._handles.clear()
+        for zf, _ in handles:
+            with suppress(Exception):
+                zf.close()
+
+
+def _lookup_zip_member_info(
+    zf: zipfile.ZipFile,
+    normalized: dict[str, zipfile.ZipInfo],
+    normalized_relpath: str,
+) -> zipfile.ZipInfo:
+    try:
+        return zf.getinfo(normalized_relpath)
+    except KeyError:
+        info = normalized.get(normalized_relpath)
+        if info is None:
+            raise KeyError(f"Zip member not found: {normalized_relpath}") from None
+        return info
+
+
 @contextmanager
-def _open_entry_stream(entry: ManifestEntry) -> Iterator[BinaryIO]:
+def _zip_member_stream(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> Iterator[BinaryIO]:
+    if info.file_size <= _INMEMORY_ZIP_MEMBER_BYTES:
+        with io.BytesIO(zf.read(info)) as buf:
+            yield buf
+        return
+    with tempfile.SpooledTemporaryFile(max_size=_INMEMORY_ZIP_MEMBER_BYTES) as spooled:
+        with zf.open(info, "r") as member:
+            shutil.copyfileobj(member, spooled, length=1024 * 1024)
+        spooled.seek(0)
+        yield spooled  # type: ignore[misc]
+
+
+@contextmanager
+def _open_entry_stream(
+    entry: ManifestEntry,
+    zip_cache: _ZipHandleCache | None = None,
+) -> Iterator[BinaryIO]:
     src_path = _resolve_source_path(entry)
     if entry.is_zip_member:
         if _is_zip_slip(entry.relpath):
             raise ValueError(f"Refusing zip-slip member: {entry.relpath}")
+        if zip_cache is not None:
+            cached_zf, normalized = zip_cache.get(src_path)
+            info = _lookup_zip_member_info(cached_zf, normalized, entry.relpath)
+            with _zip_member_stream(cached_zf, info) as stream:
+                yield stream
+            return
         with zipfile.ZipFile(src_path, "r") as zf:
             info = _find_zip_member_info(zf, entry.relpath)
-            with (
-                zf.open(info, "r") as member,
-                tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as spooled,
-            ):
-                shutil.copyfileobj(member, spooled, length=1024 * 1024)
-                spooled.seek(0)
-                yield spooled  # type: ignore[misc]
+            with _zip_member_stream(zf, info) as stream:
+                yield stream
         return
 
     with src_path.open("rb") as fh:
@@ -126,6 +191,7 @@ def _store_raw_asset(
     raw_mode: RawMode,
     *,
     existing_stream: BinaryIO | None = None,
+    zip_cache: _ZipHandleCache | None = None,
 ) -> tuple[str | None, bool]:
     """Store or reference a raw asset in `00_raw/assets/<sha[:2]>/<sha><ext>`.
 
@@ -161,7 +227,10 @@ def _store_raw_asset(
                 shutil.copyfileobj(existing_stream, out_fh, length=1024 * 1024)
             existing_stream.seek(0)
         else:
-            with _open_entry_stream(entry) as src_stream, tmp_dest.open("wb") as out_fh:
+            with (
+                _open_entry_stream(entry, zip_cache) as src_stream,
+                tmp_dest.open("wb") as out_fh,
+            ):
                 shutil.copyfileobj(src_stream, out_fh, length=1024 * 1024)
         tmp_dest.replace(dest)
         return (rel_asset, True)
@@ -240,6 +309,7 @@ def run_ingest(
 
     db = ManifestDB(paths.manifest_db_path)
     error_lines: list[str] = []
+    zip_cache = _ZipHandleCache()
     try:
         db.init_schema()
         if run_id is None:
@@ -294,7 +364,9 @@ def run_ingest(
             entries_scanned += 1
             if entry.adapter_bucket == "binary_asset":
                 try:
-                    _, stored = _store_raw_asset(entry, paths, effective_raw_mode)
+                    _, stored = _store_raw_asset(
+                        entry, paths, effective_raw_mode, zip_cache=zip_cache
+                    )
                     if stored:
                         assets_stored += 1
                 except Exception as exc:
@@ -308,7 +380,7 @@ def run_ingest(
             )
 
             try:
-                with _open_entry_stream(entry) as stream:
+                with _open_entry_stream(entry, zip_cache) as stream:
                     asset_ref: str | None = None
                     if needs_asset:
                         try:
@@ -317,6 +389,7 @@ def run_ingest(
                                 paths,
                                 effective_raw_mode,
                                 existing_stream=stream if entry.is_zip_member else None,
+                                zip_cache=zip_cache,
                             )
                             if stored:
                                 assets_stored += 1
@@ -389,6 +462,7 @@ def run_ingest(
 
         db.commit()
     finally:
+        zip_cache.close()
         db.close()
 
     if error_lines:

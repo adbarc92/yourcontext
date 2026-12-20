@@ -94,31 +94,35 @@ def _render_overflow_rows(omitted: list[_ContextEntry], max_bytes: int) -> str:
     if not omitted or max_bytes <= 0:
         return ""
     table_header = "## Additional Context Index\n\n| File | Summary |\n|---|---|"
-    if len(table_header.encode("utf-8")) > max_bytes:
+    header_bytes = len(table_header.encode("utf-8"))
+    if header_bytes > max_bytes:
         return ""
 
     rows: list[str] = []
+    # Running UTF-8 size of "\n".join([table_header, *rows]) (O(N) instead of re-joining).
+    joined_bytes = header_bytes
     for idx, item in enumerate(omitted):
         safe_summary = item.summary.replace("|", "\\|").replace("\n", " ")[:120]
         row = f"| `20_context/{item.relpath}` | {safe_summary} |"
+        row_bytes = len(row.encode("utf-8"))
         remaining_after = len(omitted) - idx - 1
         tail_row = (
             f"| _...and {remaining_after} more files in `20_context/`_ | Browse `20_context/` |"
             if remaining_after > 0
             else ""
         )
-        candidate_lines = [table_header, *rows, row]
+        candidate_bytes = joined_bytes + 1 + row_bytes
         if tail_row:
-            candidate_lines.append(tail_row)
-        if len("\n".join(candidate_lines).encode("utf-8")) <= max_bytes:
+            candidate_bytes += 1 + len(tail_row.encode("utf-8"))
+        if candidate_bytes <= max_bytes:
             rows.append(row)
+            joined_bytes += 1 + row_bytes
         else:
             unlisted = len(omitted) - idx
             summary_row = (
                 f"| _...and {unlisted} more files in `20_context/`_ | Browse `20_context/` |"
             )
-            with_summary = "\n".join([table_header, *rows, summary_row])
-            if len(with_summary.encode("utf-8")) <= max_bytes:
+            if joined_bytes + 1 + len(summary_row.encode("utf-8")) <= max_bytes:
                 rows.append(summary_row)
             break
 

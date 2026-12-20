@@ -89,10 +89,11 @@ def _minhash_signature(
     if not words:
         return frozenset()
     if len(words) < shingle_k:
-        shingles = [" ".join(words)]
+        shingles = {" ".join(words)}
     else:
         limit = min(len(words) - shingle_k + 1, 2000)
-        shingles = [" ".join(words[i : i + shingle_k]) for i in range(limit)]
+        # Deduplicate before hashing: repeated shingles map to the same hash anyway.
+        shingles = {" ".join(words[i : i + shingle_k]) for i in range(limit)}
 
     hashes: set[int] = set()
     for sh in shingles:
@@ -205,6 +206,8 @@ def run_tier(
     try:
         db.init_schema()
         existing_rows = {row.doc_id: row for row in db.list_archive_docs()}
+        # Rows already written this run may differ from the startup snapshot (duplicate IDs).
+        touched_existing_ids: set[str] = set()
         pending_ops = 0
 
         for idx, md_path in enumerate(archive_files, start=1):
@@ -244,8 +247,14 @@ def run_tier(
                         existing, archive_relpath=rel, signal_tier=tier, token_estimate=token_est
                     )
                     db.upsert_archive_doc(refreshed, commit=False)
-                else:
+                elif (
+                    doc_id in touched_existing_ids
+                    or existing.signal_tier != tier
+                    or existing.token_estimate != token_est
+                ):
                     db.update_archive_tier(doc_id, tier, token_est, commit=False)
+                # else: the indexed row already matches (first touch this run), skip the UPDATE.
+                touched_existing_ids.add(doc_id)
             else:
                 db.upsert_archive_doc(
                     ArchiveDocRow(
