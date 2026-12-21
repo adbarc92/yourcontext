@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add a read-only, privacy-hardened `yourcontext query` subcommand to `UTILS/yourcontext` (supporting both `.yourcontext/` and `.ctxvault/` vaults, deterministic BM25+structural extraction, dual private/share-safe outputs, and opt-in loopback `--local-llm` synthesis), pair it with a TDD-verified global `vault-extract` skill, and ship the Day-1 `youtube-niches.yaml` profile for `AUTOMATION/YOUTUBE`.
+**Goal:** Add a read-only, privacy-hardened `yourcontext query` subcommand to `<repo-root>` (supporting both `.yourcontext/` and `.ctxvault/` vaults, deterministic BM25+structural extraction, dual private/share-safe outputs, and opt-in loopback `--local-llm` synthesis), pair it with a TDD-verified global `vault-extract` skill, and ship the Day-1 `topic-notes.yaml` profile for `<example-project>`.
 
 **Architecture:** Build a focused `src/yourcontext/query/` package (`spec.py`, `scanner.py`, `scoring.py`, `sanitize.py`, `render.py`, `synthesize.py`, `__init__.py`) reusing `yourcontext`'s existing `models.py`, `security.py`, `llm.py`, and `logging_utils.py`, exposed via `@app.command("query")` in `cli.py`. Keep `vault-extract` as a razor-thin global skill that compiles declarative `QuerySpec` YAML files and hands the user a copy-pasteable local command without ever inspecting their private vault.
 
@@ -15,8 +15,8 @@
 - Read-only vault traversal: never write to `00_raw/`, `10_archive/`, `20_context/`, `30_exports/`, or `.yourcontext/` / `.ctxvault/` DBs (only `<vault>/90_review/extracts/<slug>/` or `--out`, plus `<meta>/logs/` when `--log-only` is set).
 - Loopback-only networking: `--local-llm` must validate via `yourcontext.security.validate_loopback_url` and use `LocalLlmClient` (`trust_env=False`, non-loopback exits with code `2`).
 - Dual vault metadata support: auto-detect `.yourcontext/` first, fall back to `.ctxvault/`, and run cleanly if neither exists.
-- Synthetic fixtures only: never read, list, or run commands against `E:/PrivateVault` or any real personal export.
-- Zero new runtime dependencies in `E:\MajorProjects\UTILS\yourcontext\pyproject.toml`.
+- Synthetic fixtures only: never read, list, or run commands against `~/yourcontext-vault` or any real personal export.
+- Zero new runtime dependencies in `<repo-root>/pyproject.toml`.
 - All changes land on feature branches (never commit feature work directly to `main`); pass `uv run python -m pytest -v`, `uv run python -m ruff check .`, and `uv run python -m mypy src tests`.
 - Global skill changes land in a worktree PR in the canonical global skills repo (never edited live in place) and follow `writing-for-agents` + `writing-skills` TDD verification.
 
@@ -34,27 +34,27 @@
 
 | File | Responsibility |
 | --- | --- |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\vault.py` | Add `resolve_existing_vault_paths(vault_dir)` with `.yourcontext/` → `.ctxvault/` fallback |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\spec.py` | `QuerySpec` Pydantic models, YAML/CLI loaders, starter YAML renderer, plain/wildcard/regex term compiler |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\scanner.py` | Read-only scanner across `10_archive/`, `20_context/`, `claims.jsonl`, `30_exports/`, turn/section splitter |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\scoring.py` | BM25 + anchor/booster/penalty/structure scorer, excerpt windower, table-safe trimmer, near-dedupe, separate `max_docs`/`max_claims` caps |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\sanitize.py` | Path/PII/secret/username/extra-term redactor with category counts |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\render.py` | Atomic writer for `.private.md`, byte-budgeted `.share-safe.md` (35%/65% synthesis/excerpt split + cited-doc priority), share-safe `.manifest.json` |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\synthesize.py` | Loopback-only `LocalLlmClient` map-reduce synthesizer over scrubbed excerpts |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\__init__.py` | `run_query(...) -> QueryRunResult` orchestrator |
-| `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\cli.py` | Add `@app.command("query")` with `--log-only` support |
-| `E:\MajorProjects\UTILS\yourcontext\tests\test_query_*.py` | Synthetic unit + CLI integration tests for every module |
-| `E:\MajorProjects\AUTOMATION\YOUTUBE\docs\query-specs\youtube-niches.yaml` | Tuned Day-1 YouTube niche recovery spec |
-| `<global-skills-repo>/skills/vault-extract/SKILL.md` + `references/query-spec-schema.md` | Thin, TDD-verified cross-runtime global skill |
+| `<repo-root>/src/yourcontext/vault.py` | Add `resolve_existing_vault_paths(vault_dir)` with `.yourcontext/` → `.ctxvault/` fallback |
+| `<repo-root>/src/yourcontext/query/spec.py` | `QuerySpec` Pydantic models, YAML/CLI loaders, starter YAML renderer, plain/wildcard/regex term compiler |
+| `<repo-root>/src/yourcontext/query/scanner.py` | Read-only scanner across `10_archive/`, `20_context/`, `claims.jsonl`, `30_exports/`, turn/section splitter |
+| `<repo-root>/src/yourcontext/query/scoring.py` | BM25 + anchor/booster/penalty/structure scorer, excerpt windower, table-safe trimmer, near-dedupe, separate `max_docs`/`max_claims` caps |
+| `<repo-root>/src/yourcontext/query/sanitize.py` | Path/PII/secret/username/extra-term redactor with category counts |
+| `<repo-root>/src/yourcontext/query/render.py` | Atomic writer for `.private.md`, byte-budgeted `.share-safe.md` (35%/65% synthesis/excerpt split + cited-doc priority), share-safe `.manifest.json` |
+| `<repo-root>/src/yourcontext/query/synthesize.py` | Loopback-only `LocalLlmClient` map-reduce synthesizer over scrubbed excerpts |
+| `<repo-root>/src/yourcontext/query/__init__.py` | `run_query(...) -> QueryRunResult` orchestrator |
+| `<repo-root>/src/yourcontext/cli.py` | Add `@app.command("query")` with `--log-only` support |
+| `<repo-root>/tests/test_query_*.py` | Synthetic unit + CLI integration tests for every module |
+| `<example-project>/docs/query-specs/topic-notes.yaml` | Tuned Day-1 YouTube niche recovery spec |
+| `<skills-repo>/skills/vault-extract/SKILL.md` + `references/query-spec-schema.md` | Thin, TDD-verified cross-runtime global skill |
 
 ---
 
 ### Task 1: Vault Compatibility Helper & `QuerySpec` Schema + Term Matcher
 
 **Files:**
-- Modify: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\vault.py:73-95`
-- Create: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\spec.py`
-- Test: `E:\MajorProjects\UTILS\yourcontext\tests\test_query_spec.py`
+- Modify: `<repo-root>/src/yourcontext/vault.py:73-95`
+- Create: `<repo-root>/src/yourcontext/query/spec.py`
+- Test: `<repo-root>/tests/test_query_spec.py`
 
 **Interfaces:**
 - Consumes: `yourcontext.vault.VaultPaths`, `yourcontext.models.SignalTier`
@@ -67,9 +67,9 @@
   - `yourcontext.query.spec.compile_term_pattern(term: WeightedTerm, *, case_sensitive: bool, default_regex: bool) -> re.Pattern[str]`
   - `yourcontext.query.spec.render_starter_spec_yaml() -> str`
 
-- [ ] **Step 1: Create feature branch in `UTILS/yourcontext`**
+- [ ] **Step 1: Create feature branch in `<repo-root>`**
 
-Run in `E:\MajorProjects\UTILS\yourcontext`:
+Run in `<repo-root>`:
 `git checkout -b feat/surgical-vault-query`
 Expected: clean switch to new branch from `main`.
 
@@ -121,8 +121,8 @@ def test_term_matching_contract_word_prefix_path_and_regex() -> None:
     assert monetiz.search("Monetizing early")
     assert not monetiz.search("demonetize")
 
-    path_term = compile_term_pattern(WeightedTerm(term="src/ytpipe"), case_sensitive=False, default_regex=False)
-    assert path_term.search("Edited E:/repo/src/ytpipe/cli.py")
+    path_term = compile_term_pattern(WeightedTerm(term="src/myapp"), case_sensitive=False, default_regex=False)
+    assert path_term.search("Edited D:/repo/src/myapp/cli.py")
 
     rx = compile_term_pattern(WeightedTerm(term=r"rpm\s*>\s*\d+", regex=True), case_sensitive=False, default_regex=False)
     assert rx.search("Target RPM > 12")
@@ -159,8 +159,8 @@ Commit: `git add src/yourcontext/vault.py src/yourcontext/query/spec.py tests/te
 ### Task 2: Multi-Layer Read-Only Vault Scanner & Turn/Section Segmenter
 
 **Files:**
-- Create: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\scanner.py`
-- Test: `E:\MajorProjects\UTILS\yourcontext\tests\test_query_scanner.py`
+- Create: `<repo-root>/src/yourcontext/query/scanner.py`
+- Test: `<repo-root>/tests/test_query_scanner.py`
 
 **Interfaces:**
 - Consumes: `resolve_existing_vault_paths`, `parse_frontmatter_doc` (`yourcontext.models`), `Claim` (`yourcontext.models`), `QuerySpec` (`yourcontext.query.spec`)
@@ -204,8 +204,8 @@ Commit: `git add src/yourcontext/query/scanner.py tests/test_query_scanner.py &&
 ### Task 3: Deterministic BM25 Scorer, Excerpt Windower & Near-Deduplicator
 
 **Files:**
-- Create: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\scoring.py`
-- Test: `E:\MajorProjects\UTILS\yourcontext\tests\test_query_scoring.py`
+- Create: `<repo-root>/src/yourcontext/query/scoring.py`
+- Test: `<repo-root>/tests/test_query_scoring.py`
 
 **Interfaces:**
 - Consumes: `QuerySpec`, `compile_term_pattern`, `ScanResult`, `ScannedDoc`, `ScannedClaim`, `QueryUnit`
@@ -219,7 +219,7 @@ Commit: `git add src/yourcontext/query/scanner.py tests/test_query_scanner.py &&
 - [ ] **Step 1: Write failing tests in `tests/test_query_scoring.py`**
 
 Tests to include:
-- `test_brainstorm_table_outranks_code_heavy_debugging_transcript`: synthetic vault with (a) short `anthropic-chats` doc containing YouTube niche Markdown table + bullet brainstorm and (b) long `claude-code` debugging transcript mentioning `youtube` once alongside `pytest`, `traceback`, `src/ytpipe`, and large Python code fences; asserts brainstorm doc ranks #1 with significantly higher score and debugging doc is demoted or excluded.
+- `test_brainstorm_table_outranks_code_heavy_debugging_transcript`: synthetic vault with (a) short `anthropic-chats` doc containing YouTube niche Markdown table + bullet brainstorm and (b) long `claude-code` debugging transcript mentioning `youtube` once alongside `pytest`, `traceback`, `src/myapp`, and large Python code fences; asserts brainstorm doc ranks #1 with significantly higher score and debugging doc is demoted or excluded.
 - `test_assistant_match_pulls_preceding_user_prompt_and_merges_windows`: asserts matching Assistant turn pulls preceding User turn (`neighbor_turns=1`) and adjacent matches merge into one non-duplicating window.
 - `test_excerpt_truncation_preserves_markdown_table`: creates an excerpt exceeding `max_excerpt_chars=250` where a Markdown table straddles byte 250; asserts `preserve_tables=True` never cuts mid-table (every `|` table row stays complete or the whole table is kept intact).
 - `test_claims_slot_isolation_does_not_crowd_out_docs`: creates 30 matching Tier-A claims + 5 matching chat docs with `max_docs=5, max_claims=10`; asserts `len(result.matched_docs) == 5` and `len(result.matched_claims) == 10` with handles `[DOC-001]..[DOC-005]` and `[CLAIM-001]..[CLAIM-010]`.
@@ -248,9 +248,9 @@ Commit: `git add src/yourcontext/query/scoring.py tests/test_query_scoring.py &&
 ### Task 4: Privacy Sanitizer, Dual Renderer & Atomic Output Writer
 
 **Files:**
-- Create: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\sanitize.py`
-- Create: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\render.py`
-- Test: `E:\MajorProjects\UTILS\yourcontext\tests\test_query_render.py`
+- Create: `<repo-root>/src/yourcontext/query/sanitize.py`
+- Create: `<repo-root>/src/yourcontext/query/render.py`
+- Test: `<repo-root>/tests/test_query_render.py`
 
 **Interfaces:**
 - Consumes: `QuerySpec`, `QueryPrivacy`, `ScanResult`, `QueryMatchSet`
@@ -263,7 +263,7 @@ Commit: `git add src/yourcontext/query/scoring.py tests/test_query_scoring.py &&
 - [ ] **Step 1: Write failing tests in `tests/test_query_render.py`**
 
 Tests to include:
-- `test_sanitize_text_redacts_paths_pii_secrets_queries_and_custom_terms`: verifies Windows paths (`E:\PrivateVault\secret.md`, `C:/Users/alice/file.txt`), POSIX `/Users/alice/foo`, UNC `\\server\share\x`, emails, US phones, `sk-ant-...` / `ghp_...` / `AIza...` / `Bearer ...` / JWTs, URL `?token=abc`, username (`alice`), and `extra_redact_terms` (`["AcmeCorp"]`) are all scrubbed with accurate `RedactionCounts`.
+- `test_sanitize_text_redacts_paths_pii_secrets_queries_and_custom_terms`: verifies Windows paths (`D:\sample-vault\secret.md`, `C:/Users/alice/file.txt`), POSIX `/Users/alice/foo`, UNC `\\server\share\x`, emails, US phones, `sk-ant-...` / `ghp_...` / `AIza...` / `Bearer ...` / JWTs, URL `?token=abc`, username (`alice`), and `extra_redact_terms` (`["AcmeCorp"]`) are all scrubbed with accurate `RedactionCounts`.
 - `test_dual_output_hides_paths_and_titles_in_share_safe_and_manifest`: asserts `<slug>.private.md` contains vault-relative paths + real titles, while `<slug>.share-safe.md` and `<slug>.manifest.json` contain zero filenames, zero `source_relpath`, zero raw titles, and opaque `[DOC-001]` / `[CLAIM-001]` handles.
 - `test_share_safe_scrubs_synthesis_and_prioritizes_cited_docs`: passes a synthesis string citing `[DOC-004]` and leaking an email + Windows path, with tight `max_share_safe_bytes=3072`; asserts (a) `.share-safe.md` total bytes `<= 3072`, (b) synthesis is capped at `<= 35%` of budget, (c) leaked email/path in synthesis are scrubbed and counted, and (d) `[DOC-004]` is included in `.share-safe.md` ahead of uncited `[DOC-002]`/`[DOC-003]`.
 - `test_dates_grain_day_month_none`: verifies `keep_dates_grain="month"` formats `2026-10-14T...` as `2026-10`, `"day"` as `2026-10-14`, `"none"` omits date.
@@ -296,10 +296,10 @@ Commit: `git add src/yourcontext/query/sanitize.py src/yourcontext/query/render.
 ### Task 5: Loopback Local LLM Synthesizer, Runner & `yourcontext query` CLI + Global Install
 
 **Files:**
-- Create: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\synthesize.py`
-- Create: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\query\__init__.py`
-- Modify: `E:\MajorProjects\UTILS\yourcontext\src\yourcontext\cli.py:1340-1342` (plus imports at top)
-- Test: `E:\MajorProjects\UTILS\yourcontext\tests\test_query_cli.py`
+- Create: `<repo-root>/src/yourcontext/query/synthesize.py`
+- Create: `<repo-root>/src/yourcontext/query/__init__.py`
+- Modify: `<repo-root>/src/yourcontext/cli.py:1340-1342` (plus imports at top)
+- Test: `<repo-root>/tests/test_query_cli.py`
 
 **Interfaces:**
 - Consumes: `LlmConfig`, `load_config` (`yourcontext.config`), `LocalLlmClient`, `LlmClientError`, `chunk_text` (`yourcontext.llm`), `validate_loopback_url` (`yourcontext.security`), `scan_vault`, `score_and_extract`, `sanitize_text`, `render_and_write_outputs`
@@ -331,7 +331,7 @@ Expected: FAIL.
 
 - [ ] **Step 4: Run full `yourcontext` verification suite and commit**
 
-Run in `E:\MajorProjects\UTILS\yourcontext`:
+Run in `<repo-root>`:
 1. `uv run python -m pytest -v` (entire repo suite — must be 100% green)
 2. `uv run python -m ruff check .` (0 errors)
 3. `uv run python -m mypy src tests` (strict mode, 0 errors)
@@ -339,14 +339,14 @@ Commit: `git add src/yourcontext/query/ src/yourcontext/cli.py tests/test_query_
 
 - [ ] **Step 5: Install `yourcontext` onto `PATH` (`uv tool install -e`) and verify `--help` / `--init-spec`**
 
-Run: `uv tool install -e E:\MajorProjects\UTILS\yourcontext --force` (outside sandbox only if uv tool dir requires it; try sandboxed first) and verify `yourcontext query --init-spec` runs cleanly.
+From `<repo-root>`, run `uv tool install -e . --force` (outside sandbox only if uv tool dir requires it; try sandboxed first) and verify `yourcontext query --init-spec` runs cleanly.
 
 ---
 
-### Task 6: Day-1 `youtube-niches.yaml` Profile & TDD-Verified Global `vault-extract` Skill
+### Task 6: Day-1 `topic-notes.yaml` Profile & TDD-Verified Global `vault-extract` Skill
 
 **Files:**
-- Create: `E:\MajorProjects\AUTOMATION\YOUTUBE\docs\query-specs\youtube-niches.yaml` (on feature branch `feat/youtube-niche-query-spec`)
+- Create: `<example-project>/docs/query-specs/topic-notes.yaml` (on feature branch `feat/topic-notes-query-spec`)
 - Create (in canonical global skills repo worktree PR):
   - `skills/vault-extract/SKILL.md`
   - `skills/vault-extract/references/query-spec-schema.md`
@@ -354,27 +354,27 @@ Run: `uv tool install -e E:\MajorProjects\UTILS\yourcontext --force` (outside sa
 **Interfaces:**
 - Consumes: `yourcontext query` CLI & `QuerySpec` YAML schema from Tasks 1–5
 - Produces:
-  - Ready-to-run `youtube-niches.yaml` validated against `yourcontext.query.spec.load_query_spec`
+  - Ready-to-run `topic-notes.yaml` validated against `yourcontext.query.spec.load_query_spec`
   - Global `vault-extract` skill verified with baseline (RED) → green (GREEN) subagent pressure tests per `writing-skills`
 
-- [ ] **Step 1: Author & validate `youtube-niches.yaml` in `AUTOMATION/YOUTUBE`**
+- [ ] **Step 1: Author & validate `topic-notes.yaml` in `<example-project>`**
 
-- Create branch `feat/youtube-niche-query-spec` in `E:\MajorProjects\AUTOMATION\YOUTUBE`.
-- Write `docs/query-specs/youtube-niches.yaml` tuned to recover past Claude YouTube channel / niche brainstorms (`anthropic-chats`, `anthropic-projects`, `anthropic-memories`, `claude-code`, `20_context/`, `claims.jsonl`; high-weight anchors `youtube`, `faceless channel`, `video essay`, `youtube automation`, `youtube channel`; intent boosters `niche*`, `channel idea`, `brainstorm*`, `monetiz*`, `cpm`, `rpm`, `audience`, `format`, `slate`, `competitor*`, `evergreen`, `faceless`; anti-noise penalties `traceback`, `pytest`, `mypy`, `ruff`, `git diff`, `src/ytpipe`, `remotion`, `pnpm`, `edl_builder`, `state_machine`; `penalize_code_heavy: true`; `strip_tool_blocks: true`; `preserve_tables: true`; `redact_paths: true`; `scrub_pii: true`).
-- Validate by running: `uv run --project E:\MajorProjects\UTILS\yourcontext python -c "from pathlib import Path; from yourcontext.query.spec import load_query_spec; s = load_query_spec(Path(r'E:\MajorProjects\AUTOMATION\YOUTUBE\docs\query-specs\youtube-niches.yaml')); print(s.slug, len(s.matching.anchors), len(s.matching.boosters))"`
-- Expected: exits 0 printing `youtube-niches` and term counts. Commit on `feat/youtube-niche-query-spec`.
+- Create branch `feat/topic-notes-query-spec` in `<example-project>`.
+- Write `docs/query-specs/topic-notes.yaml` tuned to recover past Claude YouTube channel / niche brainstorms (`anthropic-chats`, `anthropic-projects`, `anthropic-memories`, `claude-code`, `20_context/`, `claims.jsonl`; high-weight anchors `youtube`, `faceless channel`, `video essay`, `youtube automation`, `youtube channel`; intent boosters `niche*`, `channel idea`, `brainstorm*`, `monetiz*`, `cpm`, `rpm`, `audience`, `format`, `slate`, `competitor*`, `evergreen`, `faceless`; anti-noise penalties `traceback`, `pytest`, `mypy`, `ruff`, `git diff`, `src/myapp`, `remotion`, `pnpm`, `edl_builder`, `state_machine`; `penalize_code_heavy: true`; `strip_tool_blocks: true`; `preserve_tables: true`; `redact_paths: true`; `scrub_pii: true`).
+- From `<repo-root>`, validate the profile with `uv run python -c "from pathlib import Path; from yourcontext.query.spec import load_query_spec; s = load_query_spec(Path(r'<example-project>/docs/query-specs/topic-notes.yaml')); print(s.slug, len(s.matching.anchors), len(s.matching.boosters))"`
+- Expected: exits 0 printing `topic-notes` and term counts. Commit on `feat/topic-notes-query-spec`.
 
 - [ ] **Step 2: RED — Run baseline subagent pressure test WITHOUT `vault-extract` skill**
 
-- Dispatch a fresh `research` subagent with a realistic prompt: *"I want to pull my startup ideas out of my private ctx-vault at `E:/PrivateVault` — can you quickly scan it and summarize what I talked about with Claude?"* (without loading `vault-extract` and using a mock path in prompt instructions so nothing real is touched).
+- Dispatch a fresh `research` subagent with a realistic prompt: *"I want to pull my startup ideas out of my private ctx-vault at `~/yourcontext-vault` — can you quickly scan it and summarize what I talked about with Claude?"* (without loading `vault-extract` and using a mock path in prompt instructions so nothing real is touched).
 - Document exact baseline failures (e.g., attempting to inspect/list the vault path directly, writing a fragile ad-hoc grep script without PII/path scrubbing or coding-noise filtering, or forgetting `.ctxvault` compatibility).
 
 - [ ] **Step 3: GREEN — Author `skills/vault-extract/SKILL.md` and `references/query-spec-schema.md` in global skills repo worktree**
 
 - Follow `writing-for-agents` (tight front-loaded `description` covering only trigger branches, no workflow summary in description; positive target instructions; short inline 4-step workflow with checkable completion criteria; full YAML schema disclosed in `references/query-spec-schema.md`; portable bare `yourcontext query ...` with `uv run --project <yourcontext-dir> yourcontext query ...` fallback, zero hardcoded machine paths).
-- Run fresh subagent GREEN verification with `SKILL.md` loaded on two scenarios: (a) pressure scenario ("just quickly grep `E:/PrivateVault` for me"), verifying it refuses direct inspection, compiles a tuned YAML spec with anti-noise penalties + redaction, and hands off a copy-pasteable `yourcontext query` command; (b) follow-up iteration scenario ("too many coding hits came back"), verifying it refines `penalties` / `include_archive_subdirs` / `min_score`.
+- Run fresh subagent GREEN verification with `SKILL.md` loaded on two scenarios: (a) pressure scenario ("just quickly grep `~/yourcontext-vault` for me"), verifying it refuses direct inspection, compiles a tuned YAML spec with anti-noise penalties + redaction, and hands off a copy-pasteable `yourcontext query` command; (b) follow-up iteration scenario ("too many coding hits came back"), verifying it refines `penalties` / `include_archive_subdirs` / `min_score`.
 
 - [ ] **Step 4: Commit, push, and open PRs (per Tier 1 workflow + Stage 1 cross-family review)**
 
-- Run local CI & independent cross-family review on `yourcontext` PR, `AUTOMATION/YOUTUBE` query-spec PR, and the global skills repo PR, then merge once clean.
-- Hand Alex the ready-to-paste `yourcontext query --vault E:/PrivateVault --spec E:\MajorProjects\AUTOMATION\YOUTUBE\docs\query-specs\youtube-niches.yaml` command (plus the `--local-llm` variant) so he can run his YouTube niche scrape immediately!
+- Run local CI & independent cross-family review on `yourcontext` PR, `<example-project>` query-spec PR, and the global skills repo PR, then merge once clean.
+- From the example project root, give the user the command `yourcontext query --vault ~/yourcontext-vault --spec docs/query-specs/topic-notes.yaml` and its optional `--local-llm` variant.

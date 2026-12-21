@@ -104,7 +104,7 @@ reading the files it writes. We strongly recommend:
 
 ## 5. Backups & disclaimer
 
-yourcontext is a local tool provided under the MIT License **without warranty of any kind**.
+yourcontext is a local tool provided under the MITNC-1.0 license (`LicenseRef-MITNC-1.0`, see `LICENSE`) **without warranty of any kind**.
 Although source inputs are handled read-only, you are responsible for your own data:
 
 - Keep an independent backup of your original exports before you run any tool on them.

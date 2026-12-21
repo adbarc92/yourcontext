@@ -153,18 +153,18 @@ def test_term_matching_contract_word_prefix_path_and_regex() -> None:
     assert not monetiz.search("demonetize")
 
     path_term = compile_term_pattern(
-        WeightedTerm(term="src/ytpipe"),
+        WeightedTerm(term="src/myapp"),
         case_sensitive=False,
         default_regex=False,
     )
-    assert path_term.search("Edited E:/repo/src/ytpipe/cli.py")
+    assert path_term.search("Edited D:/repo/src/myapp/cli.py")
 
     symbol_term = compile_term_pattern(
         WeightedTerm(term="edl_builder"),
         case_sensitive=False,
         default_regex=False,
     )
-    assert symbol_term.search("from ytpipe import edl_builder")
+    assert symbol_term.search("from myapp import edl_builder")
 
     rx = compile_term_pattern(
         WeightedTerm(term=r"rpm\s*>\s*\d+", regex=True),

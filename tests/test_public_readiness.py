@@ -1,4 +1,4 @@
-"""Frozen oracle tests verifying public open-source readiness and zero personal leakage."""
+"""Frozen oracle tests verifying public release readiness and zero personal leakage."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = (
     "barclay",
     "nexus",
     "majorprojects",
+    "llm-suite",
+    "ytpipe",
     "35.6 gb",
     "35.83 gb",
     "privatevault",
@@ -27,7 +29,8 @@ FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = (
 
 def test_public_files_exist_and_pyproject_metadata_is_complete() -> None:
     license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
-    assert "MIT License" in license_text
+    assert "MITNC-1.0" in license_text
+    assert "LicenseRef-MITNC-1.0" in license_text
     assert "Permission is hereby granted" in license_text
 
     security_text = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
@@ -45,9 +48,10 @@ def test_public_files_exist_and_pyproject_metadata_is_complete() -> None:
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
-    assert "license" in project
+    assert project["license"] == {"text": "LicenseRef-MITNC-1.0"}
     assert project.get("keywords")
     assert project.get("classifiers")
+    assert "License :: OSI Approved :: MIT License" not in project["classifiers"]
     assert project.get("urls")
 
 
@@ -65,6 +69,8 @@ def test_public_docs_contain_zero_personal_references() -> None:
     for path in public_files:
         content_lower = path.read_text(encoding="utf-8").lower()
         for marker in FORBIDDEN_PERSONAL_MARKERS:
+            if path == REPO_ROOT / "LICENSE" and marker == "barclay":
+                continue  # Required copyright attribution in MITNC-1.0.
             assert marker not in content_lower, (
                 f"Personal marker {marker!r} leaked into {path.name}"
             )
@@ -74,6 +80,17 @@ def test_public_docs_contain_zero_personal_references() -> None:
         assert "ctx-vault" not in content_lower, (
             f"Stale working name 'ctx-vault' found in {path.name}"
         )
+
+
+def test_design_specs_and_plans_contain_zero_internal_leaks() -> None:
+    paths = sorted((REPO_ROOT / "docs" / "superpowers").rglob("*.md"))
+    assert paths
+    for path in paths:
+        content_lower = path.read_text(encoding="utf-8").lower()
+        for marker in (*FORBIDDEN_PERSONAL_MARKERS, "e:/"):
+            assert marker not in content_lower, (
+                f"Internal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
+            )
 
 
 def test_readme_covers_demo_guided_run_chatgpt_cross_platform_and_models() -> None:

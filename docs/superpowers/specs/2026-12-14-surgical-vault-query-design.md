@@ -3,14 +3,14 @@
 **Date:** 2026-12-14  
 **Status:** Ready for owner approval (builder-check completed 2026-12-14)  
 **Scope:** Two-part project:
-1. First-class `yourcontext query` subcommand in `E:\MajorProjects\UTILS\yourcontext`
-2. Thin, cross-runtime global skill `vault-extract` in the canonical skills repo (`llm-suite`) + ready-to-run `youtube-niches.yaml` profile for `E:\MajorProjects\AUTOMATION\YOUTUBE`
+1. First-class `yourcontext query` subcommand in `<repo-root>`
+2. Thin, cross-runtime global skill `vault-extract` in the canonical skills repo (`<skills-repo>`) + ready-to-run `topic-notes.yaml` profile for `<example-project>`
 
 ---
 
 ## 1. Intent & Why
 
-The immediate trigger is pivoting the YouTube automation pipeline (`ytpipe`) to a different niche by recovering YouTube channel and topic ideas previously brainstormed with Claude inside a private local vault (`E:/PrivateVault`). The broader, recurring need is **surgically extracting specific topics, brainstorms, decisions, or notes from a multi-GB personal AI archive without exposing the vault's directory structure, unrelated conversations, or personal data to a cloud coding agent.**
+A sample query recovers channel ideas from past conversations in a local vault (`~/yourcontext-vault`). The broader goal is **surgically extracting specific topics, brainstorms, decisions, or notes from a multi-GB personal AI archive without exposing the vault's directory structure, unrelated conversations, or personal data to a cloud coding agent.**
 
 Today, `yourcontext` runs a whole-vault pipeline (`triage → ingest → tier → extract → synthesize → export`) aimed at compiling general `CLAUDE.md` / `AGENTS.md` context bundles. It has no way to run a fast, targeted, topic-specific extraction across `10_archive/`, `20_context/`, and `claims.jsonl` that separates high-signal discussions (e.g., brainstorming tables and idea lists) from noisy coding transcripts and emits a share-safe brief ready to paste into a cloud chat.
 
@@ -25,7 +25,7 @@ Today, `yourcontext` runs a whole-vault pipeline (`triage → ingest → tier �
 - **Zero-leak dual output:** Always emit a private local dossier (with clickable vault links) AND a scrubbed, path-redacted, byte-budgeted share-safe brief that the owner can inspect and safely paste into a cloud agent.
 - **Opt-in local synthesis:** Support `--local-llm` strictly over loopback (`127.0.0.1` / `localhost` / `::1`, `trust_env=False`) to distill matched excerpts into a deduplicated comparison table or brief on local hardware.
 - **Reusable cross-project agent workflow:** A thin global skill (`vault-extract`) teaches any cloud agent to compile tailored `QuerySpec` files and hand the user a copy-pasteable local command without ever inspecting the private vault.
-- **Immediate first payload:** Ship a tuned `youtube-niches.yaml` spec so the YouTube channel pivot runs cleanly on Day 1.
+- **Example profile:** Use `topic-notes.yaml` to recover channel ideas from past conversations.
 
 ### Non-Goals
 - Full-text persistent search index (SQLite FTS5 / vector DB) — streaming scan over `10_archive/` + `20_context/` + `claims.jsonl` is fast enough without adding index staleness or schema migrations.
@@ -46,7 +46,7 @@ Today, `yourcontext` runs a whole-vault pipeline (`triage → ingest → tier �
 
 1. **Read-only vault traversal:** `yourcontext query` never writes to `00_raw/`, `10_archive/`, `20_context/`, `30_exports/`, or `.yourcontext/` / `.ctxvault/` state DBs (except `.yourcontext/logs/` when `--log-only` is active).
 2. **Loopback-only networking:** `--local-llm` reuses `yourcontext.security.validate_loopback_url` and `yourcontext.llm.LocalLlmClient` (`trust_env=False`, refuses non-loopback hosts with exit code 2).
-3. **Synthetic-fixtures-only verification:** No test, dev run, or agent command ever touches `E:/PrivateVault` or any real personal export. All unit/integration tests run on synthetic temp vaults covering both `.yourcontext/` and `.ctxvault/` layouts.
+3. **Synthetic-fixtures-only verification:** No test, dev run, or agent command ever touches `~/yourcontext-vault` or any real personal export. All unit/integration tests run on synthetic temp vaults covering both `.yourcontext/` and `.ctxvault/` layouts.
 4. **Tooling & quality gates (`yourcontext`):** Python 3.12+, `uv` only, zero new runtime dependencies (uses existing `pydantic`, `pyyaml`, `rich`, `typer`, `httpx`), passes `uv run python -m pytest -v`, `uv run python -m ruff check .`, and `uv run python -m mypy src tests` (strict mode).
 5. **Global skill discipline:** Skill authored via `writing-for-agents` (minimal context load, positive instructions, clear completion criteria) and TDD-verified via `writing-skills` (baseline failure → green pass with subagents). Lands via worktree PR in the canonical skills repo; never edited live in place.
 
@@ -56,8 +56,8 @@ Today, `yourcontext` runs a whole-vault pipeline (`triage → ingest → tier �
 
 | Approach | Summary | Trade-offs | Decision |
 | --- | --- | --- | --- |
-| **A. First-class `yourcontext query` + thin global `vault-extract` skill** | Build the query engine, sanitizer, and loopback synthesizer in `UTILS/yourcontext`; pair with a minimal global skill in `llm-suite` that authors YAML specs and enforces the privacy boundary. | Zero code duplication, reuses `security.py` / `models.py` / `llm.py` / CI, upgrades `yourcontext` as a product, tiny skill context load. Touches two repos and requires `yourcontext` installed or invoked via `uv run --project`. | **Selected by owner** |
-| **B. Self-contained global skill with bundled Python script** | Put a standalone stdlib+PyYAML script inside the `llm-suite` skill folder. | Single PR, zero dependency on `yourcontext` checkout on other machines; duplicates frontmatter/loopback-HTTP code and doesn't improve `yourcontext`. | Rejected |
+| **A. First-class `yourcontext query` + thin global `vault-extract` skill** | Build the query engine, sanitizer, and loopback synthesizer in `<repo-root>`; pair with a minimal global skill in `<skills-repo>` that authors YAML specs and enforces the privacy boundary. | Zero code duplication, reuses `security.py` / `models.py` / `llm.py` / CI, upgrades `yourcontext` as a product, tiny skill context load. Touches two repos and requires `yourcontext` installed or invoked via `uv run --project`. | **Selected by owner** |
+| **B. Self-contained global skill with bundled Python script** | Put a standalone stdlib+PyYAML script inside the `<skills-repo>` skill folder. | Single PR, zero dependency on `yourcontext` checkout on other machines; duplicates frontmatter/loopback-HTTP code and doesn't improve `yourcontext`. | Rejected |
 | **C. Pure prompt skill (ad-hoc scripts per query)** | `SKILL.md` instructs agents to write a fresh Python script each time. | High flexibility for odd queries, but repeats boilerplate and risks brittle PII scrubbing or noisy ranking on every run. | Rejected |
 
 ---
@@ -76,7 +76,7 @@ Today, `yourcontext` runs a whole-vault pipeline (`triage → ingest → tier �
 Accepted either as a YAML file (`--spec path/to/spec.yaml`) or synthesized from quick CLI flags (`--terms`, `--boost`, `--penalize`, `--sources`, `--tiers`, `--since`, `--until`, `--slug`). If both `--spec` and CLI flags are passed, CLI flags override the corresponding spec fields.
 
 ```yaml
-slug: youtube-niches
+slug: topic-notes
 intent: "Recover previously brainstormed YouTube channel niches, formats, and topic angles"
 
 scope:
@@ -132,7 +132,7 @@ matching:
       weight: -2.5
     - term: "git diff"
       weight: -2.0
-    - term: "src/ytpipe"
+    - term: "src/myapp"
       weight: -3.0
   case_sensitive: false
   use_regex: false                    # optional regex mode per term (individual terms may also set `regex: true`)
@@ -198,7 +198,7 @@ Each vault layer is read read-only and segmented into scorable `QueryUnit` objec
    - For plain terms (`regex: false`):
      - Alphanumeric words and multi-word phrases match on word boundaries (`\b...\b`), preventing false positives such as `"slate"` matching `"translate"`.
      - A trailing `*` enables word-prefix matching (`"monetiz*"` → `\bmonetiz[a-z0-9_]*`), cleanly matching stems without mid-word hits.
-     - Terms containing path or symbol separators (`/`, `\`, `.`, `_`, `-`, such as `"src/ytpipe"`) match as literal substrings (case-insensitive unless `case_sensitive: true`).
+     - Terms containing path or symbol separators (`/`, `\`, `.`, `_`, `-`, such as `"src/myapp"`) match as literal substrings (case-insensitive unless `case_sensitive: true`).
    - Terms with `regex: true` (or when `use_regex: true`) compile directly as Python regular expressions.
    - Tokenize unit text (after optional tool-block stripping) using lowercase word tokens (`[a-z0-9]+`).
    - Compute IDF across all candidate units in scope for every anchor and booster term/phrase, then score each unit with BM25 (`k1`, `b`) weighted by each term's configured `weight`.
@@ -261,13 +261,13 @@ Outputs write atomically (`.tmp` → rename) into `<vault>/90_review/extracts/<s
 
 ```powershell
 # Run with a YAML query spec (recommended workflow)
-yourcontext query --vault E:/PrivateVault --spec path/to/youtube-niches.yaml
+yourcontext query --vault ~/yourcontext-vault --spec path/to/topic-notes.yaml
 
 # Run with local LLM comparison-table synthesis
-yourcontext query --vault E:/PrivateVault --spec path/to/youtube-niches.yaml --local-llm
+yourcontext query --vault ~/yourcontext-vault --spec path/to/topic-notes.yaml --local-llm
 
 # Quick ad-hoc query without writing a YAML file
-yourcontext query --vault E:/PrivateVault --terms "youtube,faceless channel" --boost "niche,idea,format" --slug youtube-quick
+yourcontext query --vault ~/yourcontext-vault --terms "youtube,faceless channel" --boost "niche,idea,format" --slug youtube-quick
 
 # Print starter YAML template to stdout
 yourcontext query --init-spec > my-query.yaml
@@ -275,7 +275,7 @@ yourcontext query --init-spec > my-query.yaml
 
 Supports global `--log-only` (writes detailed Rich logs to `<meta_dir>/logs/` and emits only safe numeric JSON counts to stdout).
 
-### 5.8 Thin Global Skill (`vault-extract` in `llm-suite`)
+### 5.8 Thin Global Skill (`vault-extract` in `<skills-repo>`)
 
 Following `writing-for-agents` and `writing-skills`:
 - **Location:** `<skills-repo>/skills/vault-extract/SKILL.md` (+ `references/query-spec-schema.md` for full YAML schema disclosed on demand so `SKILL.md` stays short and sharp).
@@ -285,11 +285,11 @@ Following `writing-for-agents` and `writing-skills`:
   2. **Compile a tailored `QuerySpec` YAML:** Translate the user's goal into weighted `anchors`, `boosters`, `penalties` (explicitly excluding coding/debugging noise when extracting creative/strategic ideas), `scope` filters, and `extra_redact_terms`. Save the spec inside the current workspace (e.g., `docs/query-specs/<slug>.yaml` or scratch path) — never inside the private vault.
   3. **Hand off one copy-pasteable local command:** Provide the exact `pwsh` (or POSIX) command running `yourcontext query --vault <path> --spec <spec>` (plus the optional `--local-llm` variant), telling the user where `<slug>.private.md` and `<slug>.share-safe.md` will be written.
   4. **Iterate only on user-shared output:** Wait for the user to inspect the local output and explicitly paste or share `<slug>.share-safe.md` (or summarize findings). If recall is low or noise is high, refine the YAML spec and hand off an updated command.
-- **TDD verification (per `writing-skills`):** Run baseline pressure scenarios with fresh subagents (e.g., user mentions `E:/PrivateVault` and asks to "just quickly grep it for me") to confirm baseline failure without the skill, then verify compliance with the skill loaded.
+- **TDD verification (per `writing-skills`):** Run baseline pressure scenarios with fresh subagents (e.g., user mentions `~/yourcontext-vault` and asks to "just quickly grep it for me") to confirm baseline failure without the skill, then verify compliance with the skill loaded.
 
-### 5.9 First Live Profile (`youtube-niches.yaml`)
+### 5.9 First Live Profile (`topic-notes.yaml`)
 
-Ship a ready-to-use `E:\MajorProjects\AUTOMATION\YOUTUBE\docs\query-specs\youtube-niches.yaml` tuned specifically for recovering Alex's past Claude YouTube channel / niche brainstorms (boosting niche/format/RPM/audience/table discussions across `anthropic-chats`, `anthropic-projects`, `anthropic-memories`, `claude-code`, `20_context/`, and `claims.jsonl`, while penalizing `ytpipe` implementation/debugging chatter).
+Ship a ready-to-use `<example-project>/docs/query-specs/topic-notes.yaml` tuned specifically for recovering past Claude YouTube channel / niche brainstorms (boosting niche/format/RPM/audience/table discussions across `anthropic-chats`, `anthropic-projects`, `anthropic-memories`, `claude-code`, `20_context/`, and `claims.jsonl`, while penalizing `myapp` implementation/debugging chatter).
 
 ---
 

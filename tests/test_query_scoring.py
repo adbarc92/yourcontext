@@ -198,19 +198,19 @@ def test_brainstorm_table_outranks_code_heavy_debugging_transcript(tmp_path: Pat
     _write_archive(
         vault / "10_archive" / "claude-code" / "debug_session.md",
         doc_id="debug_doc",
-        title="Debugging ytpipe pytest failure",
+        title="Debugging myapp pytest failure",
         signal_tier="B",
         source_type="claude_code_session",
         body=(
-            "# Debugging ytpipe pytest failure\n\n"
+            "# Debugging myapp pytest failure\n\n"
             "## Human (2026-02-11T12:00:00Z)\n\n"
-            "Fix the youtube metadata parser error in src/ytpipe.\n\n"
+            "Fix the youtube metadata parser error in src/myapp.\n\n"
             "## Assistant (2026-02-11T12:01:00Z)\n\n"
-            "Hit a traceback while running pytest and mypy on src/ytpipe for youtube parsing:\n\n"
+            "Hit a traceback while running pytest and mypy on src/myapp for youtube parsing:\n\n"
             "```python\n"
             f"{long_code}\n"
             "```\n\n"
-            "Re-run pytest after patching src/ytpipe.\n"
+            "Re-run pytest after patching src/myapp.\n"
         ),
     )
 
@@ -231,7 +231,7 @@ def test_brainstorm_table_outranks_code_heavy_debugging_transcript(tmp_path: Pat
                 WeightedTerm(term="traceback", weight=-3.0),
                 WeightedTerm(term="pytest", weight=-2.5),
                 WeightedTerm(term="mypy", weight=-2.5),
-                WeightedTerm(term="src/ytpipe", weight=-3.0),
+                WeightedTerm(term="src/myapp", weight=-3.0),
             ],
         ),
     )
@@ -261,7 +261,7 @@ def test_brainstorm_table_outranks_code_heavy_debugging_transcript(tmp_path: Pat
     assert [d.doc.doc_id for d in permissive_res.matched_docs] == ["brainstorm_doc", "debug_doc"]
     assert permissive_res.matched_docs[0].best_score > permissive_res.matched_docs[1].best_score * 3
     debug_excerpt = permissive_res.matched_docs[1].excerpts[0]
-    assert set(debug_excerpt.matched_penalties) >= {"traceback", "pytest", "mypy", "src/ytpipe"}
+    assert set(debug_excerpt.matched_penalties) >= {"traceback", "pytest", "mypy", "src/myapp"}
 
 
 def test_assistant_match_pulls_preceding_user_prompt_and_merges_windows() -> None:
