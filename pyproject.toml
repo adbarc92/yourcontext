@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Turn messy Claude, Claude Code, ChatGPT, and Google Gemini exports into a private, local, Git-backed Markdown context vault and compiled CLAUDE.md / AGENTS.md"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "LicenseRef-MITNC-1.0" }
+license = { text = "MIT" }
 authors = [{ name = "yourcontext contributors" }]
 keywords = [
     "llm",
@@ -29,6 +29,7 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
