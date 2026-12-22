@@ -6,9 +6,11 @@ import hashlib
 import re
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -149,25 +151,37 @@ def _compact_claims_file(
             time.sleep(0.1 * (attempt + 1))
 
 
+def _load_doc_chunks(
+    doc: ArchiveDocRow,
+    archive_dir: Path,
+    max_chunk_tokens: int,
+) -> tuple[dict[str, Any], list[str]] | None:
+    archive_path = archive_dir / doc.archive_relpath
+    if not archive_path.is_file():
+        return None
+    meta, body = parse_frontmatter_doc(archive_path.read_text(encoding="utf-8"))
+    chunks = chunk_text(body, max_chunk_tokens=max_chunk_tokens)
+    return (meta, chunks)
+
+
 def _doc_all_chunks_done(
     doc: ArchiveDocRow,
     archive_dir: Path,
     max_chunk_tokens: int,
     state_db: StateDB,
     model_id: str,
-) -> bool:
-    archive_path = archive_dir / doc.archive_relpath
-    if not archive_path.is_file():
-        return True
-    _, body = parse_frontmatter_doc(archive_path.read_text(encoding="utf-8"))
-    chunks = chunk_text(body, max_chunk_tokens=max_chunk_tokens)
+) -> tuple[bool, int, tuple[dict[str, Any], list[str]] | None]:
+    loaded = _load_doc_chunks(doc, archive_dir, max_chunk_tokens)
+    if loaded is None:
+        return (True, 0, None)
+    _meta, chunks = loaded
     if not chunks:
-        return True
+        return (True, 0, loaded)
     for idx in range(len(chunks)):
         cp = state_db.get_checkpoint(doc.doc_id, idx, EXTRACT_PROMPT_VERSION, model_id)
         if cp is None or cp.status != "done":
-            return False
-    return True
+            return (False, len(chunks), loaded)
+    return (True, len(chunks), loaded)
 
 
 def run_extract(
@@ -176,6 +190,7 @@ def run_extract(
     tiers: Sequence[SignalTier] = ("A", "B"),
     limit: int | None = None,
     force: bool = False,
+    concurrency: int = 4,
     base_url: str | None = None,
     model: str | None = None,
     on_progress: ProgressCallback | None = None,
@@ -228,21 +243,17 @@ def run_extract(
             model_id = client.resolve_model()
 
             # Select docs: when --limit is set and not --force, advance past already-completed docs
-            selected_docs: list[ArchiveDocRow] = []
+            selected_docs: list[tuple[ArchiveDocRow, tuple[dict[str, Any], list[str]] | None]] = []
             for doc in all_docs:
-                if (
-                    not force
-                    and limit is not None
-                    and _doc_all_chunks_done(
+                cached_loaded: tuple[dict[str, Any], list[str]] | None = None
+                if not force and limit is not None:
+                    all_done, chunk_count, cached_loaded = _doc_all_chunks_done(
                         doc, paths.archive_dir, max_chunk_tokens, state_db, model_id
                     )
-                ):
-                    archive_path = paths.archive_dir / doc.archive_relpath
-                    if archive_path.is_file():
-                        _, b = parse_frontmatter_doc(archive_path.read_text(encoding="utf-8"))
-                        chunks_skipped += len(chunk_text(b, max_chunk_tokens=max_chunk_tokens))
-                    continue
-                selected_docs.append(doc)
+                    if all_done:
+                        chunks_skipped += chunk_count
+                        continue
+                selected_docs.append((doc, cached_loaded))
                 if limit is not None and len(selected_docs) >= limit:
                     break
 
@@ -252,111 +263,160 @@ def run_extract(
                 if on_progress is not None:
                     on_progress(done_docs, docs_selected, label)
 
-            for doc_idx, doc in enumerate(selected_docs):
-                doc_label = doc.title or doc.doc_id
-                archive_path = paths.archive_dir / doc.archive_relpath
-                if not archive_path.is_file():
-                    _report(doc_idx + 1, doc_label)
-                    continue
-                meta, body = parse_frontmatter_doc(archive_path.read_text(encoding="utf-8"))
-                chunks = chunk_text(body, max_chunk_tokens=max_chunk_tokens)
-                if not chunks:
-                    _report(doc_idx + 1, doc_label)
-                    continue
+            def _extract_chunk(
+                doc: ArchiveDocRow,
+                chunk_idx: int,
+                total_chunks: int,
+                chunk: str,
+            ) -> tuple[int, _ExtractionResponse | LlmClientError]:
+                user_prompt = (
+                    f"Document ID: {doc.doc_id}\n"
+                    f"Title: {doc.title}\n"
+                    f"Source Type: {doc.source_type}\n"
+                    f"Updated At: {doc.updated_at}\n"
+                    f"Chunk: {chunk_idx + 1}/{total_chunks}\n\n"
+                    f"--- CONTENT ---\n{chunk}"
+                )
+                try:
+                    response = client.complete_json(
+                        _EXTRACT_SYSTEM_PROMPT,
+                        user_prompt,
+                        _ExtractionResponse,
+                        retries=1,
+                    )
+                    return (chunk_idx, response)
+                except LlmClientError as exc:
+                    return (chunk_idx, exc)
 
-                raw_valid = str(meta.get("updated_at") or meta.get("created_at") or "")[:10]
-                default_valid_from: str | None = _normalize_valid_from(raw_valid, None)
+            effective_concurrency = max(1, concurrency)
+            pool = (
+                ThreadPoolExecutor(max_workers=effective_concurrency)
+                if effective_concurrency > 1
+                else None
+            )
+            try:
+                for doc_idx, (doc, cached_loaded) in enumerate(selected_docs):
+                    doc_label = doc.title or doc.doc_id
+                    loaded = (
+                        cached_loaded
+                        if cached_loaded is not None
+                        else _load_doc_chunks(doc, paths.archive_dir, max_chunk_tokens)
+                    )
+                    if loaded is None:
+                        _report(doc_idx + 1, doc_label)
+                        continue
+                    meta, chunks = loaded
+                    if not chunks:
+                        _report(doc_idx + 1, doc_label)
+                        continue
 
-                for chunk_idx, chunk in enumerate(chunks):
-                    if len(chunks) > 1:
-                        _report(doc_idx, f"{doc_label} [{chunk_idx + 1}/{len(chunks)}]")
-                    if not force:
-                        cp = state_db.get_checkpoint(
-                            doc.doc_id, chunk_idx, EXTRACT_PROMPT_VERSION, model_id
-                        )
-                        if cp is not None and cp.status == "done":
-                            chunks_skipped += 1
+                    raw_valid = str(meta.get("updated_at") or meta.get("created_at") or "")[:10]
+                    default_valid_from: str | None = _normalize_valid_from(raw_valid, None)
+
+                    pending: list[tuple[int, str]] = []
+                    for chunk_idx, chunk in enumerate(chunks):
+                        if not force:
+                            cp = state_db.get_checkpoint(
+                                doc.doc_id, chunk_idx, EXTRACT_PROMPT_VERSION, model_id
+                            )
+                            if cp is not None and cp.status == "done":
+                                chunks_skipped += 1
+                                continue
+                        pending.append((chunk_idx, chunk))
+
+                    if not pending:
+                        _report(doc_idx + 1, doc_label)
+                        continue
+
+                    results: list[tuple[int, _ExtractionResponse | LlmClientError]] = []
+                    if pool is not None and len(pending) > 1:
+                        if len(chunks) > 1:
+                            _report(doc_idx, f"{doc_label} [{len(pending)}/{len(chunks)}]")
+                        futures = [
+                            pool.submit(_extract_chunk, doc, c_idx, len(chunks), c_text)
+                            for c_idx, c_text in pending
+                        ]
+                        for fut in futures:
+                            results.append(fut.result())
+                    else:
+                        for c_idx, c_text in pending:
+                            if len(chunks) > 1:
+                                _report(doc_idx, f"{doc_label} [{c_idx + 1}/{len(chunks)}]")
+                            results.append(_extract_chunk(doc, c_idx, len(chunks), c_text))
+
+                    doc_claims_to_append: list[Claim] = []
+                    for chunk_idx, outcome in results:
+                        if isinstance(outcome, LlmClientError):
+                            chunks_failed += 1
+                            state_db.upsert_checkpoint(
+                                doc_id=doc.doc_id,
+                                chunk_idx=chunk_idx,
+                                prompt_version=EXTRACT_PROMPT_VERSION,
+                                model_id=model_id,
+                                status="failed",
+                                claims_count=0,
+                                error_message=str(outcome)[:500],
+                                commit=False,
+                            )
                             continue
 
-                    user_prompt = (
-                        f"Document ID: {doc.doc_id}\n"
-                        f"Title: {doc.title}\n"
-                        f"Source Type: {doc.source_type}\n"
-                        f"Updated At: {doc.updated_at}\n"
-                        f"Chunk: {chunk_idx + 1}/{len(chunks)}\n\n"
-                        f"--- CONTENT ---\n{chunk}"
-                    )
-                    try:
-                        response = client.complete_json(
-                            _EXTRACT_SYSTEM_PROMPT,
-                            user_prompt,
-                            _ExtractionResponse,
-                            retries=1,
-                        )
-                    except LlmClientError as exc:
-                        chunks_failed += 1
+                        now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+                        chunk_claims: list[Claim] = []
+                        for draft in outcome.claims:
+                            stmt = draft.statement.strip()
+                            subj = draft.subject.strip()
+                            if not stmt or not subj:
+                                continue
+                            cid = deterministic_claim_id(
+                                doc.doc_id, chunk_idx, subj, draft.kind, stmt
+                            )
+                            claim = Claim(
+                                id=cid,
+                                doc_id=doc.doc_id,
+                                chunk_idx=chunk_idx,
+                                source_archive=f"10_archive/{doc.archive_relpath}",
+                                subject=subj,
+                                subject_kind=draft.subject_kind,
+                                kind=draft.kind,
+                                statement=stmt,
+                                entities=[e.strip() for e in draft.entities if e.strip()],
+                                confidence=draft.confidence,
+                                valid_from=_normalize_valid_from(
+                                    draft.valid_from, default_valid_from
+                                ),
+                                replaces_previous=draft.replaces_previous,
+                                evidence_quote=draft.evidence_quote.strip(),
+                                extracted_at=now_iso,
+                                model_id=model_id,
+                                prompt_version=EXTRACT_PROMPT_VERSION,
+                            )
+                            chunk_claims.append(claim)
+                            fresh_claims[claim.id] = claim
+
+                        if force:
+                            replaced_chunks.add((doc.doc_id, chunk_idx))
+                        else:
+                            doc_claims_to_append.extend(chunk_claims)
+
                         state_db.upsert_checkpoint(
                             doc_id=doc.doc_id,
                             chunk_idx=chunk_idx,
                             prompt_version=EXTRACT_PROMPT_VERSION,
                             model_id=model_id,
-                            status="failed",
-                            claims_count=0,
-                            error_message=str(exc)[:500],
+                            status="done",
+                            claims_count=len(chunk_claims),
+                            commit=False,
                         )
-                        continue
+                        chunks_processed += 1
+                        claims_extracted += len(chunk_claims)
 
-                    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-                    chunk_claims: list[Claim] = []
-                    for draft in response.claims:
-                        stmt = draft.statement.strip()
-                        subj = draft.subject.strip()
-                        if not stmt or not subj:
-                            continue
-                        cid = deterministic_claim_id(
-                            doc.doc_id, chunk_idx, subj, draft.kind, stmt
-                        )
-                        claim = Claim(
-                            id=cid,
-                            doc_id=doc.doc_id,
-                            chunk_idx=chunk_idx,
-                            source_archive=f"10_archive/{doc.archive_relpath}",
-                            subject=subj,
-                            subject_kind=draft.subject_kind,
-                            kind=draft.kind,
-                            statement=stmt,
-                            entities=[e.strip() for e in draft.entities if e.strip()],
-                            confidence=draft.confidence,
-                            valid_from=_normalize_valid_from(
-                                draft.valid_from, default_valid_from
-                            ),
-                            replaces_previous=draft.replaces_previous,
-                            evidence_quote=draft.evidence_quote.strip(),
-                            extracted_at=now_iso,
-                            model_id=model_id,
-                            prompt_version=EXTRACT_PROMPT_VERSION,
-                        )
-                        chunk_claims.append(claim)
-                        fresh_claims[claim.id] = claim
-
-                    if force:
-                        replaced_chunks.add((doc.doc_id, chunk_idx))
-                    else:
-                        # O(1) append per chunk — avoids O(N^2) full rewrites on large runs
-                        _append_claims(paths.claims_path, chunk_claims)
-
-                    state_db.upsert_checkpoint(
-                        doc_id=doc.doc_id,
-                        chunk_idx=chunk_idx,
-                        prompt_version=EXTRACT_PROMPT_VERSION,
-                        model_id=model_id,
-                        status="done",
-                        claims_count=len(chunk_claims),
-                    )
-                    chunks_processed += 1
-                    claims_extracted += len(chunk_claims)
-
-                _report(doc_idx + 1, doc_label)
+                    if doc_claims_to_append:
+                        _append_claims(paths.claims_path, doc_claims_to_append)
+                    state_db.commit()
+                    _report(doc_idx + 1, doc_label)
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True)
 
         # Compact once at end of run when forced chunks were replaced or new claims were appended
         if replaced_chunks or fresh_claims:

@@ -73,6 +73,8 @@ class _CompiledTerm:
     term: str
     weight: float
     pattern: re.Pattern[str]
+    fast_needle: str | None = None
+    case_sensitive: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,7 +124,7 @@ class _BuiltExcerpt:
 class _CandidateDoc:
     doc: ScannedDoc
     best_score: float
-    built_excerpts: list[_BuiltExcerpt]
+    scored_units: list[_ScoredUnit]
 
 
 @dataclass(frozen=True)
@@ -130,13 +132,28 @@ class _CandidateClaim:
     claim: ScannedClaim
     score: float
     matched_terms: list[str]
-    shingles: frozenset[tuple[str, ...]]
 
 
 @dataclass(frozen=True)
 class _TextBlock:
     text: str
     is_table: bool
+
+
+def _extract_fast_needle(
+    term: WeightedTerm,
+    *,
+    case_sensitive: bool,
+    default_regex: bool,
+) -> str | None:
+    if term.regex or default_regex:
+        return None
+    raw = term.term
+    if raw.endswith("*"):
+        raw = raw[:-1]
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    return raw if case_sensitive else raw.lower()
 
 
 def _compile_terms(terms: Sequence[WeightedTerm], spec: QuerySpec) -> tuple[_CompiledTerm, ...]:
@@ -151,6 +168,12 @@ def _compile_terms(terms: Sequence[WeightedTerm], spec: QuerySpec) -> tuple[_Com
                 case_sensitive=case_sensitive,
                 default_regex=default_regex,
             ),
+            fast_needle=_extract_fast_needle(
+                t,
+                case_sensitive=case_sensitive,
+                default_regex=default_regex,
+            ),
+            case_sensitive=case_sensitive,
         )
         for t in terms
     )
@@ -194,17 +217,28 @@ def _compute_pool_stats(
         )
 
     texts = [u.text for u in units]
-    dls = [_token_count(t) for t in texts]
+    texts_lower = [t.lower() for t in texts]
+    dls = [len(_TOKEN_RE.findall(t_low)) for t_low in texts_lower]
     avgdl = max(1.0, sum(dls) / n_units)
 
     def _idf_and_tfs(ct: _CompiledTerm) -> tuple[float, dict[int, int]]:
-        # `findall` is non-empty exactly when `search` matches, so one pass yields df and tf.
+        # Fast substring prefilter skips regex on non-matching units; exact tf via findall.
         findall = ct.pattern.findall
+        needle = ct.fast_needle
         tfs: dict[int, int] = {}
-        for idx, text in enumerate(texts):
-            tf = len(findall(text))
-            if tf:
-                tfs[idx] = tf
+        if needle is not None:
+            haystacks = texts if ct.case_sensitive else texts_lower
+            for idx, (text, hay) in enumerate(zip(texts, haystacks, strict=True)):
+                if needle not in hay:
+                    continue
+                tf = len(findall(text))
+                if tf:
+                    tfs[idx] = tf
+        else:
+            for idx, text in enumerate(texts):
+                tf = len(findall(text))
+                if tf:
+                    tfs[idx] = tf
         df = len(tfs)
         return (math.log(1.0 + (n_units - df + 0.5) / (df + 0.5)), tfs)
 
@@ -290,12 +324,25 @@ def _score_unit(
         return None
 
     unit_penalties: list[str] = []
-    for ct in matchers.penalties:
-        tf = len(ct.pattern.findall(unit.text))
-        if tf > 0:
-            unit_penalties.append(ct.term)
-            capped_tf = min(tf, 5)
-            score += ct.weight * capped_tf if ct.weight < 0 else -abs(ct.weight) * capped_tf
+    if matchers.penalties:
+        unit_text = unit.text
+        unit_text_lower: str | None = None
+        for ct in matchers.penalties:
+            needle = ct.fast_needle
+            if needle is not None:
+                if ct.case_sensitive:
+                    if needle not in unit_text:
+                        continue
+                else:
+                    if unit_text_lower is None:
+                        unit_text_lower = unit_text.lower()
+                    if needle not in unit_text_lower:
+                        continue
+            tf = len(ct.pattern.findall(unit_text))
+            if tf > 0:
+                unit_penalties.append(ct.term)
+                capped_tf = min(tf, 5)
+                score += ct.weight * capped_tf if ct.weight < 0 else -abs(ct.weight) * capped_tf
 
     if title_matched_anchors:
         score += scoring.title_boost
@@ -695,12 +742,128 @@ class _NearDupeIndex:
         return False
 
 
-def _build_doc_excerpts(
+class _FastNearDupeIndex:
+    """Prefix-filtered inverted index ordered by descending arrival ID (rarest shingles first).
+
+    Assigning sequential arrival IDs and sorting *descending* places each document's newest,
+    rarest shingles in its prefix while pushing high-frequency boilerplate shingles (seen in
+    the earliest documents) to the suffix. Prefix filtering remains 100% mathematically exact
+    under any fixed global total order, but posting lists in the prefix stay O(1) instead of
+    colliding on boilerplate across all documents.
+    """
+
+    __slots__ = ("_threshold", "_intern", "_posting", "_kept", "_token_cache")
+
+    def __init__(self, threshold: float) -> None:
+        self._threshold = threshold
+        self._intern: dict[int, int] = {}
+        self._posting: dict[int, list[int]] = {}
+        self._kept: list[frozenset[int]] = []
+        self._token_cache: dict[str, int] = {}
+
+    def _prefix_len(self, size: int) -> int:
+        min_overlap = max(1, math.ceil(self._threshold * size) - 1)
+        return size - min_overlap + 1
+
+    def _encode_text(self, text: str) -> list[int]:
+        tokens = _TOKEN_RE.findall(text.lower())
+        n_tok = len(tokens)
+        if n_tok == 0:
+            return []
+
+        tok_cache = self._token_cache
+        tids: list[int] = []
+        append_tid = tids.append
+        for tok in tokens:
+            tid = tok_cache.get(tok)
+            if tid is None:
+                tid = len(tok_cache)
+                tok_cache[tok] = tid
+            append_tid(tid)
+
+        width = _SHINGLE_WIDTH
+        if n_tok < width:
+            raw_hashes: set[int] = {hash(tuple(tids))}
+        else:
+            limit = n_tok - width + 1
+            raw_hashes = {
+                hash(t)
+                for t in zip(
+                    tids[:limit],
+                    tids[1 : limit + 1],
+                    tids[2 : limit + 2],
+                    tids[3 : limit + 3],
+                    tids[4 : limit + 4],
+                    strict=True,
+                )
+            }
+
+        intern = self._intern
+        ids: list[int] = []
+        append_id = ids.append
+        for rh in raw_hashes:
+            sid = intern.get(rh)
+            if sid is None:
+                sid = len(intern)
+                intern[rh] = sid
+            append_id(sid)
+        # Descending order puts rarest (largest arrival-ID) shingles in the prefix!
+        ids.sort(reverse=True)
+        return ids
+
+    def check_and_add_text(self, text: str) -> bool:
+        """Return True if *text*'s 5-token shingles near-duplicate a kept item; else keep it."""
+        ids = self._encode_text(text)
+        if not ids:
+            return False
+
+        threshold = self._threshold
+        size = len(ids)
+        prefix = ids[: self._prefix_len(size)]
+        posting = self._posting
+        kept = self._kept
+
+        cand_set: frozenset[int] | None = None
+        min_len = threshold * size - 1.0
+        max_len = size / threshold + 1.0
+        seen: set[int] = set()
+        for sid in prefix:
+            plist = posting.get(sid)
+            if plist is None:
+                continue
+            for k in plist:
+                if k in seen:
+                    continue
+                seen.add(k)
+                prev = kept[k]
+                prev_len = len(prev)
+                if prev_len < min_len or prev_len > max_len:
+                    continue
+                if cand_set is None:
+                    cand_set = frozenset(ids)
+                intersection = len(cand_set & prev)
+                if intersection == 0:
+                    continue
+                union = size + prev_len - intersection
+                if intersection / union >= threshold:
+                    return True
+
+        kept_idx = len(kept)
+        kept.append(cand_set if cand_set is not None else frozenset(ids))
+        for sid in prefix:
+            plist = posting.get(sid)
+            if plist is None:
+                posting[sid] = [kept_idx]
+            else:
+                plist.append(kept_idx)
+        return False
+
+
+def _compute_doc_windows(
     doc: ScannedDoc,
     scored_units: list[_ScoredUnit],
     spec: QuerySpec,
-    matchers: _CompiledMatchers,
-) -> list[_BuiltExcerpt]:
+) -> list[_Window]:
     sorted_units = sorted(scored_units, key=lambda su: (-su.score, su.unit.unit_index))
     neighbor_turns = spec.extraction.neighbor_turns
     max_excerpts = spec.extraction.max_excerpts_per_doc
@@ -761,6 +924,52 @@ def _build_doc_excerpts(
             )
 
     windows.sort(key=lambda w: (-w.score, w.start_pos))
+    return windows
+
+
+def _window_shingle_body(
+    slice_units: Sequence[QueryUnit],
+    *,
+    max_chars: int,
+    preserve_tables: bool,
+) -> str:
+    """Fast shingle-body extraction that skips `_split_body_blocks` when untruncated."""
+    raw_len = 0
+    body_parts: list[str] = []
+    n_parts = 0
+    for unit in slice_units:
+        heading = unit.heading.strip()
+        body = unit.text.strip()
+        if not heading and not body:
+            continue
+        if heading:
+            raw_len += len(heading) + 5 + (2 if n_parts else 0)
+            n_parts += 1
+        if body:
+            raw_len += len(body) + (2 if n_parts else 0)
+            n_parts += 1
+            body_parts.append(body)
+        elif heading:
+            body_parts.append(heading)
+    # Conservative bound: if raw_len is comfortably <= max_chars (allowing for blank-line joins),
+    # `_format_and_truncate_window` will never truncate, so token stream is identical.
+    if raw_len <= max_chars:
+        return "\n\n".join(body_parts)
+    _text, body_for_shingles, _trimmed = _format_and_truncate_window(
+        slice_units,
+        max_chars=max_chars,
+        preserve_tables=preserve_tables,
+    )
+    return body_for_shingles
+
+
+def _build_doc_excerpts(
+    doc: ScannedDoc,
+    scored_units: list[_ScoredUnit],
+    spec: QuerySpec,
+    matchers: _CompiledMatchers,
+) -> list[_BuiltExcerpt]:
+    windows = _compute_doc_windows(doc, scored_units, spec)
     built: list[_BuiltExcerpt] = []
     for win in windows:
         slice_units = doc.units[win.start_pos : win.end_pos + 1]
@@ -819,6 +1028,7 @@ def _score_docs(
         )
 
         scored_units: list[_ScoredUnit] = []
+        best_score = -math.inf
         for pos, (unit, dl) in enumerate(zip(doc.units, doc_dls, strict=True)):
             scored = _score_unit(
                 pos=pos,
@@ -834,19 +1044,17 @@ def _score_docs(
             )
             if scored is not None:
                 scored_units.append(scored)
+                if scored.score > best_score:
+                    best_score = scored.score
 
         if not scored_units:
-            continue
-
-        built_excerpts = _build_doc_excerpts(doc, scored_units, spec, matchers)
-        if not built_excerpts:
             continue
 
         candidates.append(
             _CandidateDoc(
                 doc=doc,
-                best_score=max(b.excerpt.score for b in built_excerpts),
-                built_excerpts=built_excerpts,
+                best_score=best_score,
+                scored_units=scored_units,
             )
         )
 
@@ -855,23 +1063,72 @@ def _score_docs(
     candidates.sort(key=lambda c: c.doc.updated_at, reverse=True)
     candidates.sort(key=lambda c: c.best_score, reverse=True)
 
-    dupe_index = _NearDupeIndex(spec.extraction.near_dupe_threshold)
+    dupe_index = _FastNearDupeIndex(spec.extraction.near_dupe_threshold)
     surviving: list[tuple[ScannedDoc, float, list[MatchedExcerpt]]] = []
     duplicates_collapsed = 0
+    max_docs = spec.extraction.max_docs
+    max_chars = spec.extraction.max_excerpt_chars
+    preserve_tables = spec.extraction.preserve_tables
+    min_surviving_score = math.inf
 
     for cand in candidates:
+        windows = _compute_doc_windows(cand.doc, cand.scored_units, spec)
+        if not windows:
+            continue
+
+        can_make_top = len(surviving) < max_docs or cand.best_score >= min_surviving_score
+        if not can_make_top:
+            # Doc cannot enter top `max_docs`; skip formatted excerpt construction and only
+            # run fast shingle dedupe so `duplicates_collapsed` remains exact.
+            for win in windows:
+                slice_units = cand.doc.units[win.start_pos : win.end_pos + 1]
+                body_for_shingles = _window_shingle_body(
+                    slice_units,
+                    max_chars=max_chars,
+                    preserve_tables=preserve_tables,
+                )
+                if dupe_index.check_and_add_text(body_for_shingles):
+                    duplicates_collapsed += 1
+            continue
+
         kept_excerpts: list[MatchedExcerpt] = []
-        for built in cand.built_excerpts:
-            if dupe_index.check_and_add(built.shingles):
+        for win in windows:
+            slice_units = cand.doc.units[win.start_pos : win.end_pos + 1]
+            text, body_for_shingles, trimmed = _format_and_truncate_window(
+                slice_units,
+                max_chars=max_chars,
+                preserve_tables=preserve_tables,
+            )
+            if dupe_index.check_and_add_text(body_for_shingles):
                 duplicates_collapsed += 1
                 continue
-            kept_excerpts.append(built.excerpt)
+            matched_anchors = _dedupe_preserve_order(
+                ct.term for ct in matchers.anchors if ct.term in win.anchors
+            )
+            matched_boosters = _dedupe_preserve_order(
+                ct.term for ct in matchers.boosters if ct.term in win.boosters
+            )
+            matched_penalties = _dedupe_preserve_order(
+                ct.term for ct in matchers.penalties if ct.term in win.penalties
+            )
+            kept_excerpts.append(
+                MatchedExcerpt(
+                    unit_indices=[u.unit_index for u in slice_units],
+                    score=win.score,
+                    matched_anchors=matched_anchors,
+                    matched_boosters=matched_boosters,
+                    matched_penalties=matched_penalties,
+                    text=text,
+                    trimmed=trimmed,
+                )
+            )
 
         if not kept_excerpts:
             continue
-        surviving.append(
-            (cand.doc, max(ex.score for ex in kept_excerpts), kept_excerpts),
-        )
+        doc_best = max(ex.score for ex in kept_excerpts)
+        surviving.append((cand.doc, doc_best, kept_excerpts))
+        if doc_best < min_surviving_score:
+            min_surviving_score = doc_best
 
     # Re-sort in case a surviving doc's top excerpt was collapsed, preserving exact tie-breakers.
     surviving.sort(key=lambda item: item[0].doc_id)
@@ -879,7 +1136,7 @@ def _score_docs(
     surviving.sort(key=lambda item: item[1], reverse=True)
 
     matched_docs: list[MatchedDoc] = []
-    capped = surviving[: spec.extraction.max_docs]
+    capped = surviving[:max_docs]
     for idx, (doc, best_score, excerpts) in enumerate(capped, start=1):
         anchor_terms = (term for ex in excerpts for term in ex.matched_anchors)
         booster_terms = (term for ex in excerpts for term in ex.matched_boosters)
@@ -929,7 +1186,6 @@ def _score_claims(
                 claim=claim,
                 score=scored.score,
                 matched_terms=matched_terms,
-                shingles=_token_shingles(claim.unit.text),
             )
         )
 
@@ -938,12 +1194,12 @@ def _score_claims(
     candidates.sort(key=lambda c: c.claim.timestamp, reverse=True)
     candidates.sort(key=lambda c: c.score, reverse=True)
 
-    dupe_index = _NearDupeIndex(spec.extraction.near_dupe_threshold)
+    dupe_index = _FastNearDupeIndex(spec.extraction.near_dupe_threshold)
     surviving: list[_CandidateClaim] = []
     duplicates_collapsed = 0
 
     for cand in candidates:
-        if dupe_index.check_and_add(cand.shingles):
+        if dupe_index.check_and_add_text(cand.claim.unit.text):
             duplicates_collapsed += 1
             continue
         surviving.append(cand)

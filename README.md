@@ -98,6 +98,8 @@ uvx --from git+https://github.com/adbarc92/yourcontext yourcontext demo
 | **Claude Code** | Your `.claude/` folder: session `.jsonl` transcripts, `CLAUDE.md`, `memory/` | Tool-call noise is stripped; `CLAUDE.md` and memories are treated as high-signal |
 | **ChatGPT** (OpenAI data export) | The export `.zip` or its `conversations.json` | Streamed and normalized to the same Markdown format as Claude chats |
 | **Google Gemini** (Google Takeout) | The Takeout `.zip` with **My Activity > Gemini Apps** (`MyActivity.json` or `MyActivity.html`) | Both Takeout formats supported; overlapping Takeout exports are deduped |
+| **Obsidian Vaults** | Your Obsidian vault folder (`.obsidian/` + Markdown notes) | Preserves `[[WikiLinks]]`, tags, and YAML frontmatter; skips `.obsidian/` noise |
+| **AI Editor / Agent Transcripts** | Aider (`.aider.chat.history.md`), Cursor (`~/.cursor/chats`), Codex (`~/.codex/sessions`), Windsurf | Normalized as Tier B searchable transcripts; auto-discovered by `yourcontext watch --auto-detect` |
 | **Documents** | PDF, DOCX, HTML, Markdown, TXT, RST, Org | Text extracted locally; scanned PDFs are flagged for OCR |
 | **Code & config** | Source files, JSON/YAML/TOML, etc. | Archived for reference (low signal tier) |
 | **Anything else** | Implement a `SourceAdapter` | See [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-new-sourceadapter) |
@@ -197,7 +199,7 @@ Prefer full control? Every stage is its own command and can be re-run independen
 
 | Command | Stage | What it does | Needs LLM? |
 | --- | --- | --- | --- |
-| `yourcontext ui [--port 0] [--no-browser]` | 0–4 | Visual wizard in your browser (served on `127.0.0.1` only) | Optional |
+| `yourcontext ui [--port 0] [--no-browser]` | 0–4 | Visual wizard + **Memory Workspace** (Instant/Hybrid Search, Portable Brief, Expertise Profile, Privacy Alias Manager, MCP Firewall) on `127.0.0.1` | Optional |
 | `yourcontext start` | 0–4 | Plain-English terminal wizard with folder pickers and local-AI auto-detect | Optional |
 | `yourcontext guides [provider]` | — | Print export instructions (`claude`, `chatgpt`, `gemini`, `claude_code`, `local_docs`) or Local AI setup steps (`llm`, `lmstudio`, `ollama`, `llama-server`) | No |
 | `yourcontext init <vault>` | — | Create the vault folders, config, and Git repo | No |
@@ -208,6 +210,12 @@ Prefer full control? Every stage is its own command and can be re-run independen
 | `yourcontext extract --vault <vault> [--tiers A,B] [--limit N]` | 3a | Resumable claim extraction into `.yourcontext/claims.jsonl` | Yes |
 | `yourcontext synthesize --vault <vault> [--no-llm]` | 3b | Merge claims into `20_context/` + review queues in `90_review/` | Optional |
 | `yourcontext export --vault <vault> [--format all]` | 4 | Budgeted `CLAUDE.md` / `AGENTS.md` / `context-bundle.md` | No |
+| `yourcontext index --vault <vault> [--rebuild] [--embed]` | v2 | Sync persistent SQLite FTS5 search index (+ optional loopback semantic embeddings for hybrid RRF search) | Optional (`--embed`) |
+| `yourcontext brief <topic> --vault <vault> [--hybrid] [--max-bytes 12000]` | v2 | Compile a scrubbed, share-safe portable Markdown brief for `<topic>` to stdout | Optional (`--hybrid`) |
+| `yourcontext profile --vault <vault> [--tiers A,B] [--local-llm]` | v2 | Build a deterministic, zero-leak Expertise & Interests profile (`profile.share-safe.md`, `profile.private.md`, `profile.json`) | Optional (`--local-llm`) |
+| `yourcontext mcp --vault <vault> [--print-config] [--max-bytes 12000]` | v2 | Run the zero-leak local MCP JSON-RPC stdio firewall server (or print `mcpServers` config) | No |
+| `yourcontext alias --vault <vault> [--add TERM --category ORG] [--list]` | v2 | Manage local-only reversible privacy aliases in `.yourcontext/alias-map.json` | No |
+| `yourcontext watch [paths...] --vault <vault> [--auto-detect] [--once]` | v2 | Live filesystem watcher: incrementally triage, ingest, tier, and sync FTS5 on file changes | No |
 | `yourcontext query --vault <vault> --terms <a,b>` (or `--spec <file.yaml>`) | — | Read-only surgical topic search; writes a private brief and a redacted share-safe brief to `90_review/extracts/<slug>/` ([details](#-surgical-topic-queries-yourcontext-query)) | Optional (`--local-llm`) |
 | `yourcontext run <paths...> --vault <vault>` | 0–4 | Guided end-to-end pipeline | Yes |
 | `yourcontext status --vault <vault>` | — | Dashboard of vault and pipeline state | No |
@@ -248,6 +256,28 @@ yourcontext export --vault $Vault --format all
 - Record your decisions in `20_context/resolutions.yaml` and `20_context/aliases.yaml`.
 - Write anything you always want included in `20_context/manual/`.
 - Commit, then re-run `yourcontext synthesize` and `yourcontext export`. Your edits are never overwritten.
+
+---
+
+## ⚡ v2 Memory Workspace & Zero-Leak Firewall
+
+yourcontext v2 turns your static archive into an interactive, privacy-hardened local memory layer:
+
+- **Instant FTS5 + Hybrid Semantic Search (`yourcontext index`):** Maintains an incremental SQLite FTS5 index at `.yourcontext/search.sqlite`. Pass `--embed` (with a loopback embedding server like LM Studio or Ollama) to compute local vectors for Reciprocal Rank Fusion (RRF) + recency-boosted hybrid search; gracefully falls back to FTS5 + recency when offline.
+- **Portable Share-Safe Briefs (`yourcontext brief`):** Combines matching `20_context/` notes and top search hits, scrubs all paths/PII/secrets/aliases via `PrivacyFirewall`, enforces `--max-bytes`, and prints clean Markdown to stdout.
+- **Expertise & Interests Profile (`yourcontext profile`):** Deterministic multi-month analysis bucketing your vault into Core Expertise, Working Competence, Active Interests, and Emerging Spikes with momentum indicators.
+- **Zero-Leak MCP Firewall & Reversible Aliases (`yourcontext mcp`, `yourcontext alias`):** Exposes your vault to Claude Desktop, Cursor, or any MCP client over stdio with strict byte budgets, PII/path redaction, reversible pseudonym aliases (`.yourcontext/alias-map.json`), and PII-free audit logs (`.yourcontext/mcp_audit.jsonl`).
+- **Live Filesystem Watcher (`yourcontext watch`):** Polls local note and agent transcript folders (Obsidian, Claude Code, Codex, Cursor, Aider, Windsurf) and incrementally runs triage → ingest → tier → FTS5 sync.
+- **Local Browser UI — Step 6 Memory Workspace (`yourcontext ui`):** Includes Instant/Hybrid Search, Portable AI Brief generator, Expertise Profile viewer, Privacy Alias Manager, and MCP Firewall setup in a strict-CSP `127.0.0.1` web UI.
+
+```bash
+yourcontext index --vault ~/yourcontext-vault --embed
+yourcontext alias --vault ~/yourcontext-vault --add "Acme Corp" --category ORG
+yourcontext brief "Rust async architecture" --vault ~/yourcontext-vault --hybrid
+yourcontext profile --vault ~/yourcontext-vault
+yourcontext watch --vault ~/yourcontext-vault --auto-detect
+yourcontext mcp --vault ~/yourcontext-vault --print-config
+```
 
 ---
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib
+import json
+import re
 import sqlite3
 import subprocess
 import tomllib
@@ -26,11 +28,15 @@ from yourcontext.doctor import run_doctor
 from yourcontext.export import ExportFormat, run_export
 from yourcontext.extract import run_extract
 from yourcontext.guides import PROVIDER_GUIDES
+from yourcontext.index import SearchIndex
 from yourcontext.ingest import run_ingest
 from yourcontext.llm import LlmClientError
 from yourcontext.llm_guides import get_llm_setup_guide
 from yourcontext.logging_utils import LogOnlySession, emit_safe_metrics
+from yourcontext.mcp_server import generate_client_config, serve_mcp_stdio
 from yourcontext.models import SignalTier
+from yourcontext.privacy_firewall import AliasMap, PrivacyFirewall
+from yourcontext.profile import DomainSignal, ProfileOptions, build_profile
 from yourcontext.progress import create_progress_reporter
 from yourcontext.query import (
     QuerySpec,
@@ -44,7 +50,13 @@ from yourcontext.security import LoopbackError
 from yourcontext.synthesize import DirtyContextError, run_synthesize
 from yourcontext.tier import run_tier
 from yourcontext.triage import run_triage
-from yourcontext.vault import VaultPaths, init_vault, resolve_vault_paths
+from yourcontext.vault import (
+    VaultPaths,
+    init_vault,
+    resolve_existing_vault_paths,
+    resolve_vault_paths,
+)
+from yourcontext.watch import VaultWatcher, WatchCycleStats, detect_live_sources
 from yourcontext.wizard import (
     find_provider_guide,
     print_all_guides,
@@ -526,6 +538,10 @@ def extract_cmd(
         bool,
         typer.Option("--force", help="Re-extract chunks even if already checkpointed as done."),
     ] = False,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", min=1, help="Concurrent LLM extraction requests."),
+    ] = 4,
     base_url: Annotated[
         str | None,
         typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
@@ -553,6 +569,7 @@ def extract_cmd(
                     tiers=parsed_tiers,
                     limit=limit,
                     force=force,
+                    concurrency=concurrency,
                     base_url=base_url,
                     model=model,
                     on_progress=reporter.callback,
@@ -1373,6 +1390,10 @@ def run_cmd(
         bool,
         typer.Option("--allow-dirty", help="Allow synthesis even if `20_context/` is dirty."),
     ] = False,
+    concurrency: Annotated[
+        int,
+        typer.Option("--concurrency", min=1, help="Concurrent LLM extraction requests."),
+    ] = 4,
     base_url: Annotated[
         str | None,
         typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
@@ -1474,6 +1495,16 @@ def run_cmd(
             )
 
         if skip_llm:
+            try:
+                with SearchIndex(vault) as search_idx:
+                    index_stats = search_idx.sync()
+                out.print(
+                    f"  Search index synced: {index_stats.units_indexed:,} units, "
+                    f"{index_stats.claims_indexed:,} claims ({index_stats.duration_ms:.1f} ms)"
+                )
+            except Exception as exc:
+                _handle_common_error(exc, command="run", session=session)
+                return
             out.print("\n[green]CPU-only stages complete (--skip-llm).[/green]")
             out.print("[bold]Next steps:[/bold]")
             out.print(
@@ -1509,6 +1540,7 @@ def run_cmd(
                     vault,
                     tiers=parsed_tiers,
                     limit=limit,
+                    concurrency=concurrency,
                     base_url=base_url,
                     model=model,
                     on_progress=reporter.callback,
@@ -1562,6 +1594,17 @@ def run_cmd(
                 f"{res.included_count:,} included, {res.overflow_count:,} overflow"
             )
 
+        try:
+            with SearchIndex(vault) as search_idx:
+                index_stats = search_idx.sync()
+            out.print(
+                f"  Search index synced: {index_stats.units_indexed:,} units, "
+                f"{index_stats.claims_indexed:,} claims ({index_stats.duration_ms:.1f} ms)"
+            )
+        except Exception as exc:
+            _handle_common_error(exc, command="run", session=session)
+            return
+
         out.print("\n[green]Pipeline complete.[/green]")
         out.print("[bold]Next steps:[/bold]")
         out.print(
@@ -1584,3 +1627,557 @@ def run_cmd(
                     "exports_written": len(export_results),
                 },
             )
+
+
+# ---------------------------------------------------------------------------
+# v2 Memory Workspace commands: index, profile, mcp, alias
+# ---------------------------------------------------------------------------
+
+
+def _render_profile_bucket_table(out: Console, title: str, signals: list[DomainSignal]) -> None:
+    table = Table(title=title)
+    table.add_column("Domain", style="bold")
+    table.add_column("Score", justify="right")
+    table.add_column("Docs", justify="right")
+    table.add_column("Span")
+    table.add_column("Momentum")
+    if not signals:
+        table.add_row("[dim](none)[/dim]", "-", "-", "-", "-")
+    else:
+        for sig in signals:
+            mom_style = (
+                "[green]rising[/green]"
+                if sig.momentum == "rising"
+                else ("[dim]dormant[/dim]" if sig.momentum == "dormant" else "steady")
+            )
+            table.add_row(
+                escape(sig.name),
+                f"{sig.score:.2f}",
+                f"{sig.evidence_docs:,}",
+                escape(sig.active_span),
+                mom_style,
+            )
+    out.print(table)
+
+
+@app.command("index")
+def index_cmd(
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
+    ],
+    rebuild: Annotated[
+        bool,
+        typer.Option("--rebuild", help="Delete and rebuild `.yourcontext/search.sqlite`."),
+    ] = False,
+    embed: Annotated[
+        bool,
+        typer.Option(
+            "--embed",
+            help="Compute local semantic embeddings for missing units after FTS5 sync.",
+        ),
+    ] = False,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override local embedding model ID."),
+    ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option(
+            "--log-only",
+            help="Log details to `.yourcontext/logs/` only; emit safe JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Sync or rebuild the persistent SQLite FTS5 search index for instant queries."""
+    with _command_output("index", vault, log_only) as (out, session):
+        embed_stats = None
+        try:
+            if not vault.is_dir():
+                raise FileNotFoundError(f"Vault directory not found: {vault}")
+            with SearchIndex(vault) as search_idx:
+                if rebuild:
+                    for sidecar in (
+                        search_idx.db_path,
+                        Path(f"{search_idx.db_path}-wal"),
+                        Path(f"{search_idx.db_path}-shm"),
+                    ):
+                        if sidecar.exists():
+                            sidecar.unlink()
+                stats = search_idx.sync()
+                if embed:
+                    embed_stats = search_idx.embed_missing(base_url=base_url, model=model)
+        except Exception as exc:
+            _handle_common_error(exc, command="index", session=session)
+            return
+
+        total_docs = stats.files_added + stats.files_updated + stats.files_unchanged
+        table = Table(title="Search Index Summary")
+        table.add_column("Metric", style="bold")
+        table.add_column("Value", justify="right")
+        table.add_row("Docs indexed", f"{total_docs:,}")
+        table.add_row("Files added / updated", f"{stats.files_added:,} / {stats.files_updated:,}")
+        table.add_row(
+            "Files unchanged / removed",
+            f"{stats.files_unchanged:,} / {stats.files_removed:,}",
+        )
+        table.add_row("Units indexed", f"{stats.units_indexed:,}")
+        table.add_row("Claims indexed", f"{stats.claims_indexed:,}")
+        table.add_row("Elapsed", f"{stats.duration_ms:.1f} ms")
+        if embed_stats is not None:
+            table.add_row("Embedding model", escape(embed_stats.model_id))
+            table.add_row("Units embedded", f"{embed_stats.units_embedded:,}")
+            table.add_row("Units skipped (cached)", f"{embed_stats.units_skipped:,}")
+        out.print(table)
+
+        if session is not None:
+            metrics: dict[str, Any] = {
+                "docs": total_docs,
+                "files_added": stats.files_added,
+                "files_updated": stats.files_updated,
+                "files_removed": stats.files_removed,
+                "files_unchanged": stats.files_unchanged,
+                "units": stats.units_indexed,
+                "claims": stats.claims_indexed,
+                "elapsed_ms": round(stats.duration_ms, 2),
+            }
+            if embed_stats is not None:
+                metrics["units_embedded"] = embed_stats.units_embedded
+                metrics["units_skipped"] = embed_stats.units_skipped
+            emit_safe_metrics("index", ok=True, metrics=metrics)
+
+
+@app.command("profile")
+def profile_cmd(
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
+    ],
+    tiers: Annotated[
+        str,
+        typer.Option("--tiers", help="Comma-separated signal tiers to include (e.g. A,B)."),
+    ] = "A,B",
+    min_docs: Annotated[
+        int,
+        typer.Option("--min-docs", min=1, help="Minimum evidence documents per domain."),
+    ] = 2,
+    max_bytes: Annotated[
+        int,
+        typer.Option("--max-bytes", min=256, help="UTF-8 byte budget for share-safe profile."),
+    ] = 16384,
+    redact: Annotated[
+        list[str] | None,
+        typer.Option("--redact", help="Additional sensitive term to redact (repeatable)."),
+    ] = None,
+    local_llm: Annotated[
+        bool,
+        typer.Option("--local-llm", help="Polish executive snapshot via loopback local LLM."),
+    ] = False,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override local model ID (or 'auto')."),
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out", help="Custom output directory for profile artifacts."),
+    ] = None,
+    log_only: Annotated[
+        bool,
+        typer.Option(
+            "--log-only",
+            help="Log details to `.yourcontext/logs/` only; emit safe JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Build a zero-leak personal expertise & interests profile from the local vault."""
+    with _command_output("profile", vault, log_only) as (out, session):
+        parsed_tiers = _parse_tiers(tiers, command="profile", session=session)
+        try:
+            if not vault.is_dir():
+                raise FileNotFoundError(f"Vault directory not found: {vault}")
+            opts = ProfileOptions(
+                tiers=tuple(parsed_tiers),
+                min_evidence_docs=min_docs,
+                max_share_safe_bytes=max_bytes,
+                extra_redact_terms=list(redact or []),
+                use_local_llm=local_llm,
+                base_url=base_url,
+                model=model,
+            )
+            result = build_profile(vault, options=opts, write_outputs=True, out_dir=out_dir)
+        except Exception as exc:
+            _handle_common_error(exc, command="profile", session=session)
+            return
+
+        if result.snapshot_bullets:
+            out.print("[bold]Executive Snapshot[/bold]")
+            for bullet in result.snapshot_bullets:
+                out.print(f"  - {escape(bullet)}", soft_wrap=True)
+            out.print()
+
+        _render_profile_bucket_table(out, "Core Expertise", result.core_expertise)
+        _render_profile_bucket_table(out, "Working Competence", result.working_competence)
+        _render_profile_bucket_table(out, "Active Interests", result.active_interests)
+        _render_profile_bucket_table(out, "Emerging Spikes", result.emerging_spikes)
+
+        if result.private_path is not None:
+            out.print(
+                f"\n[bold]Private profile (DO NOT share):[/bold] {result.private_path}",
+                soft_wrap=True,
+            )
+        if result.share_safe_path is not None:
+            out.print(
+                f"[green]Share-safe profile:[/green]             {result.share_safe_path}",
+                soft_wrap=True,
+            )
+        if result.json_path is not None:
+            out.print(
+                f"[green]Profile JSON:[/green]                   {result.json_path}",
+                soft_wrap=True,
+            )
+
+        if session is not None:
+            emit_safe_metrics(
+                "profile",
+                ok=True,
+                metrics={
+                    "docs_scanned": result.docs_scanned,
+                    "claims_scanned": result.claims_scanned,
+                    "core_expertise": len(result.core_expertise),
+                    "working_competence": len(result.working_competence),
+                    "active_interests": len(result.active_interests),
+                    "emerging_spikes": len(result.emerging_spikes),
+                    "share_safe_bytes": len(result.share_safe_markdown.encode("utf-8")),
+                    "redactions_total": sum(result.redaction_counts.values()),
+                },
+            )
+
+
+@app.command("mcp")
+def mcp_cmd(
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
+    ],
+    max_bytes: Annotated[
+        int,
+        typer.Option("--max-bytes", min=64, max=65536, help="Default UTF-8 byte budget per call."),
+    ] = 12000,
+    print_config: Annotated[
+        bool,
+        typer.Option(
+            "--print-config",
+            help="Print ready-to-paste `mcpServers` JSON config and exit.",
+        ),
+    ] = False,
+    read_only_audit: Annotated[
+        bool,
+        typer.Option(
+            "--read-only-audit",
+            help="Disable writing `.yourcontext/mcp_audit.jsonl` records.",
+        ),
+    ] = False,
+) -> None:
+    """Run the zero-leak local MCP JSON-RPC stdio firewall server or print client config."""
+    try:
+        if print_config:
+            typer.echo(json.dumps(generate_client_config(vault), indent=2))
+            return
+        if not vault.is_dir():
+            raise FileNotFoundError(f"Vault directory not found: {vault}")
+        serve_mcp_stdio(
+            vault,
+            max_bytes=max_bytes,
+            read_only_audit=read_only_audit,
+        )
+    except Exception as exc:
+        _handle_common_error(exc, command="mcp")
+
+
+@app.command("alias")
+def alias_cmd(
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
+    ],
+    add: Annotated[
+        str | None,
+        typer.Option("--add", help="Sensitive term to register with a stable pseudonym."),
+    ] = None,
+    category: Annotated[
+        str,
+        typer.Option("--category", help="Pseudonym category prefix (e.g. ENTITY, ORG, PERSON)."),
+    ] = "ENTITY",
+    list_aliases: Annotated[
+        bool,
+        typer.Option("--list", help="List all configured local reversible aliases."),
+    ] = False,
+) -> None:
+    """Manage local-only reversible privacy aliases in `<meta_dir>/alias-map.json`."""
+    try:
+        if not vault.is_dir():
+            raise FileNotFoundError(f"Vault directory not found: {vault}")
+        alias_map = AliasMap.load(vault)
+        if add is not None:
+            pseudo = alias_map.add_alias(add, category=category)
+            saved_path = alias_map.save(vault)
+            console.print(
+                f"[green]Added alias:[/green] {escape(add.strip())} -> "
+                f"[bold]{escape(pseudo)}[/bold]"
+            )
+            console.print(f"Saved to: {saved_path}", soft_wrap=True)
+
+        if list_aliases or add is None:
+            entries = alias_map.entries
+            table = Table(title=f"Local Privacy Aliases ({len(entries)})")
+            table.add_column("Pseudonym", style="bold")
+            table.add_column("Original Term")
+            if not entries:
+                table.add_row("[dim](none)[/dim]", "[dim]Use --add TERM to register an alias[/dim]")
+            else:
+                for term, pseudo in sorted(entries.items(), key=lambda kv: (kv[1], kv[0].lower())):
+                    table.add_row(escape(pseudo), escape(term))
+            console.print(table)
+    except Exception as exc:
+        _handle_common_error(exc, command="alias")
+
+
+_BRIEF_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_FRONTMATTER_STRIP_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+
+
+def _coarsen_brief_month(date_str: str | None) -> str:
+    if not date_str:
+        return "unknown"
+    cleaned = date_str.strip()
+    if len(cleaned) >= 7 and cleaned[4] == "-":
+        return cleaned[:7]
+    return "unknown"
+
+
+def _collect_matching_context_sections(vault_dir: Path, topic: str, *, limit: int = 5) -> list[str]:
+    paths = resolve_existing_vault_paths(vault_dir)
+    if not paths.context_dir.is_dir():
+        return []
+    tokens = set(_BRIEF_WORD_RE.findall(topic.lower()))
+    if not tokens:
+        return []
+
+    scored: list[tuple[int, str, str]] = []
+    for md_path in sorted(paths.context_dir.rglob("*.md")):
+        if not md_path.is_file():
+            continue
+        raw = md_path.read_text(encoding="utf-8", errors="replace")
+        body = _FRONTMATTER_STRIP_RE.sub("", raw).strip()
+        if not body:
+            continue
+        haystack = f"{md_path.stem.lower()} {body.lower()}"
+        score = sum(1 for tok in tokens if tok in haystack)
+        if score > 0:
+            excerpt = body[:1500].rstrip()
+            if len(body) > 1500:
+                excerpt += "\n..."
+            label = md_path.stem.replace("-", " ").replace("_", " ").title()
+            scored.append((score, label, excerpt))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    sections: list[str] = []
+    for idx, (_score, label, excerpt) in enumerate(scored[:limit], start=1):
+        sections.append(f"### [CTX-{idx:03d}] {label}\n{excerpt}")
+    return sections
+
+
+@app.command("watch")
+def watch_cmd(
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
+    ],
+    input_paths: Annotated[
+        list[Path] | None,
+        typer.Argument(help="Directories or files to watch (auto-detected if omitted)."),
+    ] = None,
+    auto_detect: Annotated[
+        bool,
+        typer.Option(
+            "--auto-detect",
+            help="Auto-discover local AI transcript and note directories.",
+        ),
+    ] = False,
+    interval: Annotated[
+        float,
+        typer.Option("--interval", min=0.1, help="Polling interval in seconds."),
+    ] = 5.0,
+    once: Annotated[
+        bool,
+        typer.Option("--once", help="Run a single poll cycle and exit."),
+    ] = False,
+    raw_mode: Annotated[
+        RawMode,
+        typer.Option("--raw-mode", help="Raw asset storage policy: hardlink, copy, or reference."),
+    ] = "reference",
+    log_only: Annotated[
+        bool,
+        typer.Option(
+            "--log-only",
+            help="Log details to `.yourcontext/logs/` only; emit safe JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Watch local note/transcript folders and incrementally ingest, tier, and sync FTS5."""
+    paths = resolve_vault_paths(vault)
+    with _command_output("watch", vault, log_only) as (out, session):
+        try:
+            if not paths.config_path.is_file():
+                raise FileNotFoundError(
+                    f"Vault not initialized at {paths.root}. Run `yourcontext init` first."
+                )
+            watch_targets: list[Path] = list(input_paths or [])
+            if auto_detect or not watch_targets:
+                for detected in detect_live_sources():
+                    if detected not in watch_targets:
+                        watch_targets.append(detected)
+
+            watcher = VaultWatcher(vault, watch_targets, raw_mode=raw_mode)
+
+            if once:
+                stats = watcher.run_once()
+                table = Table(title="Live Watch Cycle Summary")
+                table.add_column("Metric", style="bold")
+                table.add_column("Value", justify="right")
+                table.add_row("Watched roots", f"{len(watcher.watch_paths):,}")
+                table.add_row("Changed files", f"{stats.changed_files:,}")
+                table.add_row("Docs ingested", f"{stats.docs_ingested:,}")
+                table.add_row("Indexed units", f"{stats.index_units:,}")
+                table.add_row("Elapsed", f"{stats.elapsed_ms:.1f} ms")
+                out.print(table)
+                if session is not None:
+                    emit_safe_metrics(
+                        "watch",
+                        ok=True,
+                        metrics={
+                            "watched_roots": len(watcher.watch_paths),
+                            "cycles": 1,
+                            "changed_files": stats.changed_files,
+                            "docs_ingested": stats.docs_ingested,
+                            "index_units": stats.index_units,
+                            "elapsed_ms": round(stats.elapsed_ms, 2),
+                        },
+                    )
+                return
+
+            out.print(
+                f"[green]Watching {len(watcher.watch_paths)} root(s)[/green] "
+                f"(interval={interval:.1f}s, raw_mode={raw_mode}). Press Ctrl+C to stop."
+            )
+
+            def _on_cycle(cycle_stats: WatchCycleStats) -> None:
+                if cycle_stats.changed_files > 0 or cycle_stats.cycle == 1:
+                    out.print(
+                        f"Cycle {cycle_stats.cycle}: "
+                        f"changed={cycle_stats.changed_files}, "
+                        f"ingested={cycle_stats.docs_ingested}, "
+                        f"units={cycle_stats.index_units} "
+                        f"({cycle_stats.elapsed_ms:.1f} ms)"
+                    )
+
+            history = watcher.watch_loop(interval_sec=interval, on_cycle=_on_cycle)
+            if session is not None:
+                emit_safe_metrics(
+                    "watch",
+                    ok=True,
+                    metrics={
+                        "watched_roots": len(watcher.watch_paths),
+                        "cycles": len(history),
+                        "changed_files": sum(s.changed_files for s in history),
+                        "docs_ingested": sum(s.docs_ingested for s in history),
+                        "index_units": history[-1].index_units if history else 0,
+                    },
+                )
+        except Exception as exc:
+            _handle_common_error(exc, command="watch", session=session)
+
+
+@app.command("brief")
+def brief_cmd(
+    topic: Annotated[
+        str,
+        typer.Argument(help="Topic or question to compile a share-safe portable brief for."),
+    ],
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
+    ],
+    max_bytes: Annotated[
+        int,
+        typer.Option("--max-bytes", min=256, max=65536, help="UTF-8 byte budget for the brief."),
+    ] = 12000,
+    hybrid: Annotated[
+        bool,
+        typer.Option("--hybrid", help="Use hybrid FTS5 + local semantic embedding search."),
+    ] = False,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override local embedding model ID."),
+    ] = None,
+) -> None:
+    """Build a scrubbed, share-safe portable Markdown brief for a topic and print to stdout."""
+    try:
+        cleaned_topic = topic.strip()
+        if not cleaned_topic:
+            raise ValueError("Topic must not be empty.")
+        if not vault.is_dir():
+            raise FileNotFoundError(f"Vault directory not found: {vault}")
+
+        with SearchIndex(vault) as search_idx:
+            search_idx.sync()
+            if hybrid:
+                hits = search_idx.search_hybrid(
+                    cleaned_topic,
+                    base_url=base_url,
+                    model=model,
+                    limit=12,
+                )
+            else:
+                hits = search_idx.search_fast(cleaned_topic, limit=12)
+
+        context_sections = _collect_matching_context_sections(vault, cleaned_topic, limit=5)
+
+        parts: list[str] = [f"# Portable AI Brief: {cleaned_topic}", ""]
+        if context_sections:
+            parts.append("## Curated Context")
+            parts.append("")
+            parts.extend(section + "\n" for section in context_sections)
+
+        if hits:
+            parts.append("## Vault Search Highlights")
+            parts.append("")
+            for idx, hit in enumerate(hits, start=1):
+                month = _coarsen_brief_month(hit.updated_at)
+                parts.append(
+                    f"### [HIT-{idx:03d}] {hit.title} "
+                    f"(layer={hit.layer}, tier={hit.tier}, date={month})\n"
+                    f"{hit.snippet}\n"
+                )
+
+        if not context_sections and not hits:
+            parts.append("_No matching context or archive hits found for this topic._")
+
+        raw_markdown = "\n".join(parts).strip() + "\n"
+        firewall = PrivacyFirewall.for_vault(vault)
+        fw_result = firewall.scrub(raw_markdown, max_bytes=max_bytes)
+        typer.echo(fw_result.scrubbed_text)
+    except Exception as exc:
+        _handle_common_error(exc, command="brief")

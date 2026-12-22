@@ -45,11 +45,19 @@ from yourcontext.detect import detect_local_runners
 from yourcontext.export import ExportResult, run_export
 from yourcontext.extract import run_extract
 from yourcontext.guides import EXPORTS_FOLDER_NAME, PROVIDER_GUIDES, check_cloud_sync_path
+from yourcontext.index import SearchIndex
 from yourcontext.ingest import run_ingest
 from yourcontext.llm import LlmClientError
 from yourcontext.llm_guides import LLM_SETUP_GUIDES, MODEL_RECOMMENDATIONS
+from yourcontext.mcp_server import generate_client_config
 from yourcontext.models import SignalTier
 from yourcontext.picker import open_in_file_manager, pick_files, pick_folder
+from yourcontext.privacy_firewall import (
+    MCP_AUDIT_FILENAME,
+    AliasMap,
+    PrivacyFirewall,
+)
+from yourcontext.profile import DomainSignal, ProfileOptions, build_profile
 from yourcontext.reports import write_triage_reports
 from yourcontext.review_api import (
     ReviewError,
@@ -63,7 +71,7 @@ from yourcontext.security import LoopbackError, validate_loopback_url
 from yourcontext.synthesize import DirtyContextError, run_synthesize
 from yourcontext.tier import run_tier
 from yourcontext.triage import run_triage
-from yourcontext.vault import init_vault, resolve_vault_paths
+from yourcontext.vault import init_vault, resolve_existing_vault_paths, resolve_vault_paths
 
 LOOPBACK_HOST = "127.0.0.1"
 TOKEN_HEADER = "X-YourContext-Token"
@@ -1025,6 +1033,358 @@ def _api_review_apply(app: LocalUiServer, req: _ApiRequest) -> _Response:
     }
 
 
+# -- Memory Workspace (Instant Search, Profile, Zero-Leak MCP) -------------------
+
+
+def _coarsen_month(date_str: str | None) -> str:
+    if not date_str:
+        return "unknown"
+    stripped = date_str.strip()
+    if len(stripped) >= 7 and stripped[4] == "-":
+        return stripped[:7]
+    return "unknown"
+
+
+def _workspace_vault(raw: str) -> Path:
+    vault = _to_path(raw, field="vault folder")
+    if not vault.is_dir():
+        raise _ApiError(
+            HTTPStatus.BAD_REQUEST,
+            "That vault folder does not exist yet. Organize your exports first.",
+        )
+    paths = resolve_existing_vault_paths(vault)
+    has_vault_content = (
+        paths.config_path.is_file()
+        or paths.archive_dir.is_dir()
+        or paths.context_dir.is_dir()
+    )
+    if not has_vault_content:
+        raise _ApiError(
+            HTTPStatus.BAD_REQUEST,
+            "There's no yourcontext vault in that folder yet. Organize your exports first.",
+        )
+    return vault
+
+
+def _body_workspace_vault(body: _Json) -> Path:
+    raw = body.get("vault_dir")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = body.get("vault")
+    if not isinstance(raw, str) or not raw.strip():
+        raise _ApiError(HTTPStatus.BAD_REQUEST, "Please choose a vault folder.")
+    return _workspace_vault(raw)
+
+
+def _body_query_tiers(body: _Json) -> list[SignalTier]:
+    raw = body.get("tiers")
+    if raw is None:
+        return ["A", "B"]
+    if not isinstance(raw, list) or not raw:
+        raise _ApiError(HTTPStatus.BAD_REQUEST, "'tiers' must be a non-empty list of A, B, or C.")
+    tiers: list[SignalTier] = []
+    for item in raw:
+        if not isinstance(item, str) or item.upper() not in _VALID_TIERS:
+            raise _ApiError(HTTPStatus.BAD_REQUEST, "Each tier must be 'A', 'B', or 'C'.")
+        tier = cast(SignalTier, item.upper())
+        if tier not in tiers:
+            tiers.append(tier)
+    return tiers
+
+
+def _body_query_limit(body: _Json, *, default: int = 12, max_value: int = 50) -> int:
+    raw = body.get("limit", default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise _ApiError(HTTPStatus.BAD_REQUEST, "'limit' must be an integer.")
+    if raw < 1 or raw > max_value:
+        raise _ApiError(
+            HTTPStatus.BAD_REQUEST, f"'limit' must be between 1 and {max_value}."
+        )
+    return raw
+
+
+def _api_query(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_workspace_vault(body)
+    query_text = _require_str(body, "query", field="search query").strip()
+    limit = _body_query_limit(body, default=12, max_value=50)
+    tiers = _body_query_tiers(body)
+    hybrid = _body_bool(body, "hybrid", default=False)
+    base_url = _optional_loopback_url(body)
+    model = _optional_str(body, "model", max_chars=256)
+
+    with SearchIndex(vault) as idx:
+        idx.sync()
+        t0 = time.perf_counter()
+        if hybrid:
+            raw_hits = idx.search_hybrid(
+                query_text,
+                base_url=base_url,
+                model=model,
+                limit=limit,
+                tiers=tiers,
+            )
+        else:
+            raw_hits = idx.search_fast(query_text, limit=limit, tiers=tiers)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    firewall = PrivacyFirewall.for_vault(vault)
+    redaction_totals: dict[str, int] = {
+        "paths": 0,
+        "emails": 0,
+        "phones": 0,
+        "secrets": 0,
+        "url_queries": 0,
+        "usernames": 0,
+        "extra_terms": 0,
+        "alias_hits": 0,
+    }
+    hits_out: list[_Json] = []
+    brief_sections: list[str] = []
+
+    for i, hit in enumerate(raw_hits, start=1):
+        title_fw = firewall.scrub(hit.title, max_bytes=512)
+        snippet_fw = firewall.scrub(hit.snippet, max_bytes=2048)
+        month = _coarsen_month(hit.updated_at)
+
+        for fw_res in (title_fw, snippet_fw):
+            for key, count in fw_res.redaction_counts.items():
+                redaction_totals[key] = redaction_totals.get(key, 0) + count
+            redaction_totals["alias_hits"] += fw_res.alias_hits
+
+        hits_out.append(
+            {
+                "handle": f"HIT-{i:03d}",
+                "title": title_fw.scrubbed_text,
+                "layer": hit.layer,
+                "tier": hit.tier,
+                "month": month,
+                "score": round(hit.score, 4),
+                "snippet": snippet_fw.scrubbed_text,
+            }
+        )
+        brief_sections.append(
+            f"### [HIT-{i:03d}] {title_fw.scrubbed_text} "
+            f"(layer={hit.layer}, tier={hit.tier}, date={month})\n{snippet_fw.scrubbed_text}"
+        )
+
+    if brief_sections:
+        raw_brief = (
+            f"# Share-Safe Search Brief\n\n"
+            f"- Matches: {len(hits_out)}\n\n"
+            + "\n\n".join(brief_sections)
+            + "\n"
+        )
+    else:
+        raw_brief = "# Share-Safe Search Brief\n\n_No matching results._\n"
+
+    brief_fw = firewall.scrub(raw_brief, max_bytes=16384)
+    return HTTPStatus.OK, {
+        "elapsed_ms": round(elapsed_ms, 2),
+        "hits": hits_out,
+        "share_safe_brief": brief_fw.scrubbed_text,
+        "redactions": redaction_totals,
+    }
+
+
+def _scrub_domain_signal(sig: DomainSignal, firewall: PrivacyFirewall) -> _Json:
+    name_fw = firewall.scrub(sig.name, max_bytes=256)
+    subs = [firewall.scrub(sub, max_bytes=256).scrubbed_text for sub in sig.sub_signals]
+    return {
+        "name": name_fw.scrubbed_text,
+        "bucket": sig.bucket,
+        "score": sig.score,
+        "evidence_docs": sig.evidence_docs,
+        "distinct_months": sig.distinct_months,
+        "active_span": sig.active_span,
+        "momentum": sig.momentum,
+        "sub_signals": subs,
+        "citations": list(sig.citations),
+    }
+
+
+def _api_profile(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_workspace_vault(body)
+    use_local_llm = _body_bool(body, "use_local_llm", default=False)
+    opts = ProfileOptions(use_local_llm=use_local_llm)
+    result = build_profile(vault, options=opts, write_outputs=True)
+
+    firewall = PrivacyFirewall.for_vault(vault)
+    md_fw = firewall.scrub(result.share_safe_markdown, max_bytes=opts.max_share_safe_bytes)
+    bullets = [firewall.scrub(b, max_bytes=512).scrubbed_text for b in result.snapshot_bullets]
+
+    redaction_counts = dict(result.redaction_counts)
+    for key, count in md_fw.redaction_counts.items():
+        redaction_counts[key] = redaction_counts.get(key, 0) + count
+
+    return HTTPStatus.OK, {
+        "generated_at": result.generated_at[:7],
+        "docs_scanned": result.docs_scanned,
+        "claims_scanned": result.claims_scanned,
+        "snapshot_bullets": bullets,
+        "core_expertise": [_scrub_domain_signal(s, firewall) for s in result.core_expertise],
+        "working_competence": [
+            _scrub_domain_signal(s, firewall) for s in result.working_competence
+        ],
+        "active_interests": [_scrub_domain_signal(s, firewall) for s in result.active_interests],
+        "emerging_spikes": [_scrub_domain_signal(s, firewall) for s in result.emerging_spikes],
+        "excluded_noise_summary": result.excluded_noise_summary,
+        "share_safe_markdown": md_fw.scrubbed_text,
+        "redaction_counts": redaction_counts,
+    }
+
+
+def _api_mcp_config(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    vault = _workspace_vault(_query_str(req, "vault_dir", field="vault folder"))
+    alias_count = len(AliasMap.load(vault))
+
+    paths = resolve_existing_vault_paths(vault)
+    audit_path = paths.meta_dir / MCP_AUDIT_FILENAME
+    audit_calls = 0
+    audit_bytes_out = 0
+    if audit_path.is_file():
+        with audit_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                cleaned = line.strip()
+                if not cleaned:
+                    continue
+                try:
+                    rec = json.loads(cleaned)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    audit_calls += 1
+                    raw_bytes = rec.get("bytes_out")
+                    if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool):
+                        audit_bytes_out += raw_bytes
+
+    return HTTPStatus.OK, {
+        "config": generate_client_config(vault),
+        "alias_count": alias_count,
+        "audit_calls": audit_calls,
+        "audit_bytes_out": audit_bytes_out,
+    }
+
+
+_BRIEF_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_FRONTMATTER_STRIP_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+
+
+def _body_brief_max_bytes(body: _Json, *, default: int = 12000) -> int:
+    raw = body.get("max_bytes", default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise _ApiError(HTTPStatus.BAD_REQUEST, "'max_bytes' must be an integer.")
+    if raw < 256 or raw > 65536:
+        raise _ApiError(HTTPStatus.BAD_REQUEST, "'max_bytes' must be between 256 and 65536.")
+    return raw
+
+
+def _api_brief(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_workspace_vault(body)
+    topic = _require_str(body, "topic", field="topic").strip()
+    max_bytes = _body_brief_max_bytes(body, default=12000)
+    hybrid = _body_bool(body, "hybrid", default=False)
+    base_url = _optional_loopback_url(body)
+    model = _optional_str(body, "model", max_chars=256)
+
+    with SearchIndex(vault) as idx:
+        idx.sync()
+        if hybrid:
+            hits = idx.search_hybrid(
+                topic,
+                base_url=base_url,
+                model=model,
+                limit=12,
+            )
+        else:
+            hits = idx.search_fast(topic, limit=12)
+
+    paths = resolve_existing_vault_paths(vault)
+    context_sections: list[str] = []
+    tokens = set(_BRIEF_WORD_RE.findall(topic.lower()))
+    if paths.context_dir.is_dir() and tokens:
+        scored: list[tuple[int, str, str]] = []
+        for md_path in sorted(paths.context_dir.rglob("*.md")):
+            if not md_path.is_file():
+                continue
+            raw_text = md_path.read_text(encoding="utf-8", errors="replace")
+            content = _FRONTMATTER_STRIP_RE.sub("", raw_text).strip()
+            if not content:
+                continue
+            haystack = f"{md_path.stem.lower()} {content.lower()}"
+            score = sum(1 for tok in tokens if tok in haystack)
+            if score > 0:
+                excerpt = content[:1500].rstrip()
+                if len(content) > 1500:
+                    excerpt += "\n..."
+                label = md_path.stem.replace("-", " ").replace("_", " ").title()
+                scored.append((score, label, excerpt))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        for idx_num, (_score, label, excerpt) in enumerate(scored[:5], start=1):
+            context_sections.append(f"### [CTX-{idx_num:03d}] {label}\n{excerpt}")
+
+    parts: list[str] = [f"# Portable AI Brief: {topic}", ""]
+    if context_sections:
+        parts.append("## Curated Context")
+        parts.append("")
+        parts.extend(section + "\n" for section in context_sections)
+
+    if hits:
+        parts.append("## Vault Search Highlights")
+        parts.append("")
+        for idx_num, hit in enumerate(hits, start=1):
+            month = _coarsen_month(hit.updated_at)
+            parts.append(
+                f"### [HIT-{idx_num:03d}] {hit.title} "
+                f"(layer={hit.layer}, tier={hit.tier}, date={month})\n"
+                f"{hit.snippet}\n"
+            )
+
+    if not context_sections and not hits:
+        parts.append("_No matching context or archive hits found for this topic._")
+
+    raw_markdown = "\n".join(parts).strip() + "\n"
+    firewall = PrivacyFirewall.for_vault(vault)
+    fw_result = firewall.scrub(raw_markdown, max_bytes=max_bytes)
+
+    return HTTPStatus.OK, {
+        "brief_markdown": fw_result.scrubbed_text,
+        "bytes_out": fw_result.bytes_out,
+        "redactions": fw_result.redaction_counts,
+        "alias_hits": fw_result.alias_hits,
+        "hits_count": len(hits),
+    }
+
+
+def _api_aliases_get(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    vault = _workspace_vault(_query_str(req, "vault_dir", field="vault folder"))
+    alias_map = AliasMap.load(vault)
+    return HTTPStatus.OK, {"aliases": alias_map.entries}
+
+
+def _api_aliases_post(app: LocalUiServer, req: _ApiRequest) -> _Response:
+    body = req.body
+    vault = _body_workspace_vault(body)
+    term = _require_str(body, "term", field="term").strip()
+    category = _optional_str(body, "category", max_chars=64) or "ENTITY"
+    alias_map = AliasMap.load(vault)
+    try:
+        pseudonym = alias_map.add_alias(term, category=category)
+    except ValueError as exc:
+        raise _ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+    alias_map.save(vault)
+    return HTTPStatus.OK, {
+        "term": term,
+        "pseudonym": pseudonym,
+        "aliases": alias_map.entries,
+    }
+
+
 _ROUTES: dict[tuple[str, str], Callable[[LocalUiServer, _ApiRequest], _Response]] = {
     ("GET", "/api/guides"): _api_guides,
     ("GET", "/api/defaults"): _api_defaults,
@@ -1043,6 +1403,12 @@ _ROUTES: dict[tuple[str, str], Callable[[LocalUiServer, _ApiRequest], _Response]
     ("POST", "/api/review/promote"): _api_review_promote,
     ("POST", "/api/review/alias"): _api_review_alias,
     ("POST", "/api/review/apply"): _api_review_apply,
+    ("POST", "/api/query"): _api_query,
+    ("POST", "/api/profile"): _api_profile,
+    ("GET", "/api/mcp-config"): _api_mcp_config,
+    ("POST", "/api/brief"): _api_brief,
+    ("GET", "/api/aliases"): _api_aliases_get,
+    ("POST", "/api/aliases"): _api_aliases_post,
 }
 
 

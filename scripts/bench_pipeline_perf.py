@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from yourcontext.export import run_export
+from yourcontext.index import SearchIndex
 from yourcontext.ingest import run_ingest
 from yourcontext.models import Claim, render_frontmatter_doc
 from yourcontext.query.render import render_and_write_outputs
@@ -50,8 +51,10 @@ CEILINGS_MS: dict[str, float | None] = {
     "synthesize": 400.0,
     "export": 230.0,
     "query_scan": 1800.0,
-    "query_score": 4500.0,
+    "query_score": 1500.0,
     "query_render": 100.0,
+    "index_sync": 5000.0,
+    "index_fts_search": 50.0,
 }
 
 
@@ -450,6 +453,32 @@ def main() -> int:
         assert render_res.redaction_counts.emails > 0
         assert render_res.redaction_counts.url_queries > 0
 
+        # 6. Persistent FTS5 Search Index: full sync + warm FTS5 search
+        def _run_index_sync_bench() -> Any:
+            db_path = vault / ".yourcontext" / "search.sqlite"
+            for sidecar in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+                if sidecar.exists():
+                    sidecar.unlink()
+            with SearchIndex(vault) as idx:
+                return idx.sync()
+
+        idx_sync_med, idx_sync_p95, idx_sync_mem, idx_sync_res = _time_fn(
+            _run_index_sync_bench, iterations=3
+        )
+        assert idx_sync_res.units_indexed > 0, f"Expected indexed units: {idx_sync_res}"
+        assert idx_sync_res.claims_indexed == 600, f"Unexpected claims_indexed: {idx_sync_res}"
+
+        with SearchIndex(vault) as warm_idx:
+            fts_med, fts_p95, fts_mem, fts_hits = _time_fn(
+                lambda: warm_idx.search_fast(
+                    "telemetry pipeline benchmark",
+                    limit=25,
+                    tiers=("A", "B"),
+                ),
+                iterations=5,
+            )
+        assert len(fts_hits) > 0, "Expected warm FTS5 hits"
+
         results = {
             "ingest_zip": (
                 ingest_med,
@@ -492,6 +521,18 @@ def main() -> int:
                 render_p95,
                 render_mem,
                 f"{render_res.share_safe_bytes / (render_med / 1000):.0f} B/s",
+            ),
+            "index_sync": (
+                idx_sync_med,
+                idx_sync_p95,
+                idx_sync_mem,
+                f"{idx_sync_res.units_indexed / (idx_sync_med / 1000):.1f} units/s",
+            ),
+            "index_fts_search": (
+                fts_med,
+                fts_p95,
+                fts_mem,
+                f"{1000.0 / fts_med:.1f} q/s" if fts_med > 0 else "inf q/s",
             ),
         }
 

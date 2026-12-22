@@ -111,3 +111,39 @@ def truncate_blob(text: str, max_chars: int, label: str = "tool_result") -> str:
         return text
     omitted = len(text) - max_chars
     return f"{text[:max_chars]}\n\n... [{label} truncated: {omitted:,} chars omitted]"
+
+
+def get_default_adapters() -> tuple[SourceAdapter, ...]:
+    """Return the full ordered Stage 1 adapter chain including Obsidian and AI editors."""
+    from yourcontext.adapters.anthropic import AnthropicExportAdapter
+    from yourcontext.adapters.chatgpt import ChatGPTExportAdapter
+    from yourcontext.adapters.claude_code import ClaudeCodeAdapter
+    from yourcontext.adapters.documents import DocumentArtifactAdapter
+    from yourcontext.adapters.editors import EditorChatAdapter, ObsidianAdapter
+    from yourcontext.adapters.gemini import GeminiTakeoutAdapter
+
+    return (
+        AnthropicExportAdapter(),
+        ClaudeCodeAdapter(),
+        ChatGPTExportAdapter(),
+        GeminiTakeoutAdapter(),
+        ObsidianAdapter(),
+        EditorChatAdapter(),
+        DocumentArtifactAdapter(),
+    )
+
+
+from yourcontext.adapters.editors import EditorChatAdapter, ObsidianAdapter  # noqa: E402
+
+__all__ = [
+    "EditorChatAdapter",
+    "NormalizedDoc",
+    "ObsidianAdapter",
+    "SourceAdapter",
+    "entry_display_relpath",
+    "entry_source_hash",
+    "get_default_adapters",
+    "make_doc_id",
+    "normalize_timestamp",
+    "truncate_blob",
+]

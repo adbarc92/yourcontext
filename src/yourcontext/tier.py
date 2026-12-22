@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import heapq
 import re
+import zlib
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +24,15 @@ _TIER_A_SOURCE_TYPES: frozenset[str] = frozenset(
     {"anthropic_memory", "anthropic_project", "claude_code_rules", "claude_code_memory"}
 )
 _TIER_B_SOURCE_TYPES: frozenset[str] = frozenset(
-    {"anthropic_chat", "chatgpt_chat", "gemini_chat", "claude_code_session", "document"}
+    {
+        "anthropic_chat",
+        "chatgpt_chat",
+        "gemini_chat",
+        "claude_code_session",
+        "document",
+        "obsidian",
+        "editor_chat",
+    }
 )
 
 _MIN_TIER_B_TOKENS = 20
@@ -84,21 +92,26 @@ def classify_tier(
 def _minhash_signature(
     text: str, *, shingle_k: int = 3, sig_size: int = _MINHASH_K
 ) -> frozenset[int]:
-    """Compute a compact bottom-K 64-bit blake2b MinHash sketch (low RAM, no timestamp bias)."""
+    """Compute a compact bottom-K 32-bit CRC32 MinHash sketch (C-speed, deterministic)."""
     words = _WORD_RE.findall(text.lower())
-    if not words:
+    n_words = len(words)
+    if n_words == 0:
         return frozenset()
-    if len(words) < shingle_k:
-        shingles = {" ".join(words)}
-    else:
-        limit = min(len(words) - shingle_k + 1, 2000)
-        # Deduplicate before hashing: repeated shingles map to the same hash anyway.
-        shingles = {" ".join(words[i : i + shingle_k]) for i in range(limit)}
 
-    hashes: set[int] = set()
-    for sh in shingles:
-        digest = hashlib.blake2b(sh.encode("utf-8"), digest_size=8).digest()
-        hashes.add(int.from_bytes(digest, "big"))
+    crc32 = zlib.crc32
+    if n_words < shingle_k:
+        return frozenset((crc32(" ".join(words).encode("utf-8")),))
+
+    limit = min(n_words - shingle_k + 1, 2000)
+    if shingle_k == 3:
+        hashes = {
+            crc32(f"{a} {b} {c}".encode())
+            for a, b, c in zip(
+                words[:limit], words[1 : limit + 1], words[2 : limit + 2], strict=True
+            )
+        }
+    else:
+        hashes = {crc32(" ".join(words[i : i + shingle_k]).encode()) for i in range(limit)}
 
     if len(hashes) <= sig_size:
         return frozenset(hashes)

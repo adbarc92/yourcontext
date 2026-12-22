@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from types import TracebackType
 from typing import Any, TypeVar
 
@@ -135,6 +136,7 @@ class LocalLlmClient:
             self.base_url, timeout_seconds=config.timeout_seconds
         )
         self._resolved_model: str | None = None
+        self._model_lock = threading.Lock()
 
     def close(self) -> None:
         self._client.close()
@@ -152,25 +154,26 @@ class LocalLlmClient:
 
     def resolve_model(self) -> str:
         """Resolve configured model ID (querying `/models` when set to `auto`)."""
-        if self._resolved_model is not None:
-            return self._resolved_model
-        if self.config.model != "auto":
-            self._resolved_model = self.config.model
-            return self._resolved_model
-        try:
-            resp = self._client.get("/models")
-            resp.raise_for_status()
-            payload = resp.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise LlmClientError(f"Failed to query local /models endpoint: {exc}") from exc
+        with self._model_lock:
+            if self._resolved_model is not None:
+                return self._resolved_model
+            if self.config.model != "auto":
+                self._resolved_model = self.config.model
+                return self._resolved_model
+            try:
+                resp = self._client.get("/models")
+                resp.raise_for_status()
+                payload = resp.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise LlmClientError(f"Failed to query local /models endpoint: {exc}") from exc
 
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
-                    self._resolved_model = item["id"]
-                    return self._resolved_model
-        raise LlmClientError("No models are currently loaded on the local LLM server.")
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+                        self._resolved_model = item["id"]
+                        return self._resolved_model
+            raise LlmClientError("No models are currently loaded on the local LLM server.")
 
     def complete_text(
         self,

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import yaml
 from pydantic import ValidationError
@@ -28,6 +29,22 @@ _SPEAKER_CANONICAL: dict[str, str] = {
 }
 _CONVERSATIONAL_SPEAKERS: frozenset[str] = frozenset({"Human", "User", "Assistant", "Model"})
 _VALID_TIERS: frozenset[str] = frozenset({"A", "B", "C"})
+_LIST_STARTERS: frozenset[str] = frozenset("-*+0123456789")
+_VALID_SUBJECT_KINDS: frozenset[str] = frozenset(
+    {"profile", "preferences", "project", "topic", "entity", "general"}
+)
+_VALID_CLAIM_KINDS: frozenset[str] = frozenset(
+    {
+        "preference",
+        "profile",
+        "rule",
+        "project_fact",
+        "decision",
+        "entity_fact",
+        "topic_note",
+        "workflow",
+    }
+)
 
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -256,6 +273,8 @@ def _extract_first_h1(body: str) -> str | None:
 
 
 def _parse_fence_open(line: str) -> tuple[str, int] | None:
+    if len(line) < 3 or ("`" not in line[:6] and "~" not in line[:6]):
+        return None
     match = _FENCE_OPEN_RE.match(line)
     if match is None:
         return None
@@ -266,6 +285,8 @@ def _parse_fence_open(line: str) -> tuple[str, int] | None:
 
 
 def _is_fence_close(line: str, open_char: str, open_len: int) -> bool:
+    if len(line) < open_len or open_char not in line[:6]:
+        return False
     match = _FENCE_CLOSE_RE.match(line)
     if match is None:
         return False
@@ -321,7 +342,7 @@ def _compute_structure_metrics(text: str) -> tuple[bool, int, bool]:
     return (has_table, list_item_count, has_subheading)
 
 
-def _build_query_unit(
+def _build_query_unit_from_lines(
     *,
     unit_id: str,
     doc_id: str,
@@ -329,40 +350,65 @@ def _build_query_unit(
     unit_index: int,
     speaker: str | None,
     heading: str,
-    raw_body: str,
+    lines: list[str],
+    raw_char_count: int,
     strip_tool_blocks: bool,
     strip_code_blocks: bool,
 ) -> QueryUnit:
-    normalized_raw = _crlf_to_lf(raw_body).strip()
-    raw_char_count = len(normalized_raw)
-
-    lines = normalized_raw.splitlines()
     code_char_count = 0
     kept_lines: list[str] = []
+    has_table = False
+    list_item_count = 0
+    has_subheading = False
+    prev_line = ""
+    prev_outside = False
+
+    def _record_outside_line(ln: str) -> None:
+        nonlocal has_table, list_item_count, has_subheading, prev_line, prev_outside
+        kept_lines.append(ln)
+        if ln:
+            if not has_subheading and ln.startswith("###") and _SUBHEADING_RE.match(ln):
+                has_subheading = True
+            ls = ln.lstrip()
+            if ls and ls[0] in _LIST_STARTERS and _LIST_ITEM_RE.match(ln):
+                list_item_count += 1
+            if (
+                not has_table
+                and prev_outside
+                and "-" in ln
+                and _TABLE_SEP_RE.match(ln)
+                and "|" in prev_line
+                and prev_line.strip()
+                and not _TABLE_SEP_RE.match(prev_line)
+            ):
+                has_table = True
+        prev_line = ln
+        prev_outside = True
 
     idx = 0
     n_lines = len(lines)
     while idx < n_lines:
         line = lines[idx]
-        # Fence openers need a backtick/tilde; tool/truncation markers all need a literal `[`.
-        opened = _parse_fence_open(line) if ("`" in line or "~" in line) else None
+        opened = _parse_fence_open(line)
         if opened is not None:
             fence_char, fence_len = opened
-            block_lines = [line]
+            start_idx = idx
             idx += 1
             while idx < n_lines:
                 cur = lines[idx]
-                block_lines.append(cur)
                 idx += 1
                 if _is_fence_close(cur, fence_char, fence_len):
                     break
-            code_char_count += len("\n".join(block_lines))
+            block_len = idx - start_idx
+            code_char_count += sum(len(lines[k]) for k in range(start_idx, idx)) + block_len - 1
             if not strip_code_blocks:
-                kept_lines.extend(block_lines)
+                kept_lines.extend(lines[start_idx:idx])
+                prev_line = ""
+                prev_outside = False
             continue
 
         if "[" not in line:
-            kept_lines.append(line)
+            _record_outside_line(line)
             idx += 1
             continue
 
@@ -373,17 +419,17 @@ def _build_query_unit(
         ):
             code_char_count += len(line)
             if not strip_tool_blocks:
-                kept_lines.append(line)
+                _record_outside_line(line)
             idx += 1
             continue
 
         if _TRUNCATED_OPEN_RE.match(line):
-            block_lines = [line]
+            start_idx = idx
             scan_idx = idx + 1
             found_close = False
             while (
                 scan_idx < n_lines
-                and len(block_lines) < _TRUNCATED_MAX_LOOKAHEAD_LINES
+                and (scan_idx - start_idx) < _TRUNCATED_MAX_LOOKAHEAD_LINES
             ):
                 cur = lines[scan_idx]
                 if (
@@ -392,31 +438,29 @@ def _build_query_unit(
                     or _parse_fence_open(cur) is not None
                 ):
                     break
-                block_lines.append(cur)
                 scan_idx += 1
                 if "]" in cur:
                     found_close = True
                     break
 
-            if found_close:
-                idx = scan_idx
-            else:
-                block_lines = [line]
-                idx += 1
-
-            code_char_count += len("\n".join(block_lines))
+            end_idx = scan_idx if found_close else start_idx + 1
+            idx = end_idx
+            block_len = end_idx - start_idx
+            code_char_count += (
+                sum(len(lines[k]) for k in range(start_idx, end_idx)) + block_len - 1
+            )
             if not strip_tool_blocks:
-                kept_lines.extend(block_lines)
+                for k in range(start_idx, end_idx):
+                    _record_outside_line(lines[k])
             continue
 
-        kept_lines.append(line)
+        _record_outside_line(line)
         idx += 1
 
     joined = "\n".join(kept_lines)
     if "\n\n\n" in joined:
         joined = _MULTI_BLANK_RE.sub("\n\n", joined)
     processed_text = joined.strip()
-    has_table, list_item_count, has_subheading = _compute_structure_metrics(processed_text)
 
     return QueryUnit(
         unit_id=unit_id,
@@ -431,6 +475,33 @@ def _build_query_unit(
         has_table=has_table,
         list_item_count=list_item_count,
         has_subheading=has_subheading,
+    )
+
+
+def _build_query_unit(
+    *,
+    unit_id: str,
+    doc_id: str,
+    layer: UnitLayer,
+    unit_index: int,
+    speaker: str | None,
+    heading: str,
+    raw_body: str,
+    strip_tool_blocks: bool,
+    strip_code_blocks: bool,
+) -> QueryUnit:
+    normalized_raw = _crlf_to_lf(raw_body).strip()
+    return _build_query_unit_from_lines(
+        unit_id=unit_id,
+        doc_id=doc_id,
+        layer=layer,
+        unit_index=unit_index,
+        speaker=speaker,
+        heading=heading,
+        lines=normalized_raw.splitlines() if normalized_raw else [],
+        raw_char_count=len(normalized_raw),
+        strip_tool_blocks=strip_tool_blocks,
+        strip_code_blocks=strip_code_blocks,
     )
 
 
@@ -652,54 +723,71 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
         )
         for md_path in md_files:
             relpath = md_path.relative_to(paths.root).as_posix()
-            size_bytes = md_path.stat().st_size
 
-            # Read only the head first: tier/date filters usually reject before the full read.
-            head_text, head_is_complete = _read_text_head(md_path)
-            head_parsed = None if head_is_complete else _parse_head_frontmatter(head_text)
-            body: str | None
-            if head_is_complete:
-                meta, body = _safe_parse_frontmatter(head_text)
-            elif head_parsed is not None:
-                meta, body = head_parsed[0], None
-            else:
-                raw_text = md_path.read_text(encoding="utf-8", errors="replace")
-                meta, body = _safe_parse_frontmatter(raw_text)
+            # Single-open read: read head first, check tier/date filters, then read remainder
+            # from the same file descriptor without a second open() or stat() syscall.
+            with md_path.open("rb") as fh:
+                head_bytes = fh.read(_ARCHIVE_HEAD_BYTES)
+                head_is_complete = len(head_bytes) < _ARCHIVE_HEAD_BYTES
+                head_text = head_bytes.decode("utf-8", errors="replace")
+                if "\r" in head_text:
+                    head_text = head_text.replace("\r\n", "\n").replace("\r", "\n")
 
-            signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
-            if signal_tier not in allowed_tiers:
-                continue
-
-            created_at = _coerce_ts_str(meta.get("created_at"))
-            updated_at = _coerce_ts_str(meta.get("updated_at"))
-            if not _passes_date_bounds(
-                since_ts=updated_at,
-                until_ts=created_at,
-                since=since,
-                until=until,
-            ):
-                continue
-
-            if body is None and head_parsed is not None:
-                raw_text = md_path.read_text(encoding="utf-8", errors="replace")
-                body_offset = head_parsed[1]
-                if raw_text.startswith(head_text[:body_offset]):
-                    body = raw_text[body_offset:].lstrip("\n")
+                head_parsed = None if head_is_complete else _parse_head_frontmatter(head_text)
+                body: str | None
+                size_bytes = len(head_bytes)
+                if head_is_complete:
+                    meta, body = _safe_parse_frontmatter(head_text)
+                elif head_parsed is not None:
+                    meta, body = head_parsed[0], None
                 else:
-                    # File changed between reads: re-run the full parse and filters.
+                    rest_bytes = fh.read()
+                    size_bytes += len(rest_bytes)
+                    raw_text = (head_bytes + rest_bytes).decode("utf-8", errors="replace")
+                    if "\r" in raw_text:
+                        raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
                     meta, body = _safe_parse_frontmatter(raw_text)
-                    signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
-                    created_at = _coerce_ts_str(meta.get("created_at"))
-                    updated_at = _coerce_ts_str(meta.get("updated_at"))
-                    if signal_tier not in allowed_tiers or not _passes_date_bounds(
-                        since_ts=updated_at,
-                        until_ts=created_at,
-                        since=since,
-                        until=until,
-                    ):
-                        continue
-            if body is None:
-                continue
+
+                signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
+                if signal_tier not in allowed_tiers:
+                    continue
+
+                created_at = _coerce_ts_str(meta.get("created_at"))
+                updated_at = _coerce_ts_str(meta.get("updated_at"))
+                if not _passes_date_bounds(
+                    since_ts=updated_at,
+                    until_ts=created_at,
+                    since=since,
+                    until=until,
+                ):
+                    continue
+
+                if body is None and head_parsed is not None:
+                    rest_bytes = fh.read()
+                    size_bytes += len(rest_bytes)
+                    if not rest_bytes:
+                        body = head_text[head_parsed[1] :].lstrip("\n")
+                    else:
+                        raw_text = (head_bytes + rest_bytes).decode("utf-8", errors="replace")
+                        if "\r" in raw_text:
+                            raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+                        body_offset = head_parsed[1]
+                        if raw_text.startswith(head_text[:body_offset]):
+                            body = raw_text[body_offset:].lstrip("\n")
+                        else:
+                            meta, body = _safe_parse_frontmatter(raw_text)
+                            signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
+                            created_at = _coerce_ts_str(meta.get("created_at"))
+                            updated_at = _coerce_ts_str(meta.get("updated_at"))
+                            if signal_tier not in allowed_tiers or not _passes_date_bounds(
+                                since_ts=updated_at,
+                                until_ts=created_at,
+                                since=since,
+                                until=until,
+                            ):
+                                continue
+                if body is None:
+                    continue
 
             doc_id, title = _resolve_doc_identity(
                 meta,
@@ -900,6 +988,81 @@ def _build_claim_unit(claim: Claim, spec: QuerySpec) -> QueryUnit:
     )
 
 
+def _fast_parse_claim(line: str) -> Claim | None:
+    """Parse a `claims.jsonl` line via `json.loads`, falling back to `Claim.model_validate`."""
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+
+    cid = obj.get("id")
+    doc_id = obj.get("doc_id")
+    chunk_idx = obj.get("chunk_idx")
+    source_archive = obj.get("source_archive")
+    subject = obj.get("subject")
+    subject_kind = obj.get("subject_kind")
+    kind = obj.get("kind")
+    statement = obj.get("statement")
+    entities = obj.get("entities", [])
+    confidence = obj.get("confidence")
+    valid_from = obj.get("valid_from", None)
+    replaces_previous = obj.get("replaces_previous", False)
+    evidence_quote = obj.get("evidence_quote", "")
+    extracted_at = obj.get("extracted_at")
+    model_id = obj.get("model_id")
+    prompt_version = obj.get("prompt_version")
+
+    if (
+        isinstance(cid, str)
+        and isinstance(doc_id, str)
+        and isinstance(chunk_idx, int)
+        and not isinstance(chunk_idx, bool)
+        and chunk_idx >= 0
+        and isinstance(source_archive, str)
+        and isinstance(subject, str)
+        and isinstance(subject_kind, str)
+        and subject_kind in _VALID_SUBJECT_KINDS
+        and isinstance(kind, str)
+        and kind in _VALID_CLAIM_KINDS
+        and isinstance(statement, str)
+        and isinstance(entities, list)
+        and all(isinstance(e, str) for e in entities)
+        and isinstance(confidence, (int, float))
+        and not isinstance(confidence, bool)
+        and 0.0 <= float(confidence) <= 1.0
+        and (valid_from is None or isinstance(valid_from, str))
+        and isinstance(replaces_previous, bool)
+        and isinstance(evidence_quote, str)
+        and isinstance(extracted_at, str)
+        and isinstance(model_id, str)
+        and isinstance(prompt_version, str)
+    ):
+        return Claim.model_construct(
+            id=cid,
+            doc_id=doc_id,
+            chunk_idx=chunk_idx,
+            source_archive=source_archive,
+            subject=subject,
+            subject_kind=cast(Any, subject_kind),
+            kind=cast(Any, kind),
+            statement=statement,
+            entities=entities,
+            confidence=float(confidence),
+            valid_from=valid_from,
+            replaces_previous=replaces_previous,
+            evidence_quote=evidence_quote,
+            extracted_at=extracted_at,
+            model_id=model_id,
+            prompt_version=prompt_version,
+        )
+    try:
+        return Claim.model_validate(obj)
+    except (ValidationError, ValueError):
+        return None
+
+
 def _scan_claims_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[ScannedClaim], int]:
     if not spec.scope.include_claims or not paths.claims_path.is_file():
         return ([], 0)
@@ -918,9 +1081,8 @@ def _scan_claims_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanned
             line = raw_line.strip()
             if not line:
                 continue
-            try:
-                claim = Claim.model_validate_json(line)
-            except (ValidationError, ValueError):
+            claim = _fast_parse_claim(line)
+            if claim is None:
                 malformed_skipped += 1
                 continue
 

@@ -523,7 +523,7 @@ class StateDB:
 
     def has_run(self, run_id: str) -> bool:
         row = self._conn.execute(
-            "SELECT 1 FROM triage_runs WHERE run_id = ?", (run_id,)
+            "SELECT 1 FROM synthesis_runs WHERE run_id = ?", (run_id,)
         ).fetchone()
         return row is not None
 
@@ -594,6 +594,7 @@ class StateDB:
         status: str,
         claims_count: int = 0,
         error_message: str | None = None,
+        commit: bool = True,
     ) -> None:
         self._conn.execute(
             """
@@ -618,7 +619,8 @@ class StateDB:
                 _utc_now_iso(),
             ),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def start_synthesis_run(self, *, model_id: str, prompt_version: str) -> str:
         run_id = f"syn_{uuid.uuid4().hex[:12]}"

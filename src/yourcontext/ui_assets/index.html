@@ -906,6 +906,224 @@
     margin-top: 12px;
   }
 
+  /* Memory Workspace */
+  .mw-card {
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+  }
+  .mw-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .mw-card-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .mw-latency-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--teal-soft);
+    color: var(--teal);
+    border: 1px solid var(--teal-border);
+    font-variant-numeric: tabular-nums;
+  }
+  .mw-tier-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin: 8px 0 12px;
+    font-size: 13px;
+    color: var(--ink-soft);
+  }
+  .mw-tier-row label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+  }
+  .mw-hit-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .mw-hit {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    background: var(--surface);
+  }
+  .mw-hit-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .mw-hit-title {
+    font-weight: 600;
+    font-size: 14px;
+    color: var(--ink);
+  }
+  .mw-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .mw-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: #ffffff;
+    border: 1px solid var(--border-strong);
+    color: var(--ink-soft);
+  }
+  .mw-badge-tier {
+    background: var(--primary-soft);
+    border-color: var(--primary-border);
+    color: var(--primary-hover);
+  }
+  .mw-hit-snippet {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-soft);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .mw-bucket-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px;
+    margin-top: 12px;
+  }
+  .mw-bucket-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    background: var(--surface);
+  }
+  .mw-bucket-card h3 {
+    margin: 0 0 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .mw-domain-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .mw-domain-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+  }
+  .mw-momentum {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .mw-momentum-rising {
+    background: var(--teal-soft);
+    color: var(--teal);
+    border: 1px solid var(--teal-border);
+  }
+  .mw-momentum-steady {
+    background: var(--primary-soft);
+    color: var(--primary-hover);
+    border: 1px solid var(--primary-border);
+  }
+  .mw-momentum-dormant {
+    background: #f1f5f9;
+    color: var(--muted);
+    border: 1px solid var(--border);
+  }
+  .mw-snapshot {
+    margin: 10px 0;
+    padding-left: 18px;
+    font-size: 13.5px;
+    color: var(--ink-soft);
+  }
+  .mw-code-block {
+    margin: 10px 0 0;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    background: #0f172a;
+    color: #e2e8f0;
+    font-size: 12.5px;
+    overflow-x: auto;
+    line-height: 1.5;
+  }
+  .mw-stat-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .mw-alias-select {
+    font: inherit;
+    font-size: 14px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border-strong);
+    background: #ffffff;
+    color: var(--ink);
+  }
+  .mw-alias-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    margin-top: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+  .mw-alias-table th, .mw-alias-table td {
+    text-align: left;
+    padding: 8px 11px;
+    border-bottom: 1px solid #f1f5f9;
+  }
+  .mw-alias-table th {
+    background: var(--surface);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .mw-alias-table tr:last-child td { border-bottom: none; }
+
   /* Anchored bottom navigation footer */
   .step-footer {
     position: fixed;
@@ -991,6 +1209,11 @@
         <span class="step-dot" id="stepDot5">5</span>
         <span>Review &amp; Resolve</span>
         <span class="nav-badge" id="reviewBadge" title="Items waiting for your decision" hidden>0</span>
+      </button>
+      <span class="step-connector" aria-hidden="true"></span>
+      <button type="button" class="step-pill" role="tab" id="stepTab6" data-step="6" aria-selected="false" aria-controls="stepView6">
+        <span class="step-dot" id="stepDot6">6</span>
+        <span>Memory Workspace</span>
       </button>
     </div>
   </nav>
@@ -1279,6 +1502,133 @@
           </div>
         </div>
       </section>
+
+      <!-- STEP 6: MEMORY WORKSPACE -->
+      <section id="stepView6" role="tabpanel" aria-labelledby="stepTab6" hidden>
+        <h1 class="step-title">Memory Workspace</h1>
+        <p class="step-subtitle">
+          Search your local vault in milliseconds, inspect your personal expertise &amp; interests
+          profile, and connect cloud AI tools through the zero-leak MCP firewall.
+        </p>
+
+        <div class="panel">
+          <label class="field-label" for="mwVaultPath">Vault folder</label>
+          <div class="field-row" style="margin-top: 6px;">
+            <input type="text" id="mwVaultPath" autocomplete="off" spellcheck="false"
+                   placeholder="e.g. ~/yourcontext-vault">
+            <button type="button" class="btn" id="mwLoadBtn">Load Workspace</button>
+          </div>
+          <div class="field-status" id="mwVaultStatus" aria-live="polite"></div>
+        </div>
+
+        <!-- Instant Search -->
+        <div class="mw-card" id="mwSearchCard">
+          <div class="mw-card-head">
+            <h2>Instant Search</h2>
+            <div style="display: inline-flex; align-items: center; gap: 8px;">
+              <span class="mw-latency-badge" id="mwLatencyBadge" hidden>0.0 ms</span>
+              <button type="button" class="btn btn-sm" id="mwCopyBriefBtn" disabled>Copy Share-Safe Brief</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <input type="text" id="mwQueryInput" autocomplete="off"
+                   placeholder="Search decisions, architecture notes, topics&hellip;">
+            <button type="button" class="btn btn-primary" id="mwSearchBtn">Search</button>
+          </div>
+          <div class="mw-tier-row">
+            <span>Tiers:</span>
+            <label><input type="checkbox" class="mw-tier-box" value="A" checked> Tier A</label>
+            <label><input type="checkbox" class="mw-tier-box" value="B" checked> Tier B</label>
+            <label><input type="checkbox" class="mw-tier-box" value="C"> Tier C</label>
+            <label style="margin-left: 8px;"><input type="checkbox" id="mwHybridBox"> Hybrid Semantic</label>
+          </div>
+          <div class="callout callout-error" id="mwSearchError" role="alert" hidden></div>
+          <div class="mw-hit-list" id="mwSearchResults">
+            <p class="muted" style="margin: 0;">Enter a query above to search your local FTS5 index.</p>
+          </div>
+        </div>
+
+        <!-- Portable AI Brief -->
+        <div class="mw-card" id="mwBriefCard">
+          <div class="mw-card-head">
+            <h2>Portable AI Brief</h2>
+            <div style="display: inline-flex; align-items: center; gap: 8px;">
+              <button type="button" class="btn btn-sm" id="mwCopyPortableBriefBtn" disabled>Copy Share-Safe Brief</button>
+            </div>
+          </div>
+          <p class="muted" style="margin: 0 0 10px;">
+            Compile a scrubbed, share-safe Markdown brief for any topic from curated context and vault hits.
+          </p>
+          <div class="field-row">
+            <input type="text" id="mwBriefTopicInput" autocomplete="off"
+                   placeholder="Topic (e.g. Rust async architecture, release checklist)&hellip;">
+            <button type="button" class="btn btn-primary" id="mwGenerateBriefBtn">Generate Brief</button>
+          </div>
+          <div class="callout callout-error" id="mwBriefError" role="alert" hidden></div>
+          <div class="mw-stat-row" id="mwBriefStats"></div>
+          <pre class="mw-code-block" id="mwBriefOutput" hidden></pre>
+        </div>
+
+        <!-- Privacy Alias Manager -->
+        <div class="mw-card" id="mwAliasCard">
+          <div class="mw-card-head">
+            <h2>Privacy Alias Manager</h2>
+            <div style="display: inline-flex; align-items: center; gap: 8px;">
+              <button type="button" class="btn btn-sm" id="mwAliasRefreshBtn">Refresh</button>
+            </div>
+          </div>
+          <p class="muted" style="margin: 0 0 10px;">
+            Map sensitive names, companies, and projects to stable pseudonyms before anything leaves your vault.
+          </p>
+          <div class="field-row">
+            <input type="text" id="mwAliasTermInput" autocomplete="off"
+                   placeholder="Sensitive term (e.g. Acme Corp, Jane Doe)&hellip;">
+            <select id="mwAliasCategorySelect" class="mw-alias-select" aria-label="Alias category">
+              <option value="ORG">ORG</option>
+              <option value="PERSON">PERSON</option>
+              <option value="PROJECT">PROJECT</option>
+              <option value="ENTITY" selected>ENTITY</option>
+            </select>
+            <button type="button" class="btn btn-primary" id="mwAliasAddBtn">Add Alias</button>
+          </div>
+          <div class="callout callout-error" id="mwAliasError" role="alert" hidden></div>
+          <div id="mwAliasTableWrap">
+            <p class="muted" style="margin: 10px 0 0;">Load your vault to view or add local privacy aliases.</p>
+          </div>
+        </div>
+
+        <!-- Expertise & Interests Profile -->
+        <div class="mw-card" id="mwProfileCard">
+          <div class="mw-card-head">
+            <h2>Expertise &amp; Interests Profile</h2>
+            <div style="display: inline-flex; align-items: center; gap: 8px;">
+              <button type="button" class="btn btn-primary btn-sm" id="mwAnalyzeBtn">Analyze Vault</button>
+              <button type="button" class="btn btn-sm" id="mwCopyProfileBtn" disabled>Copy Share-Safe Profile</button>
+            </div>
+          </div>
+          <div class="callout callout-error" id="mwProfileError" role="alert" hidden></div>
+          <div id="mwProfileBody">
+            <p class="muted" style="margin: 0;">Click <strong>Analyze Vault</strong> to build a deterministic, share-safe expertise profile.</p>
+          </div>
+        </div>
+
+        <!-- Zero-Leak MCP Firewall -->
+        <div class="mw-card" id="mwMcpCard">
+          <div class="mw-card-head">
+            <h2>Zero-Leak MCP Firewall</h2>
+            <div style="display: inline-flex; align-items: center; gap: 8px;">
+              <button type="button" class="btn btn-sm" id="mwMcpRefreshBtn">Refresh</button>
+              <button type="button" class="btn btn-sm" id="mwCopyConfigBtn" disabled>Copy Config</button>
+            </div>
+          </div>
+          <p class="muted" style="margin: 0;">
+            Paste into Claude Desktop, Cursor, or any MCP client to expose scrubbed context with strict byte budgets and audit logs.
+          </p>
+          <div class="callout callout-error" id="mwMcpError" role="alert" hidden></div>
+          <div class="mw-stat-row" id="mwMcpStats"></div>
+          <pre class="mw-code-block" id="mwMcpConfig" hidden></pre>
+        </div>
+      </section>
     </div>
   </main>
 
@@ -1300,7 +1650,7 @@
   var tokenMeta = document.querySelector('meta[name="yourcontext-token"]');
   var TOKEN = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
   var PREVIEW_FILES = ["CLAUDE.md", "AGENTS.md", "context-bundle.md"];
-  var TOTAL_STEPS = 5;
+  var TOTAL_STEPS = 6;
 
   var TAB_NAMES = {
     claude: "Claude",
@@ -1338,7 +1688,11 @@
     review: null,
     reviewVault: null,
     reviewBusy: false,
-    rvTouched: false
+    rvTouched: false,
+    mwBrief: "",
+    mwPortableBrief: "",
+    mwProfileMd: "",
+    mwConfigText: ""
   };
 
   function $(id) { return document.getElementById(id); }
@@ -1478,6 +1832,15 @@
         $("rvVaultPath").value = state.lastVault || $("vaultPath").value.trim();
       }
       loadReview(false);
+    }
+    if (n === 6) {
+      if (!$("mwVaultPath").value.trim()) {
+        $("mwVaultPath").value = state.lastVault || state.reviewVault || $("vaultPath").value.trim();
+      }
+      if ($("mwVaultPath").value.trim()) {
+        loadMcpConfig(true);
+        loadMwAliases(true);
+      }
     }
     window.scrollTo(0, 0);
   }
@@ -2622,6 +2985,299 @@
       });
   }
 
+  function copyTextToClipboard(text, btn, idleLabel) {
+    if (!text) { return; }
+    var finish = function (ok) {
+      btn.textContent = ok ? "Copied" : "Copy failed";
+      setTimeout(function () { btn.textContent = idleLabel; }, 1600);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { finish(true); },
+        function () { finish(fallbackCopy(text)); }
+      );
+    } else {
+      finish(fallbackCopy(text));
+    }
+  }
+
+  // ---------------------------------------------------------------- Step 6: Memory Workspace
+
+  function mwVault() {
+    var v = $("mwVaultPath").value.trim();
+    if (!v) {
+      v = state.lastVault || state.reviewVault || $("vaultPath").value.trim();
+      if (v) { $("mwVaultPath").value = v; }
+    }
+    return v;
+  }
+
+  function showMwError(id, msg) {
+    var box = $(id);
+    if (!msg) { box.hidden = true; box.textContent = ""; return; }
+    box.textContent = msg;
+    box.hidden = false;
+  }
+
+  function onMwSearch() {
+    var vault = mwVault();
+    var query = $("mwQueryInput").value.trim();
+    showMwError("mwSearchError", "");
+    if (!vault) { showMwError("mwSearchError", "Enter a vault folder above first."); return; }
+    if (!query) { showMwError("mwSearchError", "Enter a search query."); return; }
+
+    var tiers = [];
+    Array.prototype.forEach.call(document.querySelectorAll(".mw-tier-box"), function (box) {
+      if (box.checked) { tiers.push(box.value); }
+    });
+    if (!tiers.length) { tiers = ["A", "B"]; }
+
+    var hybrid = !!$("mwHybridBox").checked;
+    var btn = $("mwSearchBtn");
+    btn.disabled = true;
+    btn.textContent = "Searching\u2026";
+    api("/api/query", {
+      method: "POST",
+      body: { vault_dir: vault, query: query, limit: 12, tiers: tiers, hybrid: hybrid }
+    }).then(function (data) {
+      var badge = $("mwLatencyBadge");
+      badge.textContent = Number(data.elapsed_ms || 0).toFixed(1) + " ms";
+      badge.hidden = false;
+
+      state.mwBrief = data.share_safe_brief || "";
+      $("mwCopyBriefBtn").disabled = !state.mwBrief;
+
+      var list = $("mwSearchResults");
+      clear(list);
+      var hits = data.hits || [];
+      if (!hits.length) {
+        list.appendChild(el("p", "muted", "No matching results found for that query."));
+        return;
+      }
+      hits.forEach(function (hit) {
+        var card = el("article", "mw-hit");
+        var head = el("div", "mw-hit-head");
+        head.appendChild(el("span", "mw-hit-title", hit.title || hit.handle || "Match"));
+        var badges = el("span", "mw-badges");
+        badges.appendChild(el("span", "mw-badge", hit.layer || "archive"));
+        badges.appendChild(el("span", "mw-badge mw-badge-tier", "Tier " + (hit.tier || "?")));
+        badges.appendChild(el("span", "mw-badge", hit.month || "unknown"));
+        head.appendChild(badges);
+        card.appendChild(head);
+        card.appendChild(el("p", "mw-hit-snippet", hit.snippet || ""));
+        list.appendChild(card);
+      });
+    }).catch(function (err) {
+      showMwError("mwSearchError", err.message);
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = "Search";
+    });
+  }
+
+  function renderProfileBucket(title, items) {
+    var card = el("div", "mw-bucket-card");
+    card.appendChild(el("h3", null, title));
+    if (!items || !items.length) {
+      card.appendChild(el("p", "muted", "No domains in this bucket yet."));
+      return card;
+    }
+    var ul = el("ul", "mw-domain-list");
+    items.forEach(function (sig) {
+      var li = el("li", "mw-domain-item");
+      var left = el("div");
+      left.appendChild(el("strong", null, sig.name));
+      left.appendChild(document.createTextNode(
+        " (" + fmtNum(sig.evidence_docs) + " docs, " + (sig.active_span || "unknown") + ")"
+      ));
+      li.appendChild(left);
+      var mom = sig.momentum || "steady";
+      var momCls = "mw-momentum mw-momentum-" +
+        (mom === "rising" ? "rising" : (mom === "dormant" ? "dormant" : "steady"));
+      li.appendChild(el("span", momCls, mom));
+      ul.appendChild(li);
+    });
+    card.appendChild(ul);
+    return card;
+  }
+
+  function onMwAnalyze() {
+    var vault = mwVault();
+    showMwError("mwProfileError", "");
+    if (!vault) { showMwError("mwProfileError", "Enter a vault folder above first."); return; }
+
+    var btn = $("mwAnalyzeBtn");
+    btn.disabled = true;
+    btn.textContent = "Analyzing\u2026";
+    api("/api/profile", {
+      method: "POST",
+      body: { vault_dir: vault, use_local_llm: false }
+    }).then(function (data) {
+      state.mwProfileMd = data.share_safe_markdown || "";
+      $("mwCopyProfileBtn").disabled = !state.mwProfileMd;
+
+      var body = $("mwProfileBody");
+      clear(body);
+      var bullets = data.snapshot_bullets || [];
+      if (bullets.length) {
+        var snap = el("ul", "mw-snapshot");
+        bullets.forEach(function (b) { snap.appendChild(el("li", null, b)); });
+        body.appendChild(snap);
+      }
+      var grid = el("div", "mw-bucket-grid");
+      grid.appendChild(renderProfileBucket("Core Expertise", data.core_expertise));
+      grid.appendChild(renderProfileBucket("Working Competence", data.working_competence));
+      grid.appendChild(renderProfileBucket("Active Interests", data.active_interests));
+      grid.appendChild(renderProfileBucket("Emerging Spikes", data.emerging_spikes));
+      body.appendChild(grid);
+    }).catch(function (err) {
+      showMwError("mwProfileError", err.message);
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = "Analyze Vault";
+    });
+  }
+
+  function loadMcpConfig(silent) {
+    var vault = mwVault();
+    showMwError("mwMcpError", "");
+    if (!vault) {
+      if (!silent) { showMwError("mwMcpError", "Enter a vault folder above first."); }
+      return;
+    }
+    api("/api/mcp-config?vault_dir=" + encodeURIComponent(vault))
+      .then(function (data) {
+        var jsonText = JSON.stringify(data.config || {}, null, 2);
+        state.mwConfigText = jsonText;
+        $("mwCopyConfigBtn").disabled = !jsonText;
+        var pre = $("mwMcpConfig");
+        pre.textContent = jsonText;
+        pre.hidden = false;
+
+        var stats = $("mwMcpStats");
+        clear(stats);
+        stats.appendChild(el("span", "mw-badge", "Aliases: " + fmtNum(data.alias_count)));
+        stats.appendChild(el("span", "mw-badge", "Audit calls: " + fmtNum(data.audit_calls)));
+        stats.appendChild(el("span", "mw-badge", "Bytes out: " + fmtBytes(data.audit_bytes_out)));
+      })
+      .catch(function (err) {
+        if (!silent) { showMwError("mwMcpError", err.message); }
+      });
+  }
+
+  function onMwGenerateBrief() {
+    var vault = mwVault();
+    var topic = $("mwBriefTopicInput").value.trim();
+    showMwError("mwBriefError", "");
+    if (!vault) { showMwError("mwBriefError", "Enter a vault folder above first."); return; }
+    if (!topic) { showMwError("mwBriefError", "Enter a topic for the brief."); return; }
+
+    var hybrid = !!$("mwHybridBox").checked;
+    var btn = $("mwGenerateBriefBtn");
+    btn.disabled = true;
+    btn.textContent = "Generating\u2026";
+    api("/api/brief", {
+      method: "POST",
+      body: { vault_dir: vault, topic: topic, max_bytes: 12000, hybrid: hybrid }
+    }).then(function (data) {
+      state.mwPortableBrief = data.brief_markdown || "";
+      $("mwCopyPortableBriefBtn").disabled = !state.mwPortableBrief;
+
+      var pre = $("mwBriefOutput");
+      pre.textContent = state.mwPortableBrief;
+      pre.hidden = !state.mwPortableBrief;
+
+      var stats = $("mwBriefStats");
+      clear(stats);
+      stats.appendChild(el("span", "mw-badge", "Hits: " + fmtNum(data.hits_count)));
+      stats.appendChild(el("span", "mw-badge", "Size: " + fmtBytes(data.bytes_out)));
+      stats.appendChild(el("span", "mw-badge", "Aliases applied: " + fmtNum(data.alias_hits)));
+    }).catch(function (err) {
+      showMwError("mwBriefError", err.message);
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = "Generate Brief";
+    });
+  }
+
+  function renderMwAliases(aliasesObj) {
+    var wrap = $("mwAliasTableWrap");
+    clear(wrap);
+    var entries = Object.keys(aliasesObj || {}).map(function (term) {
+      return { term: term, pseudonym: aliasesObj[term] };
+    });
+    entries.sort(function (a, b) {
+      return String(a.pseudonym).localeCompare(String(b.pseudonym));
+    });
+    if (!entries.length) {
+      var p = el("p", "muted", "No privacy aliases configured yet. Add one above.");
+      p.style.margin = "10px 0 0";
+      wrap.appendChild(p);
+      return;
+    }
+    var table = el("table", "mw-alias-table");
+    var thead = el("thead");
+    var hrow = el("tr");
+    hrow.appendChild(el("th", null, "Pseudonym"));
+    hrow.appendChild(el("th", null, "Original Term"));
+    thead.appendChild(hrow);
+    table.appendChild(thead);
+
+    var tbody = el("tbody");
+    entries.forEach(function (item) {
+      var tr = el("tr");
+      var tdPseudo = el("td");
+      tdPseudo.appendChild(el("code", null, item.pseudonym));
+      tr.appendChild(tdPseudo);
+      tr.appendChild(el("td", null, item.term));
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+  }
+
+  function loadMwAliases(silent) {
+    var vault = mwVault();
+    showMwError("mwAliasError", "");
+    if (!vault) {
+      if (!silent) { showMwError("mwAliasError", "Enter a vault folder above first."); }
+      return;
+    }
+    api("/api/aliases?vault_dir=" + encodeURIComponent(vault))
+      .then(function (data) {
+        renderMwAliases(data.aliases || {});
+      })
+      .catch(function (err) {
+        if (!silent) { showMwError("mwAliasError", err.message); }
+      });
+  }
+
+  function onMwAddAlias() {
+    var vault = mwVault();
+    var term = $("mwAliasTermInput").value.trim();
+    var category = $("mwAliasCategorySelect").value || "ENTITY";
+    showMwError("mwAliasError", "");
+    if (!vault) { showMwError("mwAliasError", "Enter a vault folder above first."); return; }
+    if (!term) { showMwError("mwAliasError", "Enter a sensitive term to alias."); return; }
+
+    var btn = $("mwAliasAddBtn");
+    btn.disabled = true;
+    btn.textContent = "Adding\u2026";
+    api("/api/aliases", {
+      method: "POST",
+      body: { vault_dir: vault, term: term, category: category }
+    }).then(function (data) {
+      $("mwAliasTermInput").value = "";
+      renderMwAliases(data.aliases || {});
+      loadMcpConfig(true);
+    }).catch(function (err) {
+      showMwError("mwAliasError", err.message);
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = "Add Alias";
+    });
+  }
+
   function resumeJob() {
     return api("/api/job").then(function (job) {
       if (job.status === "running") {
@@ -2685,6 +3341,42 @@
     });
     $("rvApplyBtn").addEventListener("click", onApply);
     $("rvCopyBtn").addEventListener("click", function () { reviewPreview.copy(); });
+
+    $("mwLoadBtn").addEventListener("click", function () {
+      loadMcpConfig(false);
+      loadMwAliases(false);
+    });
+    $("mwSearchBtn").addEventListener("click", onMwSearch);
+    $("mwQueryInput").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); onMwSearch(); }
+    });
+    $("mwCopyBriefBtn").addEventListener("click", function () {
+      copyTextToClipboard(state.mwBrief, $("mwCopyBriefBtn"), "Copy Share-Safe Brief");
+    });
+    $("mwGenerateBriefBtn").addEventListener("click", onMwGenerateBrief);
+    $("mwBriefTopicInput").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); onMwGenerateBrief(); }
+    });
+    $("mwCopyPortableBriefBtn").addEventListener("click", function () {
+      copyTextToClipboard(
+        state.mwPortableBrief,
+        $("mwCopyPortableBriefBtn"),
+        "Copy Share-Safe Brief"
+      );
+    });
+    $("mwAliasAddBtn").addEventListener("click", onMwAddAlias);
+    $("mwAliasTermInput").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); onMwAddAlias(); }
+    });
+    $("mwAliasRefreshBtn").addEventListener("click", function () { loadMwAliases(false); });
+    $("mwAnalyzeBtn").addEventListener("click", onMwAnalyze);
+    $("mwCopyProfileBtn").addEventListener("click", function () {
+      copyTextToClipboard(state.mwProfileMd, $("mwCopyProfileBtn"), "Copy Share-Safe Profile");
+    });
+    $("mwMcpRefreshBtn").addEventListener("click", function () { loadMcpConfig(false); });
+    $("mwCopyConfigBtn").addEventListener("click", function () {
+      copyTextToClipboard(state.mwConfigText, $("mwCopyConfigBtn"), "Copy Config");
+    });
 
     goToStep(1);
     syncAiMode();

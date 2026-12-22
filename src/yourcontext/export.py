@@ -45,6 +45,7 @@ class _ContextEntry:
     summary: str
     targets: frozenset[str]
     body: str
+    body_bytes: int
 
 
 def _clean_export_body(body: str) -> str:
@@ -84,6 +85,7 @@ def _load_context_entries(context_dir: Path) -> list[_ContextEntry]:
                 summary=summary,
                 targets=targets,
                 body=cleaned_body,
+                body_bytes=len(cleaned_body.encode("utf-8")),
             )
         )
     return entries
@@ -171,17 +173,21 @@ def _compile_target(
     included: list[_ContextEntry] = []
     omitted: list[_ContextEntry] = []
 
+    # Incremental O(N) UTF-8 byte accounting: header and every entry.body are pre-stripped,
+    # so "\n\n---\n\n".join(sections).rstrip() + "\n" equals header_bytes + 1 + sum(sep + body).
+    current_bytes = len(header.rstrip().encode("utf-8")) + 1
+
     for idx, candidate in enumerate(matching):
         has_more = bool(omitted) or (idx + 1 < len(matching))
         margin = (reserved_overflow + separator_overhead) if has_more else 0
-        trial_body = _assemble_sections(header, [*included, candidate], "")
-        if len(trial_body.encode("utf-8")) + margin <= budget_bytes:
+        trial_bytes = current_bytes + separator_overhead + candidate.body_bytes
+        if trial_bytes + margin <= budget_bytes:
             included.append(candidate)
+            current_bytes = trial_bytes
         else:
             omitted.append(candidate)
 
-    base_text = _assemble_sections(header, included, "")
-    base_bytes = len(base_text.encode("utf-8"))
+    base_bytes = current_bytes
     overflow_text = ""
     if omitted:
         avail_for_overflow = budget_bytes - base_bytes - separator_overhead

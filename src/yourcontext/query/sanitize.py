@@ -6,6 +6,7 @@ import getpass
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 
 from yourcontext.query.spec import QueryPrivacy
@@ -273,8 +274,12 @@ def _current_os_username() -> str:
         return ""
 
 
-def _compile_username_pattern(extra_usernames: Sequence[str]) -> re.Pattern[str] | None:
-    candidates = [_current_os_username(), *extra_usernames]
+@lru_cache(maxsize=64)
+def _compile_username_pattern_cached(
+    os_user: str,
+    extra_usernames: tuple[str, ...],
+) -> re.Pattern[str] | None:
+    candidates = (os_user, *extra_usernames)
     deduped: list[str] = []
     seen_lower: set[str] = set()
     for raw in candidates:
@@ -298,7 +303,12 @@ def _compile_username_pattern(extra_usernames: Sequence[str]) -> re.Pattern[str]
     return re.compile("|".join(branches), re.IGNORECASE)
 
 
-def _compile_extra_terms_pattern(terms: Sequence[str]) -> re.Pattern[str] | None:
+def _compile_username_pattern(extra_usernames: Sequence[str]) -> re.Pattern[str] | None:
+    return _compile_username_pattern_cached(_current_os_username(), tuple(extra_usernames))
+
+
+@lru_cache(maxsize=64)
+def _compile_extra_terms_pattern_cached(terms: tuple[str, ...]) -> re.Pattern[str] | None:
     deduped: list[str] = []
     seen_lower: set[str] = set()
     for term in terms:
@@ -314,6 +324,10 @@ def _compile_extra_terms_pattern(terms: Sequence[str]) -> re.Pattern[str] | None
 
     deduped.sort(key=len, reverse=True)
     return re.compile("|".join(re.escape(t) for t in deduped), re.IGNORECASE)
+
+
+def _compile_extra_terms_pattern(terms: Sequence[str]) -> re.Pattern[str] | None:
+    return _compile_extra_terms_pattern_cached(tuple(terms))
 
 
 def sanitize_text(

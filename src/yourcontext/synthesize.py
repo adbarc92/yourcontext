@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import subprocess
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -234,6 +236,98 @@ def _load_resolutions(resolutions_path: Path) -> _Resolutions:
     )
 
 
+_VALID_SUBJECT_KINDS: frozenset[str] = frozenset(
+    {"profile", "preferences", "project", "topic", "entity", "general"}
+)
+_VALID_CLAIM_KINDS: frozenset[str] = frozenset(
+    {
+        "preference",
+        "profile",
+        "rule",
+        "project_fact",
+        "decision",
+        "entity_fact",
+        "topic_note",
+        "workflow",
+    }
+)
+
+
+def _fast_parse_claim(line: str) -> Claim | None:
+    """Parse a `claims.jsonl` line via `json.loads` with fallback to `Claim.model_validate`."""
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+
+    cid = obj.get("id")
+    doc_id = obj.get("doc_id")
+    chunk_idx = obj.get("chunk_idx")
+    source_archive = obj.get("source_archive")
+    subject = obj.get("subject")
+    subject_kind = obj.get("subject_kind")
+    kind = obj.get("kind")
+    statement = obj.get("statement")
+    entities = obj.get("entities", [])
+    confidence = obj.get("confidence")
+    valid_from = obj.get("valid_from", None)
+    replaces_previous = obj.get("replaces_previous", False)
+    evidence_quote = obj.get("evidence_quote", "")
+    extracted_at = obj.get("extracted_at")
+    model_id = obj.get("model_id")
+    prompt_version = obj.get("prompt_version")
+
+    if (
+        isinstance(cid, str)
+        and isinstance(doc_id, str)
+        and isinstance(chunk_idx, int)
+        and not isinstance(chunk_idx, bool)
+        and chunk_idx >= 0
+        and isinstance(source_archive, str)
+        and isinstance(subject, str)
+        and isinstance(subject_kind, str)
+        and subject_kind in _VALID_SUBJECT_KINDS
+        and isinstance(kind, str)
+        and kind in _VALID_CLAIM_KINDS
+        and isinstance(statement, str)
+        and isinstance(entities, list)
+        and all(isinstance(e, str) for e in entities)
+        and isinstance(confidence, (int, float))
+        and not isinstance(confidence, bool)
+        and 0.0 <= float(confidence) <= 1.0
+        and (valid_from is None or isinstance(valid_from, str))
+        and isinstance(replaces_previous, bool)
+        and isinstance(evidence_quote, str)
+        and isinstance(extracted_at, str)
+        and isinstance(model_id, str)
+        and isinstance(prompt_version, str)
+    ):
+        return Claim.model_construct(
+            id=cid,
+            doc_id=doc_id,
+            chunk_idx=chunk_idx,
+            source_archive=source_archive,
+            subject=subject,
+            subject_kind=cast(Any, subject_kind),
+            kind=cast(Any, kind),
+            statement=statement,
+            entities=entities,
+            confidence=float(confidence),
+            valid_from=valid_from,
+            replaces_previous=replaces_previous,
+            evidence_quote=evidence_quote,
+            extracted_at=extracted_at,
+            model_id=model_id,
+            prompt_version=prompt_version,
+        )
+    try:
+        return Claim.model_validate(obj)
+    except ValueError:
+        return None
+
+
 def _load_claims(claims_path: Path) -> list[Claim]:
     """Load and deduplicate claims by `claim.id` (last occurrence wins)."""
     if not claims_path.is_file():
@@ -245,11 +339,9 @@ def _load_claims(claims_path: Path) -> list[Claim]:
             stripped = line.strip()
             if not stripped:
                 continue
-            try:
-                c = Claim.model_validate_json(stripped)
+            c = _fast_parse_claim(stripped)
+            if c is not None:
                 deduped[c.id] = c
-            except ValueError:
-                continue
     return [deduped[cid] for cid in sorted(deduped.keys())]
 
 
@@ -398,9 +490,16 @@ def _conflict_id_for_claims(claims: list[Claim]) -> str:
     return f"C-{digest}"
 
 
+@lru_cache(maxsize=4096)
+def _compile_entity_pattern(clean: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<!\w){re.escape(clean)}(?!\w)", re.IGNORECASE)
+
+
 def _format_wikilink_statement(statement: str, entities: list[str]) -> str:
     """Link canonical entities as `[[Entity]]` without nesting or breaking symbols like `C++`."""
     result = statement.strip()
+    if not entities:
+        return result
     unlinked: list[str] = []
     seen: set[str] = set()
     # Link longer entity names first so "Project Alpha" links before "Alpha"
@@ -410,25 +509,39 @@ def _format_wikilink_statement(statement: str, entities: list[str]) -> str:
         reverse=True,
     )
     for clean in ordered_entities:
-        if clean.lower() in seen:
+        clean_lower = clean.lower()
+        if clean_lower in seen:
             continue
-        seen.add(clean.lower())
+        seen.add(clean_lower)
         if f"[[{clean}]]" in result:
             continue
 
-        pattern = re.compile(rf"(?<!\w){re.escape(clean)}(?!\w)", re.IGNORECASE)
+        pattern = _compile_entity_pattern(clean)
+        wikilink = f"[[{clean}]]"
+
+        def _replace_with_wikilink(_m: re.Match[str], link: str = wikilink) -> str:
+            return link
+
+        if "[[" not in result:
+            new_result, count = pattern.subn(_replace_with_wikilink, result, count=1)
+            if count:
+                result = new_result
+            else:
+                unlinked.append(wikilink)
+            continue
+
         replaced = False
         segments = _WIKILINK_SPLIT_RE.split(result)
         for idx, seg in enumerate(segments):
             if seg.startswith("[[") and seg.endswith("]]"):
                 continue
             if not replaced and pattern.search(seg):
-                segments[idx] = pattern.sub(lambda _m, c=clean: f"[[{c}]]", seg, count=1)
+                segments[idx] = pattern.sub(_replace_with_wikilink, seg, count=1)
                 replaced = True
         if replaced:
             result = "".join(segments)
         else:
-            unlinked.append(f"[[{clean}]]")
+            unlinked.append(wikilink)
 
     if unlinked:
         result = f"{result} ({', '.join(unlinked)})"
