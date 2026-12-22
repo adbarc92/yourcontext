@@ -29,8 +29,7 @@ FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = (
 
 def test_public_files_exist_and_pyproject_metadata_is_complete() -> None:
     license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
-    assert "MITNC-1.0" in license_text
-    assert "LicenseRef-MITNC-1.0" in license_text
+    assert "MIT License" in license_text
     assert "Permission is hereby granted" in license_text
 
     security_text = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
@@ -48,10 +47,9 @@ def test_public_files_exist_and_pyproject_metadata_is_complete() -> None:
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
-    assert project["license"] == {"text": "LicenseRef-MITNC-1.0"}
+    assert project["license"] == {"text": "MIT"}
     assert project.get("keywords")
     assert project.get("classifiers")
-    assert "License :: OSI Approved :: MIT License" not in project["classifiers"]
     assert project.get("urls")
 
 
@@ -69,8 +67,6 @@ def test_public_docs_contain_zero_personal_references() -> None:
     for path in public_files:
         content_lower = path.read_text(encoding="utf-8").lower()
         for marker in FORBIDDEN_PERSONAL_MARKERS:
-            if path == REPO_ROOT / "LICENSE" and marker == "barclay":
-                continue  # Required copyright attribution in MITNC-1.0.
             assert marker not in content_lower, (
                 f"Personal marker {marker!r} leaked into {path.name}"
             )

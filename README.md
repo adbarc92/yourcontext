@@ -462,7 +462,7 @@ All tests use **synthetic fixtures only**. Never submit real exports.
 
 ## License
 
-[MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`)
+[MIT](LICENSE) © 2026 yourcontext contributors.
 
 yourcontext is a local tool provided as-is. Keep independent backups of your original exports
 and of your vault.
