@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yourcontext"
-version = "0.1.0"
+version = "0.2.0"
 description = "Turn messy Claude, Claude Code, ChatGPT, and Google Gemini exports into a private, local, Git-backed Markdown context vault and compiled CLAUDE.md / AGENTS.md"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -1,5 +1,8 @@
 # yourcontext
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+
 **Turn gigabytes of messy AI chat exports into a private, local, Git-backed Markdown
 context vault, then compile it into `CLAUDE.md`, `AGENTS.md`, and `context-bundle.md`.**
 
@@ -14,6 +17,68 @@ assistant can read.
 - 🧹 **Built for messy archives.** Streams multi-GB JSON, dedupes repeated exports, guards against zip bombs, and never modifies your sources.
 - ✍️ **You stay in charge.** Machine edits are fenced; your notes, `manual/` files, and conflict resolutions are never overwritten.
 - 📦 **Ready-to-use outputs.** Size-budgeted `CLAUDE.md`, `AGENTS.md`, and `context-bundle.md` in `30_exports/`.
+
+---
+
+## Quickstart
+
+You need Python 3.12+ and [uv](https://docs.astral.sh/uv/getting-started/installation/).
+None of these steps need a local LLM.
+
+**macOS / Linux (`bash` / `zsh`):**
+
+```bash
+# 1. Install
+uv tool install git+https://github.com/adbarc92/yourcontext
+
+# 2. Create a vault and import your exports (zips or folders, mix freely)
+yourcontext init ~/yourcontext-vault
+yourcontext triage ~/Downloads/claude-export.zip ~/Downloads/chatgpt-export.zip --vault ~/yourcontext-vault
+yourcontext ingest --vault ~/yourcontext-vault
+yourcontext tier --vault ~/yourcontext-vault
+
+# 3. Index and search
+yourcontext index --vault ~/yourcontext-vault
+yourcontext brief "garden planner" --vault ~/yourcontext-vault
+yourcontext query --vault ~/yourcontext-vault --terms "garden planner,seed tracker"
+
+# 4. Open the local UI (127.0.0.1 only)
+yourcontext ui
+```
+
+**Windows (`pwsh`):**
+
+```powershell
+# 1. Install
+uv tool install git+https://github.com/adbarc92/yourcontext
+
+# 2. Create a vault and import your exports
+$Vault = "$HOME\yourcontext-vault"
+yourcontext init $Vault
+yourcontext triage "$HOME\Downloads\claude-export.zip" "$HOME\Downloads\chatgpt-export.zip" --vault $Vault
+yourcontext ingest --vault $Vault
+yourcontext tier --vault $Vault
+
+# 3. Index and search
+yourcontext index --vault $Vault
+yourcontext brief "garden planner" --vault $Vault
+yourcontext query --vault $Vault --terms "garden planner,seed tracker"
+
+# 4. Open the local UI (127.0.0.1 only)
+yourcontext ui
+```
+
+What each step does:
+
+- `triage` scans your exports read-only and dedupes them. `ingest` turns them into
+  Markdown in `10_archive/`. `tier` sorts every doc into A/B/C signal tiers.
+- `index` builds a local SQLite FTS5 search index. `brief` prints a scrubbed Markdown brief
+  for a topic to stdout. `query` writes a private brief and a share-safe brief to
+  `90_review/extracts/<slug>/`.
+- `ui` opens your browser. Click **Memory Workspace**, enter your vault folder, and click
+  **Load Workspace** to search.
+- Want `CLAUDE.md` and `AGENTS.md` too? Start a local model server and use
+  [the guided run](#-guided-run-one-command).
 
 ---
 
@@ -201,10 +266,10 @@ Prefer full control? Every stage is its own command and can be re-run independen
 | --- | --- | --- | --- |
 | `yourcontext ui [--port 0] [--no-browser]` | 0–4 | Visual wizard + **Memory Workspace** (Instant/Hybrid Search, Portable Brief, Expertise Profile, Privacy Alias Manager, MCP Firewall) on `127.0.0.1` | Optional |
 | `yourcontext start` | 0–4 | Plain-English terminal wizard with folder pickers and local-AI auto-detect | Optional |
-| `yourcontext guides [provider]` | — | Print export instructions (`claude`, `chatgpt`, `gemini`, `claude_code`, `local_docs`) or Local AI setup steps (`llm`, `lmstudio`, `ollama`, `llama-server`) | No |
-| `yourcontext init <vault>` | — | Create the vault folders, config, and Git repo | No |
+| `yourcontext guides [provider]` | - | Print export instructions (`claude`, `chatgpt`, `gemini`, `claude_code`, `local_docs`) or Local AI setup steps (`llm`, `lmstudio`, `ollama`, `llama-server`) | No |
+| `yourcontext init <vault>` | - | Create the vault folders, config, and Git repo | No |
 | `yourcontext triage <paths...> --vault <vault>` | 0 | Read-only scan: SHA-256 dedupe, classify, zip-safety checks, reports | No |
-| `yourcontext doctor --vault <vault>` | — | Check the local LLM endpoint: reachability, JSON compliance, tokens/sec | Yes |
+| `yourcontext doctor --vault <vault>` | - | Check the local LLM endpoint: reachability, JSON compliance, tokens/sec | Yes |
 | `yourcontext ingest --vault <vault>` | 1 | Normalize sources into `10_archive/` Markdown with logical-ID dedupe | No |
 | `yourcontext tier --vault <vault> [--near-dedupe]` | 2 | Deterministic A/B/C signal tiers (+ near-duplicate report) | No |
 | `yourcontext extract --vault <vault> [--tiers A,B] [--limit N]` | 3a | Resumable claim extraction into `.yourcontext/claims.jsonl` | Yes |
@@ -216,9 +281,9 @@ Prefer full control? Every stage is its own command and can be re-run independen
 | `yourcontext mcp --vault <vault> [--print-config] [--max-bytes 12000]` | v2 | Run the zero-leak local MCP JSON-RPC stdio firewall server (or print `mcpServers` config) | No |
 | `yourcontext alias --vault <vault> [--add TERM --category ORG] [--list]` | v2 | Manage local-only reversible privacy aliases in `.yourcontext/alias-map.json` | No |
 | `yourcontext watch [paths...] --vault <vault> [--auto-detect] [--once]` | v2 | Live filesystem watcher: incrementally triage, ingest, tier, and sync FTS5 on file changes | No |
-| `yourcontext query --vault <vault> --terms <a,b>` (or `--spec <file.yaml>`) | — | Read-only surgical topic search; writes a private brief and a redacted share-safe brief to `90_review/extracts/<slug>/` ([details](#-surgical-topic-queries-yourcontext-query)) | Optional (`--local-llm`) |
+| `yourcontext query --vault <vault> --terms <a,b>` (or `--spec <file.yaml>`) | - | Read-only surgical topic search; writes a private brief and a redacted share-safe brief to `90_review/extracts/<slug>/` ([details](#-surgical-topic-queries-yourcontext-query)) | Optional (`--local-llm`) |
 | `yourcontext run <paths...> --vault <vault>` | 0–4 | Guided end-to-end pipeline | Yes |
-| `yourcontext status --vault <vault>` | — | Dashboard of vault and pipeline state | No |
+| `yourcontext status --vault <vault>` | - | Dashboard of vault and pipeline state | No |
 | `yourcontext demo` | 0–4 | Full pipeline on synthetic sample data | No |
 
 **macOS / Linux (`bash` / `zsh`):**
@@ -268,7 +333,7 @@ yourcontext v2 turns your static archive into an interactive, privacy-hardened l
 - **Expertise & Interests Profile (`yourcontext profile`):** Deterministic multi-month analysis bucketing your vault into Core Expertise, Working Competence, Active Interests, and Emerging Spikes with momentum indicators.
 - **Zero-Leak MCP Firewall & Reversible Aliases (`yourcontext mcp`, `yourcontext alias`):** Exposes your vault to Claude Desktop, Cursor, or any MCP client over stdio with strict byte budgets, PII/path redaction, reversible pseudonym aliases (`.yourcontext/alias-map.json`), and PII-free audit logs (`.yourcontext/mcp_audit.jsonl`).
 - **Live Filesystem Watcher (`yourcontext watch`):** Polls local note and agent transcript folders (Obsidian, Claude Code, Codex, Cursor, Aider, Windsurf) and incrementally runs triage → ingest → tier → FTS5 sync.
-- **Local Browser UI — Step 6 Memory Workspace (`yourcontext ui`):** Includes Instant/Hybrid Search, Portable AI Brief generator, Expertise Profile viewer, Privacy Alias Manager, and MCP Firewall setup in a strict-CSP `127.0.0.1` web UI.
+- **Memory Workspace in the browser UI (`yourcontext ui`, Step 6):** Includes Instant/Hybrid Search, Portable AI Brief generator, Expertise Profile viewer, Privacy Alias Manager, and MCP Firewall setup in a strict-CSP `127.0.0.1` web UI.
 
 ```bash
 yourcontext index --vault ~/yourcontext-vault --embed
@@ -325,8 +390,8 @@ yourcontext query --vault $Vault --spec garden.yaml --local-llm
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--vault <vault>` | required | Vault to search (required unless `--init-spec`) |
-| `--terms <a,b>` | — | Comma-separated anchor terms. A document must hit at least one. Required unless `--spec` is given. `word*` matches a prefix |
-| `--spec <file.yaml>` | — | Full YAML QuerySpec (scope, matching, scoring, extraction, privacy, synthesis) |
+| `--terms <a,b>` | - | Comma-separated anchor terms. A document must hit at least one. Required unless `--spec` is given. `word*` matches a prefix |
+| `--spec <file.yaml>` | - | Full YAML QuerySpec (scope, matching, scoring, extraction, privacy, synthesis) |
 | `--boost <a,b>` | none | Comma-separated booster terms that raise the score |
 | `--penalize <a,b>` | none | Comma-separated penalty terms that lower the score (for example `traceback`) |
 | `--sources <a,b>` | all | Limit to these `10_archive/` subfolders (for example `anthropic-chats,documents`) |
@@ -337,7 +402,7 @@ yourcontext query --vault $Vault --spec garden.yaml --local-llm
 | `--local-llm` | off | Synthesize over the top redacted excerpts with your loopback model |
 | `--base-url <url>` / `--model <id>` | vault config | Override the LLM endpoint and model. Non-loopback URLs are rejected with exit code 2 |
 | `--allow-llm-fallback` | off | If the local LLM fails, still write the deterministic brief instead of erroring |
-| `--init-spec` | — | Print a starter QuerySpec YAML to stdout and exit |
+| `--init-spec` | - | Print a starter QuerySpec YAML to stdout and exit |
 | `--log-only` | off | Send all detail to `.yourcontext/logs/` and print only one JSON line of aggregate counts |
 
 With `--spec`, any of `--terms`, `--boost`, `--penalize`, `--sources`, `--tiers`, `--since`,

@@ -2,9 +2,15 @@
 
 ## State summary
 
-Active branch `feat/v2-overhaul` in worktree `yourcontext-wt/feat-v2-overhaul` completes the v2 Memory Workspace overhaul on top of `dev/main` (`MITNC-1.0` / `LicenseRef-MITNC-1.0`). All v2 tracks (FTS5 + local hybrid RRF search, Obsidian/editor adapters + live watcher, zero-leak MCP firewall + reversible aliases, Expertise Profile, Portable AI Briefs, and Local Browser UI Memory Workspace) are integrated and verified.
+`main` is at `v0.2.0` under the standard **MIT License** (reverted from `MITNC-1.0` per NEXUS ADR 0036). All v2 Memory Workspace tracks (SQLite FTS5 + local hybrid RRF search, Obsidian/editor adapters + live watcher, zero-leak MCP firewall + reversible aliases, Expertise Profile, Portable AI Briefs, and Local Browser UI Memory Workspace) are integrated and verified. Ready for `public-main` sync and the Dec 27 public launch.
 
 ## Session log
+
+### 2026-12-22 — Pre-Launch v0.2.0 Polish (`chore/prelaunch-v020-polish`)
+
+- Bumped package version to `0.2.0` across `pyproject.toml`, `src/yourcontext/__init__.py`, and `uv.lock`.
+- Polished `README.md` for cold Show HN/X readers: added top Quickstart with verified CLI commands, MIT/Python badges, and removed em dashes.
+- Refreshed `docs/STATUS.md` to reflect standard MIT licensing and `v0.2.0` launch readiness.
 
 ### 2026-12-22 — v2 Overhaul (`feat/v2-overhaul`)
 
