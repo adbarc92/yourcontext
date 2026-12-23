@@ -55,16 +55,23 @@ _WIN_SEG_WORD = (
 _WIN_DIR_WORD = rf"(?![^\s/\\]*\.[A-Za-z][A-Za-z0-9]{{0,7}}[.,;:!?]?(?=[ \t])){_WIN_SEG_WORD}"
 _WIN_SPACED_DIR = rf"{_WIN_DIR_WORD}(?:[ \t]+{_WIN_DIR_WORD}){{1,6}}"
 _WIN_ANY_DIR = rf"{_WIN_DIR_WORD}(?:[ \t]+{_WIN_DIR_WORD}){{0,6}}"
+# Separators delimit interior directories. At an unquoted leaf, stop at common
+# prose boundaries, punctuation or another drive instead of swallowing the sentence.
+_WIN_LEAF_SPACE = (
+    r"(?<!\.)[ \t]+(?![A-Za-z]:|(?i:and|or|but|before|after|then|for|in|on|to|with|from|is)\b)"
+)
+_WIN_LEAF_CONTINUATION = rf"{_WIN_LEAF_SPACE}{_WIN_SEG_WORD}"
 _WIN_FILE_WITH_EXT = (
-    rf"(?:{_WIN_DIR_WORD}[ \t]+){{0,3}}"
+    rf"(?:{_WIN_DIR_WORD}{_WIN_LEAF_SPACE}){{0,3}}"
     rf"{_WIN_SEG_WORD}\.[A-Za-z0-9]{{1,8}}(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
 )
 _WIN_SPACED_UNQUOTED = (
     rf"{_WIN_DRIVE_PREFIX}"
     rf"(?:{_WIN_SEG_WORD}[/\\])*"
-    rf"{_WIN_SPACED_DIR}[/\\]"
+    rf"(?:{_WIN_SPACED_DIR}[/\\]"
     rf"(?:{_WIN_ANY_DIR}[/\\])*"
-    rf"{_WIN_FILE_WITH_EXT}"
+    rf"(?:{_WIN_FILE_WITH_EXT}|{_WIN_SEG_WORD}(?:{_WIN_LEAF_CONTINUATION}){{0,6}})"
+    rf"|{_WIN_DIR_WORD}(?:{_WIN_LEAF_CONTINUATION}){{1,6}})"
 )
 _QUOTED_WIN_PATH = (
     rf'(?:(?<=")(?:{_WIN_UNC_PREFIX}|{_WIN_DRIVE_PREFIX})[^"\r\n<>|]+(?=")'
@@ -77,7 +84,7 @@ _VAULT_REL_PREFIX = (
 _UNIX_ROOT = r"(?:Users|home|tmp|var|Volumes|private|etc|opt|srv|root|media|run)"
 _PATH_RE = re.compile(
     rf"(?:{_QUOTED_WIN_PATH}"
-    rf"|{_WIN_SPACED_UNQUOTED}"
+    rf"|(?P<win_spaced>{_WIN_SPACED_UNQUOTED})"
     rf"|{_WIN_UNC_PREFIX}{_PATH_TAIL}"
     rf"|(?<![A-Za-z])[A-Za-z]:\\{_PATH_TAIL}"
     rf"|(?<![A-Za-z])[A-Za-z]:/(?!/){_PATH_TAIL}"
@@ -262,6 +269,8 @@ def _redact_paths(text: str) -> tuple[str, int]:
             if any(lo < start < hi for lo, hi in url_spans):
                 return match.group(0)
         hits += 1
+        if match.group("win_spaced") and match[0].endswith("."):
+            return "[REDACTED_PATH]."
         return "[REDACTED_PATH]"
 
     return (_PATH_RE.sub(_replace, text), hits)

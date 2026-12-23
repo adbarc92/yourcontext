@@ -8,7 +8,7 @@ import re
 import sqlite3
 import subprocess
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +46,14 @@ from yourcontext.query import (
     run_query,
 )
 from yourcontext.reports import write_triage_reports
+from yourcontext.safe_pull import (
+    SafePullEngine,
+    SafePullResult,
+    load_safe_pull_policy,
+    reset_session_budget,
+    resolve_pull_vault,
+    set_default_vault_pointer,
+)
 from yourcontext.security import LoopbackError
 from yourcontext.synthesize import DirtyContextError, run_synthesize
 from yourcontext.tier import run_tier
@@ -808,6 +816,10 @@ def query_cmd(
             help="Print a starter QuerySpec YAML template to stdout and exit.",
         ),
     ] = False,
+    min_score: Annotated[
+        float | None,
+        typer.Option("--min-score", help="Minimum score threshold for matched documents."),
+    ] = None,
     log_only: Annotated[
         bool,
         typer.Option(
@@ -855,6 +867,7 @@ def query_cmd(
                         parsed_tiers,
                         since,
                         until,
+                        min_score,
                     )
                 )
                 query_spec = (
@@ -867,6 +880,7 @@ def query_cmd(
                         tiers=parsed_tiers,
                         since=since,
                         until=until,
+                        min_score=min_score,
                         base_spec=loaded_spec,
                     )
                     if has_overrides
@@ -882,6 +896,7 @@ def query_cmd(
                     tiers=parsed_tiers,
                     since=since,
                     until=until,
+                    min_score=min_score,
                 )
 
             result = run_query(
@@ -1677,6 +1692,13 @@ def index_cmd(
             help="Compute local semantic embeddings for missing units after FTS5 sync.",
         ),
     ] = False,
+    subspace: Annotated[
+        bool,
+        typer.Option(
+            "--subspace",
+            help="Compute optional Layer 2 subspace prototypes and atom embeddings.",
+        ),
+    ] = False,
     base_url: Annotated[
         str | None,
         typer.Option("--base-url", help="Override loopback OpenAI-compatible base URL."),
@@ -1696,21 +1718,30 @@ def index_cmd(
     """Sync or rebuild the persistent SQLite FTS5 search index for instant queries."""
     with _command_output("index", vault, log_only) as (out, session):
         embed_stats = None
+        atom_stats = None
         try:
             if not vault.is_dir():
                 raise FileNotFoundError(f"Vault directory not found: {vault}")
             with SearchIndex(vault) as search_idx:
                 if rebuild:
-                    for sidecar in (
-                        search_idx.db_path,
-                        Path(f"{search_idx.db_path}-wal"),
-                        Path(f"{search_idx.db_path}-shm"),
-                    ):
-                        if sidecar.exists():
-                            sidecar.unlink()
+                    try:
+                        for sidecar in (
+                            search_idx.db_path,
+                            Path(f"{search_idx.db_path}-wal"),
+                            Path(f"{search_idx.db_path}-shm"),
+                        ):
+                            if sidecar.exists():
+                                sidecar.unlink()
+                    except PermissionError:
+                        # An open WAL reader (e.g. MCP server on Windows) can hold the file handle.
+                        search_idx.reset()
                 stats = search_idx.sync()
                 if embed:
                     embed_stats = search_idx.embed_missing(base_url=base_url, model=model)
+                    if subspace or load_safe_pull_policy(vault).layer2_subspace.enabled:
+                        atom_stats = search_idx.embed_atoms_and_subspace(
+                            base_url=base_url, model=model
+                        )
         except Exception as exc:
             _handle_common_error(exc, command="index", session=session)
             return
@@ -1732,6 +1763,10 @@ def index_cmd(
             table.add_row("Embedding model", escape(embed_stats.model_id))
             table.add_row("Units embedded", f"{embed_stats.units_embedded:,}")
             table.add_row("Units skipped (cached)", f"{embed_stats.units_skipped:,}")
+        if atom_stats is not None:
+            table.add_row("Atoms embedded (Layer 2)", f"{atom_stats.units_embedded:,}")
+            table.add_row("Atoms skipped (cached)", f"{atom_stats.units_skipped:,}")
+            table.add_row("Atoms total", f"{atom_stats.units_total:,}")
         out.print(table)
 
         if session is not None:
@@ -1748,6 +1783,9 @@ def index_cmd(
             if embed_stats is not None:
                 metrics["units_embedded"] = embed_stats.units_embedded
                 metrics["units_skipped"] = embed_stats.units_skipped
+            if atom_stats is not None:
+                metrics["atoms_embedded"] = atom_stats.units_embedded
+                metrics["atoms_skipped"] = atom_stats.units_skipped
             emit_safe_metrics("index", ok=True, metrics=metrics)
 
 
@@ -1861,6 +1899,16 @@ def profile_cmd(
             )
 
 
+_MCP_APPROVAL_GUIDANCE: dict[str, Any] = {
+    "autoApprove": ["search_work", "fetch_work", "list_context_topics", "get_profile"],
+    "requireApproval": ["search_facet", "fetch_facet"],
+    "note": (
+        "Auto-approve the work-only tools; keep sensitive facet tools behind "
+        "a one-click approval in your MCP client."
+    ),
+}
+
+
 @app.command("mcp")
 def mcp_cmd(
     vault: Annotated[
@@ -1889,7 +1937,10 @@ def mcp_cmd(
     """Run the zero-leak local MCP JSON-RPC stdio firewall server or print client config."""
     try:
         if print_config:
-            typer.echo(json.dumps(generate_client_config(vault), indent=2))
+            # Guidance lives inside the JSON so stdout stays one parseable document.
+            config = generate_client_config(vault)
+            config["approvalGuidance"] = dict(_MCP_APPROVAL_GUIDANCE)
+            typer.echo(json.dumps(config, indent=2))
             return
         if not vault.is_dir():
             raise FileNotFoundError(f"Vault directory not found: {vault}")
@@ -1950,8 +2001,12 @@ def alias_cmd(
         _handle_common_error(exc, command="alias")
 
 
-_BRIEF_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_BRIEF_WORD_RE = re.compile(r"(?u)\b\w{2,}\b")
 _FRONTMATTER_STRIP_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+_FRONTMATTER_UPDATED_RE = re.compile(
+    r"\A---\r?\n.*?^updated_at:\s*['\"]?([^\s'\"]+)", re.M | re.S
+)
+_FENCE_COMMENT_RE = re.compile(r"<!--\s*yourcontext:.*?-->", re.I | re.S)
 
 
 def _coarsen_brief_month(date_str: str | None) -> str:
@@ -1971,27 +2026,29 @@ def _collect_matching_context_sections(vault_dir: Path, topic: str, *, limit: in
     if not tokens:
         return []
 
-    scored: list[tuple[int, str, str]] = []
-    for md_path in sorted(paths.context_dir.rglob("*.md")):
+    # (score, discovery order, month, excerpt); file names and titles are never emitted.
+    scored: list[tuple[int, int, str, str]] = []
+    for order, md_path in enumerate(sorted(paths.context_dir.rglob("*.md"))):
         if not md_path.is_file():
             continue
         raw = md_path.read_text(encoding="utf-8", errors="replace")
-        body = _FRONTMATTER_STRIP_RE.sub("", raw).strip()
+        updated = _FRONTMATTER_UPDATED_RE.match(raw)
+        month = _coarsen_brief_month(updated.group(1) if updated else None)
+        body = _FENCE_COMMENT_RE.sub("", _FRONTMATTER_STRIP_RE.sub("", raw)).strip()
         if not body:
             continue
-        haystack = f"{md_path.stem.lower()} {body.lower()}"
-        score = sum(1 for tok in tokens if tok in haystack)
+        body_tokens = set(_BRIEF_WORD_RE.findall(body.lower()))
+        score = len(tokens & body_tokens)
         if score > 0:
             excerpt = body[:1500].rstrip()
             if len(body) > 1500:
                 excerpt += "\n..."
-            label = md_path.stem.replace("-", " ").replace("_", " ").title()
-            scored.append((score, label, excerpt))
+            scored.append((score, order, month, excerpt))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
     sections: list[str] = []
-    for idx, (_score, label, excerpt) in enumerate(scored[:limit], start=1):
-        sections.append(f"### [CTX-{idx:03d}] {label}\n{excerpt}")
+    for idx, (_score, _order, month, excerpt) in enumerate(scored[:limit], start=1):
+        sections.append(f"### [CTX-{idx:03d}] (layer=context, date={month})\n{excerpt}")
     return sections
 
 
@@ -2167,9 +2224,9 @@ def brief_cmd(
             for idx, hit in enumerate(hits, start=1):
                 month = _coarsen_brief_month(hit.updated_at)
                 parts.append(
-                    f"### [HIT-{idx:03d}] {hit.title} "
+                    f"### [HIT-{idx:03d}] "
                     f"(layer={hit.layer}, tier={hit.tier}, date={month})\n"
-                    f"{hit.snippet}\n"
+                    f"{_FENCE_COMMENT_RE.sub('', hit.snippet).strip()}\n"
                 )
 
         if not context_sections and not hits:
@@ -2181,3 +2238,237 @@ def brief_cmd(
         typer.echo(fw_result.scrubbed_text)
     except Exception as exc:
         _handle_common_error(exc, command="brief")
+
+
+# ---------------------------------------------------------------------------
+# pull: governed SafePull retrieval (never echoes vault paths or titles)
+# ---------------------------------------------------------------------------
+
+pull_app = typer.Typer(
+    name="pull",
+    help="Governed SafePull context retrieval with strict local byte caps.",
+    invoke_without_command=True,
+)
+app.add_typer(pull_app, name="pull")
+
+_PULL_VAULT_HELP = "Path to an initialized yourcontext vault (defaults to the saved default)."
+_PULL_AUDIT_HELP = "Do not write audit records or charge the session budget file."
+_PULL_EPISTEMIC_HELP = "Epistemic role filter (comma-separated or repeatable, e.g. goal,decision)."
+
+
+def _pull_fail(exc: BaseException, *hidden: Path | None) -> typer.Exit:
+    """Report an error on stderr with any vault path masked; return an Exit to raise."""
+    message = str(exc) or type(exc).__name__
+    for path in hidden:
+        if path is None:
+            continue
+        for variant in {str(path), path.as_posix(), str(path.expanduser())}:
+            if variant:
+                message = message.replace(variant, "[vault]")
+    typer.echo(f"pull error: {message}", err=True)
+    return typer.Exit(code=1)
+
+
+def _parse_epistemic(raw: list[str] | None) -> list[str] | None:
+    if not raw:
+        return None
+    roles = [part.strip() for item in raw for part in item.split(",") if part.strip()]
+    return roles or None
+
+
+def _save_default_vault(path: Path) -> None:
+    try:
+        set_default_vault_pointer(path)
+    except Exception as exc:
+        raise _pull_fail(exc, path) from None
+    typer.echo("Default vault saved for `yourcontext pull` and MCP SafePull tools.")
+
+
+def _run_pull(
+    vault: Path | None,
+    read_only_audit: bool,
+    call: Callable[[SafePullEngine], SafePullResult],
+    *,
+    fail_on_error: bool,
+) -> None:
+    resolved: Path | None = None
+    try:
+        resolved = resolve_pull_vault(vault)
+        engine = SafePullEngine(resolved, read_only_audit=read_only_audit)
+        try:
+            result = call(engine)
+        finally:
+            engine.close()
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        raise _pull_fail(exc, vault, resolved) from None
+    if fail_on_error and result.error:
+        typer.echo(f"pull error: {result.error}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(result.text)
+
+
+@pull_app.callback()
+def _pull_callback(
+    ctx: typer.Context,
+    set_default_vault: Annotated[
+        Path | None,
+        typer.Option(
+            "--set-default-vault",
+            help="Save a default vault for pull commands and exit (path is not echoed).",
+        ),
+    ] = None,
+) -> None:
+    """Governed SafePull context retrieval with strict local byte caps."""
+    if set_default_vault is not None:
+        _save_default_vault(set_default_vault)
+        raise typer.Exit(code=0)
+    if ctx.invoked_subcommand is None:
+        typer.echo(ctx.get_help())
+        raise typer.Exit(code=0)
+
+
+@pull_app.command("set-default-vault")
+def pull_set_default_vault_cmd(
+    path: Annotated[Path, typer.Argument(help="Vault directory to use by default.")],
+) -> None:
+    """Save the default vault used when `--vault` is omitted (path is not echoed)."""
+    _save_default_vault(path)
+
+
+@pull_app.command("search")
+def pull_search_cmd(
+    query: Annotated[str, typer.Argument(help="Work-context search query.")],
+    epistemic: Annotated[
+        list[str] | None, typer.Option("--epistemic", help=_PULL_EPISTEMIC_HELP)
+    ] = None,
+    max_results: Annotated[
+        int, typer.Option("--max-results", min=1, help="Maximum atoms to return.")
+    ] = 6,
+    max_bytes: Annotated[
+        int, typer.Option("--max-bytes", min=1, help="UTF-8 byte cap (policy-clamped).")
+    ] = 2500,
+    vault: Annotated[Path | None, typer.Option("--vault", help=_PULL_VAULT_HELP)] = None,
+    read_only_audit: Annotated[
+        bool, typer.Option("--read-only-audit", help=_PULL_AUDIT_HELP)
+    ] = False,
+) -> None:
+    """Search work-only atoms and print opaque UNIT handles with scrubbed previews."""
+    roles = _parse_epistemic(epistemic)
+    _run_pull(
+        vault,
+        read_only_audit,
+        lambda engine: engine.search_work(
+            query, epistemic=roles, max_results=max_results, max_bytes=max_bytes
+        ),
+        fail_on_error=False,
+    )
+
+
+@pull_app.command("fetch")
+def pull_fetch_cmd(
+    handles: Annotated[list[str], typer.Argument(help="UNIT handles from `pull search`.")],
+    max_bytes: Annotated[
+        int, typer.Option("--max-bytes", min=1, help="UTF-8 byte cap (policy-clamped).")
+    ] = 5000,
+    vault: Annotated[Path | None, typer.Option("--vault", help=_PULL_VAULT_HELP)] = None,
+    read_only_audit: Annotated[
+        bool, typer.Option("--read-only-audit", help=_PULL_AUDIT_HELP)
+    ] = False,
+) -> None:
+    """Fetch scrubbed work atoms (plus clean neighbours) for the given handles."""
+    _run_pull(
+        vault,
+        read_only_audit,
+        lambda engine: engine.fetch_work(handles, max_bytes=max_bytes),
+        fail_on_error=False,
+    )
+
+
+@pull_app.command("sensitive-search")
+def pull_sensitive_search_cmd(
+    query: Annotated[str, typer.Argument(help="Search query within one sensitive compartment.")],
+    compartment: Annotated[
+        str, typer.Option("--compartment", help="Sensitive compartment, e.g. personal.")
+    ],
+    epistemic: Annotated[
+        list[str] | None, typer.Option("--epistemic", help=_PULL_EPISTEMIC_HELP)
+    ] = None,
+    max_results: Annotated[
+        int, typer.Option("--max-results", min=1, help="Maximum atoms to return.")
+    ] = 5,
+    max_bytes: Annotated[
+        int, typer.Option("--max-bytes", min=1, help="UTF-8 byte cap (policy-clamped).")
+    ] = 2500,
+    vault: Annotated[Path | None, typer.Option("--vault", help=_PULL_VAULT_HELP)] = None,
+    read_only_audit: Annotated[
+        bool, typer.Option("--read-only-audit", help=_PULL_AUDIT_HELP)
+    ] = False,
+) -> None:
+    """Search one sensitive compartment through the facet gates."""
+    roles = _parse_epistemic(epistemic)
+    _run_pull(
+        vault,
+        read_only_audit,
+        lambda engine: engine.search_facet(
+            compartment, query, epistemic=roles, max_results=max_results, max_bytes=max_bytes
+        ),
+        fail_on_error=True,
+    )
+
+
+@pull_app.command("sensitive-fetch")
+def pull_sensitive_fetch_cmd(
+    handles: Annotated[
+        list[str], typer.Argument(help="UNIT handles from `pull sensitive-search`.")
+    ],
+    compartment: Annotated[
+        str, typer.Option("--compartment", help="Sensitive compartment, e.g. personal.")
+    ],
+    query: Annotated[
+        str | None, typer.Option("--query", help="Optional question to focus distillation.")
+    ] = None,
+    epistemic: Annotated[
+        list[str] | None, typer.Option("--epistemic", help=_PULL_EPISTEMIC_HELP)
+    ] = None,
+    mode: Annotated[
+        str, typer.Option("--mode", help="Output mode: auto, scrubbed, or distill.")
+    ] = "auto",
+    max_bytes: Annotated[
+        int, typer.Option("--max-bytes", min=1, help="UTF-8 byte cap (policy-clamped).")
+    ] = 3000,
+    vault: Annotated[Path | None, typer.Option("--vault", help=_PULL_VAULT_HELP)] = None,
+    read_only_audit: Annotated[
+        bool, typer.Option("--read-only-audit", help=_PULL_AUDIT_HELP)
+    ] = False,
+) -> None:
+    """Fetch sensitive atoms (scrubbed, or distilled by a loopback local LLM)."""
+    roles = _parse_epistemic(epistemic)
+    _run_pull(
+        vault,
+        read_only_audit,
+        lambda engine: engine.fetch_facet(
+            compartment,
+            handles,
+            query=query,
+            epistemic=roles,
+            mode=mode,
+            max_bytes=max_bytes,
+        ),
+        fail_on_error=True,
+    )
+
+
+@pull_app.command("reset-budget")
+def pull_reset_budget_cmd(
+    vault: Annotated[Path | None, typer.Option("--vault", help=_PULL_VAULT_HELP)] = None,
+) -> None:
+    """Reset the session quasi-identifier budget for the vault."""
+    resolved: Path | None = None
+    try:
+        resolved = resolve_pull_vault(vault)
+        reset_session_budget(resolved)
+    except Exception as exc:
+        raise _pull_fail(exc, vault, resolved) from None
+    typer.echo("Session budget reset.")

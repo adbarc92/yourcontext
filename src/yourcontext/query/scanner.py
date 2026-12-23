@@ -83,7 +83,8 @@ _TRUNCATE_BLOB_TRAILER_RE = re.compile(
 _TRUNCATED_MAX_LOOKAHEAD_LINES = 6
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 _ARCHIVE_HEAD_BYTES = 4096
-_FRONTMATTER_END = "\n---\n"
+_FRONTMATTER_OPEN = re.compile(r"\A\ufeff?---[ \t]*\r?\n")
+_FRONTMATTER_CLOSE = re.compile(r"^---[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
 
 
 def _crlf_to_lf(text: str) -> str:
@@ -171,10 +172,12 @@ class _ArchiveCandidate:
 
 
 def _safe_parse_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
-    try:
-        return parse_frontmatter_doc(raw_text)
-    except yaml.YAMLError:
-        return {}, _crlf_to_lf(raw_text)
+    text = _crlf_to_lf(raw_text)
+    parsed = _parse_head_frontmatter(text, complete=True)
+    if parsed is None:
+        return {}, text.removeprefix("\ufeff")
+    meta, offset = parsed
+    return meta, text[offset:].lstrip("\n")
 
 
 def _read_text_head(path: Path) -> tuple[str, bool]:
@@ -191,19 +194,23 @@ def _read_text_head(path: Path) -> tuple[str, bool]:
     return (text, is_complete)
 
 
-def _parse_head_frontmatter(head_text: str) -> tuple[dict[str, Any], int] | None:
+def _parse_head_frontmatter(
+    head_text: str, *, complete: bool = False
+) -> tuple[dict[str, Any], int] | None:
     """Parse frontmatter fully contained in *head_text*; return `(meta, body_offset)`."""
-    if not head_text.startswith("---\n"):
+    opening = _FRONTMATTER_OPEN.match(head_text)
+    if opening is None:
         return None
-    end_idx = head_text.find(_FRONTMATTER_END, 4)
-    if end_idx == -1:
+    closing = _FRONTMATTER_CLOSE.search(head_text, opening.end())
+    if closing is None or (not complete and not closing[0].endswith("\n")):
         return None
-    body_offset = end_idx + len(_FRONTMATTER_END)
+    # Normalize just the delimiters so the offset still indexes the original text.
+    header = head_text[opening.end() : closing.start()]
     try:
-        meta, _ = parse_frontmatter_doc(head_text[:body_offset])
+        meta, _ = parse_frontmatter_doc(f"---\n{header}---\n")
     except yaml.YAMLError:
         return None
-    return (meta, body_offset)
+    return (meta, closing.end())
 
 
 def _coerce_ts_str(value: Any) -> str:
@@ -715,10 +722,14 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
     by_logical_id: dict[str, _ArchiveCandidate] = {}
     logical_dupes_collapsed = 0
 
+    if allowed_subdirs is None:
+        subdir_paths.append(paths.archive_dir)
     for subdir_path in subdir_paths:
-        source_subdir = subdir_path.name
+        is_root = subdir_path == paths.archive_dir
+        source_subdir = "" if is_root else subdir_path.name
+        pattern = "*.md" if is_root else "**/*.md"
         md_files = sorted(
-            (p for p in subdir_path.rglob("*.md") if p.is_file()),
+            (p for p in subdir_path.glob(pattern) if p.is_file()),
             key=lambda p: p.relative_to(paths.root).as_posix(),
         )
         for md_path in md_files:
@@ -1073,7 +1084,7 @@ def _scan_claims_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanned
     since = spec.scope.since
     until = spec.scope.until
 
-    claims: list[ScannedClaim] = []
+    claims: dict[str, ScannedClaim] = {}
     malformed_skipped = 0
 
     with paths.claims_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -1086,6 +1097,8 @@ def _scan_claims_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanned
                 malformed_skipped += 1
                 continue
 
+            # A valid amendment supersedes the old record even if it falls out of scope.
+            claims.pop(claim.id, None)
             norm_source = claim.source_archive.replace("\\", "/").lstrip("/")
             if allowed_subdirs is not None and norm_source.startswith("10_archive/"):
                 rest = norm_source[len("10_archive/") :]
@@ -1102,23 +1115,21 @@ def _scan_claims_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanned
             ):
                 continue
 
-            claims.append(
-                ScannedClaim(
-                    claim_id=claim.id,
-                    doc_id=claim.doc_id,
-                    source_archive=claim.source_archive,
-                    subject=claim.subject,
-                    kind=claim.kind,
-                    statement=claim.statement,
-                    evidence_quote=claim.evidence_quote,
-                    entities=list(claim.entities),
-                    timestamp=timestamp,
-                    confidence=float(claim.confidence),
-                    unit=_build_claim_unit(claim, spec),
-                )
+            claims[claim.id] = ScannedClaim(
+                claim_id=claim.id,
+                doc_id=claim.doc_id,
+                source_archive=claim.source_archive,
+                subject=claim.subject,
+                kind=claim.kind,
+                statement=claim.statement,
+                evidence_quote=claim.evidence_quote,
+                entities=list(claim.entities),
+                timestamp=timestamp,
+                confidence=float(claim.confidence),
+                unit=_build_claim_unit(claim, spec),
             )
 
-    return (claims, malformed_skipped)
+    return (list(claims.values()), malformed_skipped)
 
 
 def scan_vault(vault_dir: Path, spec: QuerySpec) -> ScanResult:

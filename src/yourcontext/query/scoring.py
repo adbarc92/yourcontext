@@ -320,8 +320,16 @@ def _score_unit(
         ct.term in combined_anchors for ct in matchers.anchors
     ):
         return None
-    if not (unit_anchors or unit_boosters or doc_unit_count == 1):
-        return None
+    if doc_unit_count > 1 and not (unit_anchors or unit_boosters):
+        if unit.unit_index != 0 or not title_matched_anchors:
+            return None
+        # A title-only excerpt must never compete with a body hit in another turn.
+        if pool_idx is not None and any(
+            idx in tfs
+            for tfs in (*stats.anchor_tfs, *stats.booster_tfs)
+            for idx in range(pool_idx + 1, pool_idx + doc_unit_count)
+        ):
+            return None
 
     unit_penalties: list[str] = []
     if matchers.penalties:

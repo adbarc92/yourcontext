@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from yourcontext.query.sanitize import sanitize_text
+from yourcontext.query.sanitize import _is_fence_close, _parse_fence_open, sanitize_text
 from yourcontext.query.spec import QueryPrivacy
 from yourcontext.vault import resolve_existing_vault_paths
 
@@ -207,35 +207,41 @@ def _truncate_utf8_on_line_boundary(text: str, max_bytes: int) -> tuple[str, int
     if len(encoded) <= max_bytes:
         return (text, len(encoded))
 
-    marker_bytes = _TRUNCATION_MARKER.encode("utf-8")
-    use_marker = max_bytes > len(marker_bytes) + 16
-    budget = max_bytes - len(marker_bytes) if use_marker else max_bytes
+    marker_size = len(_TRUNCATION_MARKER.encode("utf-8"))
+    marker = _TRUNCATION_MARKER if max_bytes > marker_size + 16 else ""
+    budget = max_bytes - marker_size if marker else max_bytes
 
-    lines = text.splitlines(keepends=True)
     kept: list[str] = []
     used = 0
-    for line in lines:
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
         line_bytes = len(line.encode("utf-8"))
-        if used + line_bytes > budget:
+        next_fence = fence
+        if fence is None:
+            next_fence = _parse_fence_open(content)
+        elif _is_fence_close(content, *fence):
+            next_fence = None
+
+        # The final newline is stripped. Reserve one LF and the exact opening run.
+        reserve = 1 + next_fence[1] if next_fence else 0
+        if used + line_bytes - (len(line) - len(content)) + reserve > budget:
             break
         kept.append(line)
         used += line_bytes
+        fence = next_fence
 
     if kept:
         body = "".join(kept).rstrip("\r\n")
-        out = f"{body}{_TRUNCATION_MARKER}" if use_marker else body
-        out_bytes = len(out.encode("utf-8"))
-        if out_bytes <= max_bytes:
-            return (out, out_bytes)
-
-    # First line alone exceeded budget: slice UTF-8 bytes cleanly at a char boundary.
-    sliced = encoded[:budget].decode("utf-8", errors="ignore")
-    out = f"{sliced}{_TRUNCATION_MARKER}" if use_marker else sliced
-    out_encoded = out.encode("utf-8")
-    if len(out_encoded) > max_bytes:
-        out = encoded[:max_bytes].decode("utf-8", errors="ignore")
-        out_encoded = out.encode("utf-8")
-    return (out, len(out_encoded))
+        if fence:
+            body += "\n" + fence[0] * fence[1]
+    else:
+        # A partial first line can itself form a fence that has no room to close.
+        body = encoded[:budget].decode("utf-8", errors="ignore")
+        if _parse_fence_open(body.split("\n", 1)[0]):
+            body = ""
+    out = body + marker
+    return (out, len(out.encode("utf-8")))
 
 
 class PrivacyFirewall:

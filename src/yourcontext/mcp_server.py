@@ -2,26 +2,21 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Annotated, Any, Literal, TextIO
 
-from yourcontext.models import SignalTier, slugify
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from yourcontext.index import _STOPWORDS
+from yourcontext.models import SignalTier
 from yourcontext.privacy_firewall import FirewallResult, PrivacyFirewall, hash_query
-from yourcontext.query.scanner import scan_vault
-from yourcontext.query.scoring import score_and_extract
-from yourcontext.query.spec import (
-    QueryExtraction,
-    QueryMatching,
-    QueryScope,
-    QueryScoring,
-    QuerySpec,
-    WeightedTerm,
-)
+from yourcontext.profile import ProfileOptions, build_profile
+from yourcontext.safe_pull import EpistemicRole, SafePullEngine, SafePullResult, classify_atom
+from yourcontext.safe_pull.engine import _Tally
 from yourcontext.vault import resolve_existing_vault_paths
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -31,109 +26,93 @@ SERVER_INFO: dict[str, str] = {
 }
 SERVER_CAPABILITIES: dict[str, Any] = {"tools": {}}
 
-_VALID_TIERS: frozenset[str] = frozenset({"A", "B", "C"})
-_MIN_MAX_BYTES = 64
-_MAX_MAX_BYTES = 65536
-_TOKEN_SPLIT_RE = re.compile(r"\s+")
+_NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_ByteLimit = Annotated[int, Field(ge=1, le=65536)]
+_ResultLimit = Annotated[int, Field(ge=1, le=15)]
+_Facet = Literal["career", "finance", "legal", "health", "personal", "unclassified"]
+_Handles = Annotated[list[_NonEmpty], Field(min_length=1)]
+
+
+class _ToolArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _SearchWork(_ToolArgs):
+    """Search clean work atoms and return scrubbed previews with opaque handles."""
+
+    query: _NonEmpty
+    epistemic: list[EpistemicRole] | None = None
+    max_results: _ResultLimit = 6
+    max_bytes: _ByteLimit = 2500
+
+
+class _FetchWork(_ToolArgs):
+    """Fetch scrubbed work atoms by handle, including permitted neighboring atoms."""
+
+    handles: _Handles
+    max_bytes: _ByteLimit = 5000
+
+
+class _SearchFacet(_SearchWork):
+    """Search one explicitly approved compartment. Narrow by epistemic role when possible."""
+
+    compartment: _Facet
+    max_results: _ResultLimit = 5
+
+
+class _FetchFacet(_ToolArgs):
+    """Fetch only the requested handles from one explicitly approved compartment."""
+
+    compartment: _Facet
+    handles: _Handles
+    query: _NonEmpty | None = None
+    epistemic: list[EpistemicRole] | None = None
+    mode: Literal["auto", "scrubbed", "distill"] = "auto"
+    max_bytes: _ByteLimit = 3000
+
+
+class _LegacyRequest(_ToolArgs):
+    max_bytes: _ByteLimit = 5000
+
+
+class _SearchContext(_LegacyRequest):
+    """Search work only. Legacy tiers are accepted for compatibility."""
+
+    query: _NonEmpty
+    max_results: _ResultLimit = 6
+    max_bytes: _ByteLimit = 2500
+    tiers: Annotated[list[SignalTier], Field(min_length=1)] | None = None
+
+
+class _GetProfile(_LegacyRequest):
+    """Build a share-safe expertise profile from clean work evidence."""
+
+
+class _GetTopicBrief(_LegacyRequest):
+    """Summarize matching work context notes and related scrubbed work excerpts."""
+
+    topic: _NonEmpty
+
+
+class _ListContextTopics(_ToolArgs):
+    """List clean work topics, aggregate compartment and role counts, and claim count."""
+
+
+_TOOLS: dict[str, type[_ToolArgs]] = {
+    "search_work": _SearchWork,
+    "fetch_work": _FetchWork,
+    "search_facet": _SearchFacet,
+    "fetch_facet": _FetchFacet,
+    "search_context": _SearchContext,
+    "get_profile": _GetProfile,
+    "get_topic_brief": _GetTopicBrief,
+    "list_context_topics": _ListContextTopics,
+}
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
-    {
-        "name": "search_context",
-        "description": (
-            "Search the local vault read-only and return privacy-scrubbed context snippets. "
-            "Never returns raw archive paths, secrets, emails, or unaliased sensitive terms."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Search query keywords or phrase.",
-                },
-                "max_results": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 15,
-                    "default": 8,
-                    "description": "Maximum number of matched documents to return (1-15).",
-                },
-                "max_bytes": {
-                    "type": "integer",
-                    "minimum": _MIN_MAX_BYTES,
-                    "maximum": _MAX_MAX_BYTES,
-                    "default": 12000,
-                    "description": "Strict UTF-8 byte budget for the scrubbed response.",
-                },
-                "tiers": {
-                    "type": "array",
-                    "items": {"type": "string", "enum": ["A", "B", "C"]},
-                    "description": "Optional signal tiers to search (default: ['A', 'B']).",
-                },
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_profile",
-        "description": (
-            "Return a privacy-scrubbed, share-safe summary of the vault owner's expertise "
-            "and interests profile."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "max_bytes": {
-                    "type": "integer",
-                    "minimum": _MIN_MAX_BYTES,
-                    "maximum": _MAX_MAX_BYTES,
-                    "default": 12000,
-                    "description": "Strict UTF-8 byte budget for the scrubbed response.",
-                },
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "get_topic_brief",
-        "description": (
-            "Return a privacy-scrubbed topic brief combining matching 20_context notes "
-            "and top vault search hits."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "topic": {
-                    "type": "string",
-                    "description": "Topic name or slug to summarize.",
-                },
-                "max_bytes": {
-                    "type": "integer",
-                    "minimum": _MIN_MAX_BYTES,
-                    "maximum": _MAX_MAX_BYTES,
-                    "default": 12000,
-                    "description": "Strict UTF-8 byte budget for the scrubbed response.",
-                },
-            },
-            "required": ["topic"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "list_context_topics",
-        "description": (
-            "List available context topic slugs and aggregate vault doc/claim counts "
-            "without exposing file paths or private content."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    },
+    {"name": name, "description": model.__doc__, "inputSchema": model.model_json_schema()}
+    for name, model in _TOOLS.items()
 ]
-
-_TOOL_NAMES: frozenset[str] = frozenset(tool["name"] for tool in TOOL_DEFINITIONS)
 
 
 @dataclass
@@ -141,9 +120,17 @@ class McpServerContext:
     """Runtime state for an MCP firewall server instance bound to a single vault."""
 
     vault_dir: Path
-    firewall: PrivacyFirewall
+    engine: SafePullEngine
     default_max_bytes: int = 12000
-    read_only_audit: bool = False
+
+    @property
+    def firewall(self) -> PrivacyFirewall:
+        # The engine replaces its firewall when the alias file's (mtime_ns, size) changes.
+        return self.engine._firewall
+
+    @property
+    def read_only_audit(self) -> bool:
+        return self.engine.read_only_audit
 
     @classmethod
     def from_vault(
@@ -153,14 +140,9 @@ class McpServerContext:
         max_bytes: int = 12000,
         read_only_audit: bool = False,
     ) -> McpServerContext:
-        """Create a server context with the vault's persisted `AliasMap`."""
         resolved = vault_dir.resolve()
-        return cls(
-            vault_dir=resolved,
-            firewall=PrivacyFirewall.for_vault(resolved),
-            default_max_bytes=max_bytes,
-            read_only_audit=read_only_audit,
-        )
+        engine = SafePullEngine(resolved, read_only_audit=read_only_audit)
+        return cls(resolved, engine, max_bytes)
 
 
 def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -175,373 +157,153 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     }
 
 
-def _parse_int_param(
-    args: dict[str, Any],
-    key: str,
-    *,
-    default: int,
-    min_value: int,
-    max_value: int,
-) -> int:
-    if key not in args or args[key] is None:
-        return default
-    raw = args[key]
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ValueError(f"Parameter '{key}' must be an integer.")
-    if raw < min_value or raw > max_value:
-        raise ValueError(f"Parameter '{key}' must be between {min_value} and {max_value}.")
-    return raw
-
-
-def _parse_tiers_param(args: dict[str, Any]) -> list[SignalTier]:
-    if "tiers" not in args or args["tiers"] is None:
-        return ["A", "B"]
-    raw = args["tiers"]
-    if not isinstance(raw, list) or not raw:
-        raise ValueError("Parameter 'tiers' must be a non-empty list of tiers ('A', 'B', 'C').")
-    tiers: list[SignalTier] = []
-    for item in raw:
-        if not isinstance(item, str) or item not in _VALID_TIERS:
-            raise ValueError(f"Invalid tier {item!r}; expected one of 'A', 'B', 'C'.")
-        tier: SignalTier = "A" if item == "A" else ("B" if item == "B" else "C")
-        if tier not in tiers:
-            tiers.append(tier)
-    return tiers
-
-
-def _coarsen_month(date_str: str | None) -> str:
-    if not date_str:
-        return "unknown"
-    stripped = date_str.strip()
-    if len(stripped) >= 7 and stripped[4] == "-":
-        return stripped[:7]
-    return "unknown"
-
-
-def _search_via_index(
-    vault_dir: Path,
-    query: str,
-    *,
-    max_results: int,
-    tiers: list[SignalTier],
-) -> list[str] | None:
-    """Attempt fast indexed search via `yourcontext.index.SearchIndex` if available."""
-    try:
-        index_mod = importlib.import_module("yourcontext.index")
-    except ImportError:
-        return None
-
-    search_index_cls = getattr(index_mod, "SearchIndex", None)
-    if search_index_cls is None:
-        return None
-
-    try:
-        idx = search_index_cls(vault_dir)
-        db_path = getattr(idx, "db_path", None)
-        if isinstance(db_path, Path) and not db_path.is_file():
-            close_fn = getattr(idx, "close", None)
-            if callable(close_fn):
-                close_fn()
-            return None
-        search_fn = getattr(idx, "search_fast", None) or getattr(idx, "search", None)
-        if not callable(search_fn):
-            close_fn = getattr(idx, "close", None)
-            if callable(close_fn):
-                close_fn()
-            return None
-        try:
-            hits = search_fn(query, limit=max_results, tiers=tiers)
-        except TypeError:
-            hits = search_fn(query, max_results)
-        finally:
-            close_fn = getattr(idx, "close", None)
-            if callable(close_fn):
-                close_fn()
-    except Exception:
-        return None
-
-    if not hits:
-        return []
-
-    sections: list[str] = []
-    for i, hit in enumerate(hits[:max_results], start=1):
-        title = str(getattr(hit, "title", "") or f"Result {i}")
-        tier = str(getattr(hit, "tier", "") or "?")
-        date_val = getattr(hit, "updated_at", None) or getattr(hit, "date", None)
-        month = _coarsen_month(str(date_val) if date_val is not None else None)
-        snippet = str(getattr(hit, "snippet", "") or getattr(hit, "text", "") or "").strip()
-        sections.append(f"### [HIT-{i:03d}] {title} (tier={tier}, date={month})\n{snippet}")
-    return sections
-
-
-def _search_via_query_engine(
-    vault_dir: Path,
-    query: str,
-    *,
-    max_results: int,
-    tiers: list[SignalTier],
-) -> list[str]:
-    """Run read-only in-memory search via `yourcontext.query` scanner + scorer."""
-    tokens = [tok for tok in _TOKEN_SPLIT_RE.split(query.strip()) if tok]
-    if not tokens:
-        return []
-
-    anchors = [WeightedTerm(term=tok, weight=1.0) for tok in tokens]
-    spec = QuerySpec(
-        slug=slugify(query) or "mcp-search",
-        scope=QueryScope(
-            include_context=True,
-            include_claims=True,
-            include_exports=False,
-            tiers=tiers,
-        ),
-        matching=QueryMatching(
-            anchors=anchors,
-            min_anchor_hits=1,
-            require_all_anchors=False,
-        ),
-        scoring=QueryScoring(min_score=0.0),
-        extraction=QueryExtraction(
-            max_docs=max_results,
-            max_claims=min(max_results, 10),
-            max_excerpts_per_doc=2,
-            max_excerpt_chars=1800,
-        ),
-    )
-    scan = scan_vault(vault_dir, spec)
-    match_set = score_and_extract(scan, spec)
-
-    sections: list[str] = []
-    for matched_doc in match_set.matched_docs[:max_results]:
-        doc = matched_doc.doc
-        month = _coarsen_month(doc.updated_at or doc.created_at)
-        header = (
-            f"### {matched_doc.handle} {doc.title} "
-            f"(tier={doc.signal_tier}, date={month}, score={matched_doc.best_score:.2f})"
-        )
-        excerpt_blocks = [ex.text.strip() for ex in matched_doc.excerpts if ex.text.strip()]
-        body = "\n\n".join(excerpt_blocks)
-        sections.append(f"{header}\n{body}" if body else header)
-
-    if match_set.matched_claims:
-        claim_lines = ["### Matched Claims"]
-        for matched_claim in match_set.matched_claims:
-            claim_lines.append(f"- {matched_claim.handle} {matched_claim.claim.statement.strip()}")
-        sections.append("\n".join(claim_lines))
-
-    return sections
-
-
-def _run_search_sections(
-    vault_dir: Path,
-    query: str,
-    *,
-    max_results: int,
-    tiers: list[SignalTier],
-) -> list[str]:
-    indexed = _search_via_index(vault_dir, query, max_results=max_results, tiers=tiers)
-    if indexed is not None:
-        return indexed
-    return _search_via_query_engine(vault_dir, query, max_results=max_results, tiers=tiers)
-
-
-def _tool_search_context(args: dict[str, Any], ctx: McpServerContext) -> tuple[FirewallResult, str]:
-    raw_query = args.get("query")
-    if not isinstance(raw_query, str) or not raw_query.strip():
-        raise ValueError("Parameter 'query' must be a non-empty string.")
-    query = raw_query.strip()
-    max_results = _parse_int_param(args, "max_results", default=8, min_value=1, max_value=15)
-    max_bytes = _parse_int_param(
-        args,
-        "max_bytes",
-        default=ctx.default_max_bytes,
-        min_value=_MIN_MAX_BYTES,
-        max_value=_MAX_MAX_BYTES,
-    )
-    tiers = _parse_tiers_param(args)
-
-    sections = _run_search_sections(
+def _tool_get_profile(ctx: McpServerContext, max_bytes: int) -> FirewallResult:
+    ctx.engine._prepare()
+    cap = min(max_bytes, ctx.engine.policy.budgets.max_fetch_bytes)
+    profile = build_profile(
         ctx.vault_dir,
-        query,
-        max_results=max_results,
-        tiers=tiers,
+        options=ProfileOptions(work_only=True, max_share_safe_bytes=cap),
+        write_outputs=False,
     )
-    raw_text = "\n\n".join(sections) if sections else "No matching vault context found."
-    return (ctx.firewall.scrub(raw_text, max_bytes=max_bytes), hash_query(query))
+    return ctx.firewall.scrub(profile.share_safe_markdown, max_bytes=cap)
 
 
-def _load_profile_text(vault_dir: Path) -> str:
-    try:
-        profile_mod = importlib.import_module("yourcontext.profile")
-    except ImportError:
-        profile_mod = None
-
-    if profile_mod is not None:
-        build_fn = getattr(profile_mod, "build_profile", None)
-        if callable(build_fn):
-            try:
-                built = build_fn(vault_dir, write_outputs=False)
-                if isinstance(built, str) and built.strip():
-                    return built
-                for attr in (
-                    "share_safe_markdown",
-                    "markdown",
-                    "text",
-                    "summary",
-                    "profile_markdown",
-                ):
-                    val = getattr(built, attr, None)
-                    if isinstance(val, str) and val.strip():
-                        return val
-            except Exception:
-                pass
-
-    paths = resolve_existing_vault_paths(vault_dir)
-    for candidate in (
-        paths.context_dir / "profile.md",
-        paths.manual_context_dir / "profile.md",
-    ):
-        if candidate.is_file():
-            content = candidate.read_text(encoding="utf-8", errors="replace").strip()
-            if content:
-                return content
-
-    return "No profile found in vault context."
-
-
-def _tool_get_profile(args: dict[str, Any], ctx: McpServerContext) -> tuple[FirewallResult, str]:
-    max_bytes = _parse_int_param(
-        args,
-        "max_bytes",
-        default=ctx.default_max_bytes,
-        min_value=_MIN_MAX_BYTES,
-        max_value=_MAX_MAX_BYTES,
-    )
-    raw_text = _load_profile_text(ctx.vault_dir)
-    return (ctx.firewall.scrub(raw_text, max_bytes=max_bytes), hash_query("get_profile"))
-
-
-def _tool_get_topic_brief(
-    args: dict[str, Any],
-    ctx: McpServerContext,
-) -> tuple[FirewallResult, str]:
-    raw_topic = args.get("topic")
-    if not isinstance(raw_topic, str) or not raw_topic.strip():
-        raise ValueError("Parameter 'topic' must be a non-empty string.")
-    topic = raw_topic.strip()
-    max_bytes = _parse_int_param(
-        args,
-        "max_bytes",
-        default=ctx.default_max_bytes,
-        min_value=_MIN_MAX_BYTES,
-        max_value=_MAX_MAX_BYTES,
-    )
-
-    paths = resolve_existing_vault_paths(ctx.vault_dir)
-    topic_lower = topic.lower()
-    topic_slug = slugify(topic)
-
-    blocks: list[str] = [f"# Topic Brief: {topic}"]
-
-    if paths.context_dir.is_dir():
-        matched_notes: list[tuple[str, str]] = []
-        for md_file in sorted(paths.context_dir.rglob("*.md")):
-            stem_lower = md_file.stem.lower()
-            stem_slug = slugify(md_file.stem)
-            text = md_file.read_text(encoding="utf-8", errors="replace").strip()
-            if not text:
+def _tool_get_topic_brief(ctx: McpServerContext, topic: str, max_bytes: int) -> FirewallResult:
+    engine = ctx.engine
+    words = [w for w in re.findall(r"\w+", topic.casefold()) if w not in _STOPWORDS]
+    # Drop wildcard punctuation before FTS and verify whole words before emitting text.
+    query = " ".join(words)
+    result = engine.search_work(query, max_bytes=max_bytes)
+    cap = min(max_bytes, engine.policy.budgets.max_fetch_bytes)
+    index = engine._index
+    hits = set(result.handles)
+    terms = set(words)
+    # The context index already strips YAML and yourcontext markers. Include notes
+    # outside the top search previews, subject to the same scrub and session gates.
+    notes: list[str] = []
+    excerpts: list[str] = []
+    tally = _Tally()
+    candidates = index.search_atoms(query, compartment="work")
+    for atom in candidates:
+        if atom.layer == "context":
+            if len(notes) >= 5:
                 continue
-            if (
-                topic_lower in stem_lower
-                or (topic_slug and topic_slug == stem_slug)
-                or topic_lower in text.lower()
-            ):
-                matched_notes.append((md_file.stem, text))
+            target = notes
+        elif atom.handle in hits:
+            target = excerpts
+        else:
+            continue
+        if terms.isdisjoint(re.findall(r"\w+", atom.text.casefold())):
+            continue
+        item = engine._evaluate(atom, "work", tally, epistemic=None, max_bytes=cap)
+        # search_work already charged returned handles against this session.
+        if item is None or (atom.handle not in hits and not engine._charge(item)):
+            continue
+        target.append(item.text)
+        tally.absorb(item)
 
-        if matched_notes:
-            blocks.append("## Context Notes")
-            for stem, content in matched_notes[:5]:
-                blocks.append(f"### {stem}\n{content}")
-
-    search_sections = _run_search_sections(
-        ctx.vault_dir,
-        topic,
-        max_results=5,
-        tiers=["A", "B"],
-    )
-    if search_sections:
-        blocks.append("## Related Vault Excerpts")
-        blocks.extend(search_sections)
-
-    if len(blocks) == 1:
-        blocks.append("No matching context notes or excerpts found for this topic.")
-
-    raw_text = "\n\n".join(blocks)
-    return (ctx.firewall.scrub(raw_text, max_bytes=max_bytes), hash_query(topic))
+    blocks = ["# Topic Brief"]
+    if notes:
+        blocks.extend(["## Context Notes", *notes])
+    if excerpts:
+        blocks.extend(["## Related Vault Excerpts", *excerpts])
+    if not notes and not excerpts:
+        blocks.append("No matching work context found.")
+    output = ctx.firewall.scrub("\n\n".join(blocks), max_bytes=cap)
+    return _combine_counts(output, tally.redactions, tally.alias_hits)
 
 
-def _tool_list_context_topics(
-    args: dict[str, Any],
-    ctx: McpServerContext,
-) -> tuple[FirewallResult, str]:
-    _ = args
+def _tool_list_context_topics(ctx: McpServerContext) -> FirewallResult:
+    result = ctx.engine.list_work_topics()
     paths = resolve_existing_vault_paths(ctx.vault_dir)
-
-    topic_slugs: list[str] = []
-    context_doc_count = 0
-    if paths.context_dir.is_dir():
-        for md_file in sorted(paths.context_dir.rglob("*.md")):
-            context_doc_count += 1
-            slug = md_file.stem
-            if slug not in topic_slugs:
-                topic_slugs.append(slug)
-
-    archive_doc_count = 0
-    if paths.archive_dir.is_dir():
-        archive_doc_count = sum(1 for _ in paths.archive_dir.rglob("*.md"))
-
-    claim_count = 0
+    count = 0
     if paths.claims_path.is_file():
-        with paths.claims_path.open("r", encoding="utf-8", errors="replace") as fh:
-            claim_count = sum(1 for line in fh if line.strip())
+        with paths.claims_path.open(encoding="utf-8", errors="replace") as fh:
+            count = sum(1 for line in fh if line.strip())
 
-    lines: list[str] = [
-        "# Vault Context Topics",
-        f"- Context docs: {context_doc_count}",
-        f"- Archive docs: {archive_doc_count}",
-        f"- Claims: {claim_count}",
-        "",
-        "## Topics",
-    ]
-    if topic_slugs:
-        lines.extend(f"- {slug}" for slug in topic_slugs)
+    lines = [f"Claims: {count}"]
+    for line in result.text.splitlines():
+        if line.startswith("- "):
+            # Even an entirely clean note can have a sensitive filename.
+            slug = line[2:].rsplit(" (", 1)[0]
+            label = classify_atom(
+                slug.replace("-", " ").replace("_", " "),
+                relpath=f"20_context/{slug}.md",
+                layer="context",
+                policy=ctx.engine.policy,
+            )
+            if label.domain_compartment != "work" or label.psych_shield != "NONE":
+                continue
+        lines.append(line)
+    cap = min(ctx.default_max_bytes, ctx.engine.policy.budgets.max_search_bytes)
+    return ctx.firewall.scrub("\n".join(lines), max_bytes=cap)
+
+
+def _combine_counts(
+    output: FirewallResult, redactions: dict[str, int], alias_hits: int
+) -> FirewallResult:
+    counts = dict(output.redaction_counts)
+    for key, count in redactions.items():
+        counts[key] = counts.get(key, 0) + count
+    return output._replace(redaction_counts=counts, alias_hits=output.alias_hits + alias_hits)
+
+
+def _legacy_tool(
+    args: _LegacyRequest | _ListContextTopics, ctx: McpServerContext
+) -> tuple[FirewallResult, str]:
+    # Audit the final response once under the MCP name. The engine's separate QID
+    # budget retains its original persistence mode for the entire stdio session.
+    engine = ctx.engine
+    audit_disabled = engine.read_only_audit
+    engine.read_only_audit = True
+    try:
+        if isinstance(args, _ListContextTopics):
+            return _tool_list_context_topics(ctx), "list_context_topics"
+        cap = args.max_bytes
+        if "max_bytes" not in args.model_fields_set:
+            cap = min(cap, ctx.default_max_bytes)
+        if isinstance(args, _GetProfile):
+            return _tool_get_profile(ctx, cap), "get_profile"
+        if isinstance(args, _GetTopicBrief):
+            return _tool_get_topic_brief(ctx, args.topic, cap), args.topic
+        if isinstance(args, _SearchContext):
+            result = engine.search_work(args.query, max_results=args.max_results, max_bytes=cap)
+            return ctx.firewall.scrub(result.text, max_bytes=cap), args.query
+        raise ValueError("Unsupported tool")
+    finally:
+        engine.read_only_audit = audit_disabled
+
+
+def _call_tool(name: str, args: _ToolArgs, ctx: McpServerContext) -> tuple[str, bool]:
+    engine = ctx.engine
+    result: SafePullResult
+    if isinstance(args, _SearchFacet):
+        result = engine.search_facet(**args.model_dump())
+    elif isinstance(args, _SearchWork):
+        result = engine.search_work(**args.model_dump())
+    elif isinstance(args, _FetchWork):
+        result = engine.fetch_work(**args.model_dump())
+    elif isinstance(args, _FetchFacet):
+        result = engine.fetch_facet(**args.model_dump())
+    elif isinstance(args, (_LegacyRequest, _ListContextTopics)):
+        output, key = _legacy_tool(args, ctx)
+        _record_audit(ctx, name, key, output)
+        return output.scrubbed_text, False
     else:
-        lines.append("- (none)")
-
-    raw_text = "\n".join(lines)
-    return (
-        ctx.firewall.scrub(raw_text, max_bytes=ctx.default_max_bytes),
-        hash_query("list_context_topics"),
-    )
+        raise ValueError("Unsupported tool")
+    return result.text, result.error is not None
 
 
-def _record_audit(
-    ctx: McpServerContext,
-    *,
-    tool: str,
-    query_hash: str,
-    result: FirewallResult,
-) -> None:
-    if ctx.read_only_audit:
-        return
-    ctx.firewall.audit_log(
-        ctx.vault_dir,
-        tool=tool,
-        query_hash=query_hash,
-        bytes_out=result.bytes_out,
-        redactions=result.redaction_counts,
-        alias_hits=result.alias_hits,
-    )
+def _record_audit(ctx: McpServerContext, name: str, key: str, output: FirewallResult) -> None:
+    if not ctx.read_only_audit:
+        ctx.firewall.audit_log(
+            ctx.vault_dir,
+            tool=name,
+            query_hash=hash_query(key),
+            bytes_out=output.bytes_out,
+            redactions=output.redaction_counts,
+            alias_hits=output.alias_hits,
+        )
 
 
 def _handle_tools_call(
@@ -552,50 +314,25 @@ def _handle_tools_call(
     if not isinstance(params, dict):
         return _jsonrpc_error(req_id, -32602, "Invalid params: expected object.")
 
-    tool_name = params.get("name")
-    if not isinstance(tool_name, str) or tool_name not in _TOOL_NAMES:
-        return _jsonrpc_error(req_id, -32602, f"Invalid params: unknown tool {tool_name!r}.")
-
-    arguments = params.get("arguments")
-    if arguments is None:
-        arguments = {}
-    if not isinstance(arguments, dict):
-        return _jsonrpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object.")
+    name = params.get("name")
+    if not isinstance(name, str) or name not in _TOOLS:
+        return _jsonrpc_error(req_id, -32602, "Invalid params: unknown tool.")
+    try:
+        args = _TOOLS[name].model_validate(params.get("arguments", {}))
+    except ValidationError:
+        return _jsonrpc_error(req_id, -32602, f"Invalid parameters for {name}.")
 
     try:
-        if tool_name == "search_context":
-            fw_result, q_hash = _tool_search_context(arguments, ctx)
-        elif tool_name == "get_profile":
-            fw_result, q_hash = _tool_get_profile(arguments, ctx)
-        elif tool_name == "get_topic_brief":
-            fw_result, q_hash = _tool_get_topic_brief(arguments, ctx)
-        else:
-            fw_result, q_hash = _tool_list_context_topics(arguments, ctx)
-    except ValueError as exc:
-        return _jsonrpc_error(req_id, -32602, f"Invalid params: {exc}")
-    except Exception as exc:
-        scrubbed_err = ctx.firewall.scrub(f"Tool execution error: {exc}", max_bytes=1024)
-        _record_audit(
-            ctx,
-            tool=tool_name,
-            query_hash=hash_query(f"error:{tool_name}"),
-            result=scrubbed_err,
-        )
-        return _jsonrpc_result(
-            req_id,
-            {
-                "content": [{"type": "text", "text": scrubbed_err.scrubbed_text}],
-                "isError": True,
-            },
-        )
+        text, failed = _call_tool(name, args, ctx)
+    except Exception:
+        # Index, policy and parsing errors can contain private paths or source text.
+        error = ctx.firewall.scrub("Tool execution failed.", max_bytes=1024)
+        _record_audit(ctx, name, f"error:{name}", error)
+        text, failed = error.scrubbed_text, True
 
-    _record_audit(ctx, tool=tool_name, query_hash=q_hash, result=fw_result)
     return _jsonrpc_result(
         req_id,
-        {
-            "content": [{"type": "text", "text": fw_result.scrubbed_text}],
-            "isError": False,
-        },
+        {"content": [{"type": "text", "text": text}], "isError": failed},
     )
 
 
@@ -665,25 +402,28 @@ def serve_mcp_stdio(
     err_stream.write("yourcontext-firewall MCP server ready\n")
     err_stream.flush()
 
-    for raw_line in in_stream:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError as exc:
-            err_stream.write(f"JSON parse error: {exc}\n")
-            err_stream.flush()
-            resp: dict[str, Any] | None = _jsonrpc_error(None, -32700, "Parse error.")
-        else:
-            if not isinstance(parsed, dict):
-                resp = _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object.")
+    try:
+        for raw_line in in_stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                err_stream.write(f"JSON parse error: {exc}\n")
+                err_stream.flush()
+                resp: dict[str, Any] | None = _jsonrpc_error(None, -32700, "Parse error.")
             else:
-                resp = handle_jsonrpc_message(parsed, ctx)
+                if not isinstance(parsed, dict):
+                    resp = _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object.")
+                else:
+                    resp = handle_jsonrpc_message(parsed, ctx)
 
-        if resp is not None:
-            out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out_stream.flush()
+            if resp is not None:
+                out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                out_stream.flush()
+    finally:
+        ctx.engine.close()
 
 
 def generate_client_config(vault_dir: Path) -> dict[str, Any]:

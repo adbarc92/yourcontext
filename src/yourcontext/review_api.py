@@ -19,7 +19,7 @@ from typing import Any
 import yaml
 
 from yourcontext.models import Claim
-from yourcontext.vault import VaultPaths, resolve_vault_paths
+from yourcontext.vault import VaultPaths, resolve_existing_vault_paths
 
 __all__ = [
     "ReviewError",
@@ -67,7 +67,7 @@ class ReviewError(ValueError):
 
 
 def _vault_paths(vault_dir: Path) -> VaultPaths:
-    paths = resolve_vault_paths(vault_dir)
+    paths = resolve_existing_vault_paths(vault_dir)
     if not paths.config_path.is_file():
         raise ReviewError(
             f"No yourcontext vault found at {paths.root}. Organize your exports first."

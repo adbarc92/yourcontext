@@ -275,7 +275,8 @@ Prefer full control? Every stage is its own command and can be re-run independen
 | `yourcontext extract --vault <vault> [--tiers A,B] [--limit N]` | 3a | Resumable claim extraction into `.yourcontext/claims.jsonl` | Yes |
 | `yourcontext synthesize --vault <vault> [--no-llm]` | 3b | Merge claims into `20_context/` + review queues in `90_review/` | Optional |
 | `yourcontext export --vault <vault> [--format all]` | 4 | Budgeted `CLAUDE.md` / `AGENTS.md` / `context-bundle.md` | No |
-| `yourcontext index --vault <vault> [--rebuild] [--embed]` | v2 | Sync persistent SQLite FTS5 search index (+ optional loopback semantic embeddings for hybrid RRF search) | Optional (`--embed`) |
+| `yourcontext index --vault <vault> [--rebuild] [--embed] [--subspace]` | v2 | Sync persistent SQLite FTS5 search index (+ optional loopback semantic embeddings for hybrid RRF search, and optional Layer 2 atom embeddings with `--subspace`) | Optional (`--embed`) |
+| `yourcontext pull search\|fetch\|sensitive-search\|sensitive-fetch\|reset-budget` | v2 | Governed SafePull retrieval: opaque `UNIT-` handles, scrubbed atoms, strict local byte caps ([details](#-governed-safepull-yourcontext-pull)) | Optional (`--mode distill`) |
 | `yourcontext brief <topic> --vault <vault> [--hybrid] [--max-bytes 12000]` | v2 | Compile a scrubbed, share-safe portable Markdown brief for `<topic>` to stdout | Optional (`--hybrid`) |
 | `yourcontext profile --vault <vault> [--tiers A,B] [--local-llm]` | v2 | Build a deterministic, zero-leak Expertise & Interests profile (`profile.share-safe.md`, `profile.private.md`, `profile.json`) | Optional (`--local-llm`) |
 | `yourcontext mcp --vault <vault> [--print-config] [--max-bytes 12000]` | v2 | Run the zero-leak local MCP JSON-RPC stdio firewall server (or print `mcpServers` config) | No |
@@ -346,6 +347,45 @@ yourcontext mcp --vault ~/yourcontext-vault --print-config
 
 ---
 
+## 🛡️ Governed SafePull: `yourcontext pull`
+
+`yourcontext pull` hands an assistant small, scrubbed pieces of your vault ("atoms") instead
+of whole documents. Results carry opaque `UNIT-xxxxxxxx` handles, a coarse date, layer/tier,
+compartment, and epistemic role. Titles, file names, and vault paths are never printed.
+
+```bash
+yourcontext pull --set-default-vault ~/yourcontext-vault   # saved locally, never echoed
+yourcontext pull search "sqlite indexing decisions" --epistemic decision
+yourcontext pull fetch UNIT-1a2b3c4d
+yourcontext pull sensitive-search "Q1 goals" --compartment personal --epistemic goal
+yourcontext pull sensitive-fetch UNIT-5e6f7a8b --compartment personal --mode distill
+yourcontext pull reset-budget
+```
+
+- **Work vs. sensitive split.** `search` / `fetch` only return work atoms. Anything classified
+  into a sensitive compartment (for example `personal`) needs `sensitive-search` /
+  `sensitive-fetch` with an explicit `--compartment`. Psychological content, secrets, and
+  high quasi-identifier atoms stay withheld, and only the reason counts are reported.
+- **Budgets.** `--max-bytes` is clamped by policy and hard ceilings. A per-session
+  quasi-identifier budget limits how much identifying detail can be pulled. `reset-budget`
+  starts a new session. `--read-only-audit` skips audit and budget writes.
+- **Policy file.** `.yourcontext/safe-pull.toml` sets budgets (`[budgets]`), classification
+  globs and extra terms (`[classification]`), and the optional layers below.
+- **Layer 2 (optional).** `yourcontext index --embed --subspace` (or
+  `[layer2_subspace] enabled = true`) embeds atoms and builds psych/bio prototype subspaces
+  with your loopback embedding model, so atoms near those subspaces are rejected even when
+  no keyword matches.
+- **Layer 3 (optional).** `sensitive-fetch --mode distill` (or `[layer3_distill] enabled =
+  true`) has your loopback LLM minimize already-cleansed atoms into a short answer. A
+  deterministic post-verifier re-checks the output before it is returned.
+
+**MCP split permissions.** `yourcontext mcp` exposes the same gates as tools. Auto-approve
+`search_work`, `fetch_work`, `list_context_topics`, and `get_profile`. Keep `search_facet` and
+`fetch_facet` behind a one-click approval in your client. `yourcontext mcp --print-config`
+includes this split as an `approvalGuidance` block next to `mcpServers`.
+
+---
+
 ## 🔎 Surgical topic queries: `yourcontext query`
 
 Sometimes you don't want your whole context, just everything you ever said about **one
@@ -403,10 +443,11 @@ yourcontext query --vault $Vault --spec garden.yaml --local-llm
 | `--base-url <url>` / `--model <id>` | vault config | Override the LLM endpoint and model. Non-loopback URLs are rejected with exit code 2 |
 | `--allow-llm-fallback` | off | If the local LLM fails, still write the deterministic brief instead of erroring |
 | `--init-spec` | - | Print a starter QuerySpec YAML to stdout and exit |
+| `--min-score <float>` | `2.0` (spec default) | Drop matched documents scoring below this threshold |
 | `--log-only` | off | Send all detail to `.yourcontext/logs/` and print only one JSON line of aggregate counts |
 
 With `--spec`, any of `--terms`, `--boost`, `--penalize`, `--sources`, `--tiers`, `--since`,
-`--until`, or `--slug` overrides the matching value in the file.
+`--until`, `--min-score`, or `--slug` overrides the matching value in the file.
 
 **What the share-safe brief guarantees** (with the default `privacy` settings):
 

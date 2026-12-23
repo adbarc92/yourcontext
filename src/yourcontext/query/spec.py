@@ -256,18 +256,25 @@ def load_query_spec(path: Path) -> QuerySpec:
 def build_cli_query_spec(
     *,
     slug: str | None = None,
-    terms: list[str] | None = None,
+    terms: str | list[str] | None = None,
     boost: list[str] | None = None,
     penalize: list[str] | None = None,
     sources: list[str] | None = None,
     tiers: list[SignalTier] | None = None,
     since: str | None = None,
     until: str | None = None,
+    min_score: float | None = None,
     base_spec: QuerySpec | None = None,
 ) -> QuerySpec:
     """Construct a QuerySpec from CLI flags, optionally overriding a loaded base_spec."""
+    if isinstance(terms, str):
+        terms = [terms]
+    anchors = [WeightedTerm(term=t, weight=3.0) for t in (terms or [])]
+    scoring = base_spec.scoring.model_dump() if base_spec is not None else {}
+    if min_score is not None:
+        scoring["min_score"] = min_score
+
     if base_spec is None:
-        anchors = [WeightedTerm(term=t, weight=1.0) for t in (terms or [])]
         boosters = [WeightedTerm(term=t, weight=1.0) for t in (boost or [])]
         penalties = [WeightedTerm(term=t, weight=-1.0) for t in (penalize or [])]
         resolved_slug = (
@@ -275,6 +282,7 @@ def build_cli_query_spec(
         )
         return QuerySpec(
             slug=resolved_slug,
+            scoring=QueryScoring.model_validate(scoring),
             scope=QueryScope(
                 include_archive_subdirs=list(sources) if sources is not None else [],
                 tiers=list(tiers) if tiers is not None else _default_tiers(),
@@ -304,11 +312,8 @@ def build_cli_query_spec(
     )
 
     base_matching = base_spec.matching
-    anchors = (
-        [WeightedTerm(term=t, weight=1.0) for t in terms]
-        if terms is not None
-        else [t.model_copy() for t in base_matching.anchors]
-    )
+    if terms is None:
+        anchors = [t.model_copy() for t in base_matching.anchors]
     min_anchor_hits = (
         min(base_matching.min_anchor_hits, len(anchors))
         if terms is not None and anchors
@@ -339,7 +344,7 @@ def build_cli_query_spec(
         intent=base_spec.intent,
         scope=scope,
         matching=matching,
-        scoring=base_spec.scoring.model_copy(deep=True),
+        scoring=QueryScoring.model_validate(scoring),
         extraction=base_spec.extraction.model_copy(deep=True),
         privacy=base_spec.privacy.model_copy(deep=True),
         synthesis=base_spec.synthesis.model_copy(deep=True),

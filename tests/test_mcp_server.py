@@ -257,6 +257,10 @@ def test_mcp_protocol_lifecycle_and_errors(tmp_path: Path) -> None:
     assert list_resp is not None
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
     assert tool_names == [
+        "search_work",
+        "fetch_work",
+        "search_facet",
+        "fetch_facet",
         "search_context",
         "get_profile",
         "get_topic_brief",

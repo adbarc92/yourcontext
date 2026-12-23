@@ -22,6 +22,15 @@ from yourcontext.llm import LlmClientError, LocalLlmClient
 from yourcontext.models import Claim, SignalTier, parse_frontmatter_doc
 from yourcontext.query.sanitize import RedactionCounts, sanitize_text
 from yourcontext.query.spec import QueryPrivacy
+from yourcontext.safe_pull import (
+    AtomClassification,
+    SafePullPolicy,
+    atomize_claim,
+    atomize_unit_text,
+    classify_atom,
+    classify_document_atoms,
+    load_safe_pull_policy,
+)
 from yourcontext.security import LoopbackError, validate_loopback_url
 from yourcontext.vault import resolve_existing_vault_paths
 
@@ -294,6 +303,7 @@ class ProfileOptions(BaseModel):
     extra_redact_terms: list[str] = Field(default_factory=list)
     max_share_safe_bytes: int = Field(default=16384, ge=1)
     use_local_llm: bool = False
+    work_only: bool = False
     base_url: str | None = None
     model: str | None = None
 
@@ -652,13 +662,63 @@ def _normalize_tier(raw: object) -> SignalTier:
     return "B"
 
 
+def _clean_work(cls: AtomClassification) -> bool:
+    return cls.domain_compartment == "work" and cls.psych_shield == "NONE"
+
+
+def _work_body(body: str, title: str, relpath: str, layer: str, policy: SafePullPolicy) -> str:
+    # Frontmatter has already been parsed. A leading Markdown rule isn't another header.
+    atoms = atomize_unit_text("\n" + body)
+    classes = classify_document_atoms(
+        atoms, doc_text=body, doc_title=title, relpath=relpath, layer=layer, policy=policy
+    )
+    return "\n".join(
+        atom.text for atom, cls in zip(atoms, classes, strict=True) if _clean_work(cls)
+    )
+
+
+def _supported_labels(labels: tuple[str, ...], evidence: str) -> tuple[str, ...]:
+    """Keep only labels found as full terms in the retained work evidence."""
+    return tuple(
+        label
+        for label in labels
+        if label and re.search(rf"(?<!\w){re.escape(label)}(?!\w)", evidence, re.IGNORECASE)
+    )
+
+
 def _scan_vault_for_profile(
     vault_dir: Path,
     allowed_tiers: frozenset[str],
+    *,
+    work_only: bool = False,
 ) -> tuple[list[_ScannedProfileDoc], list[_ScannedProfileClaim]]:
     """Read-only scan of `20_context/`, `<meta>/claims.jsonl`, and `10_archive/`."""
     paths = resolve_existing_vault_paths(vault_dir)
+    policy = load_safe_pull_policy(vault_dir) if work_only else None
     docs: list[_ScannedProfileDoc] = []
+
+    def scan_content(
+        meta: dict[str, Any], body: str, path: Path, relpath: str, layer: str
+    ) -> tuple[str, str, str, tuple[str, ...], tuple[str, ...], float] | None:
+        prose, headings, code_ratio = _extract_body_structure(body)
+        title = str(meta.get("title") or "").strip()
+        if not title and headings:
+            title = headings[0]
+        if not title:
+            title = path.stem.replace("-", " ").replace("_", " ").strip()
+        tags = _extract_tags(meta)
+        if policy is not None:
+            body = _work_body(body, title, relpath, layer, policy)
+            if not body.strip():
+                return None
+            prose = body
+            _, _, code_ratio = _extract_body_structure(body)
+            # Metadata is also a source of domain names. Only retain labels supported
+            # by the surviving text, never labels from a discarded part of the document.
+            title = title if _supported_labels((title,), body) else ""
+            headings = _supported_labels(headings, body)
+            tags = _supported_labels(tags, body)
+        return title, prose, body, headings, tags, code_ratio
 
     # 1. Scan 20_context/**/*.md (Tier-A, highest weight)
     if paths.context_dir.is_dir():
@@ -670,16 +730,13 @@ def _scan_vault_for_profile(
             except OSError:
                 continue
             meta, body = _safe_parse_frontmatter(raw_text)
-            prose, headings, code_ratio = _extract_body_structure(body)
             relpath = md_path.relative_to(paths.root).as_posix()
+            content = scan_content(meta, body, md_path, relpath, "context")
+            if content is None:
+                continue
+            title, prose, body, headings, tags, _ = content
             rel_parts = md_path.relative_to(paths.context_dir).parts
             subdir = rel_parts[0] if len(rel_parts) > 1 else "root"
-
-            title = str(meta.get("title") or "").strip()
-            if not title and headings:
-                title = headings[0]
-            if not title:
-                title = md_path.stem.replace("-", " ").replace("_", " ").strip()
 
             ym = _parse_ym(meta.get("updated_at")) or _parse_ym(meta.get("created_at"))
             date_label = _format_ym(ym) if ym else "unknown"
@@ -696,7 +753,7 @@ def _scan_vault_for_profile(
                     source_subdir=subdir,
                     relpath=relpath,
                     title=title,
-                    tags=_extract_tags(meta),
+                    tags=tags,
                     signal_tier="A",
                     ym=ym,
                     date_label=date_label,
@@ -729,16 +786,13 @@ def _scan_vault_for_profile(
             if tier not in allowed_tiers:
                 continue
 
-            prose, headings, code_ratio = _extract_body_structure(body)
             relpath = md_path.relative_to(paths.root).as_posix()
+            content = scan_content(meta, body, md_path, relpath, "archive")
+            if content is None:
+                continue
+            title, prose, body, headings, tags, code_ratio = content
             rel_parts = md_path.relative_to(paths.archive_dir).parts
             subdir = rel_parts[0] if len(rel_parts) > 1 else "archive"
-
-            title = str(meta.get("title") or "").strip()
-            if not title and headings:
-                title = headings[0]
-            if not title:
-                title = md_path.stem.replace("-", " ").replace("_", " ").strip()
 
             ym = _parse_ym(meta.get("updated_at")) or _parse_ym(meta.get("created_at"))
             date_label = _format_ym(ym) if ym else "unknown"
@@ -758,7 +812,7 @@ def _scan_vault_for_profile(
                 source_subdir=subdir,
                 relpath=relpath,
                 title=title,
-                tags=_extract_tags(meta),
+                tags=tags,
                 signal_tier=tier,
                 ym=ym,
                 date_label=date_label,
@@ -799,6 +853,19 @@ def _scan_vault_for_profile(
                 claim = Claim.model_validate_json(stripped)
             except ValidationError:
                 continue
+            entities = tuple(claim.entities)
+            if policy is not None:
+                atom = atomize_claim(claim.statement, subject=claim.subject, kind=claim.kind)
+                classification = classify_atom(
+                    atom.text,
+                    relpath=paths.claims_path.relative_to(paths.root).as_posix(),
+                    layer="claims",
+                    policy=policy,
+                    claim_kind=claim.kind,
+                )
+                if not _clean_work(classification):
+                    continue
+                entities = _supported_labels(entities, atom.text)
             ym = _parse_ym(claim.valid_from) or _parse_ym(claim.extracted_at)
             claims.append(
                 _ScannedProfileClaim(
@@ -809,7 +876,7 @@ def _scan_vault_for_profile(
                     subject_kind=claim.subject_kind,
                     kind=claim.kind,
                     statement=claim.statement,
-                    entities=tuple(claim.entities),
+                    entities=entities,
                     confidence=claim.confidence,
                     ym=ym,
                 )
@@ -1170,7 +1237,7 @@ def build_profile(
     )
 
     generated_at = _utc_now_iso()
-    docs, claims = _scan_vault_for_profile(vault_dir, allowed_tiers)
+    docs, claims = _scan_vault_for_profile(vault_dir, allowed_tiers, work_only=opts.work_only)
     doc_id_to_handle, source_index = _assign_doc_handles(docs)
 
     all_months: list[tuple[int, int]] = [

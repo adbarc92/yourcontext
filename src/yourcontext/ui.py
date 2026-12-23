@@ -39,18 +39,20 @@ from types import TracebackType
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
+import yaml
+
 from yourcontext.config import RawMode
 from yourcontext.db import ManifestDB
 from yourcontext.detect import detect_local_runners
 from yourcontext.export import ExportResult, run_export
 from yourcontext.extract import run_extract
 from yourcontext.guides import EXPORTS_FOLDER_NAME, PROVIDER_GUIDES, check_cloud_sync_path
-from yourcontext.index import SearchIndex
+from yourcontext.index import FastSearchHit, SearchIndex, _build_fts5_query
 from yourcontext.ingest import run_ingest
 from yourcontext.llm import LlmClientError
 from yourcontext.llm_guides import LLM_SETUP_GUIDES, MODEL_RECOMMENDATIONS
 from yourcontext.mcp_server import generate_client_config
-from yourcontext.models import SignalTier
+from yourcontext.models import SignalTier, parse_frontmatter_doc
 from yourcontext.picker import open_in_file_manager, pick_files, pick_folder
 from yourcontext.privacy_firewall import (
     MCP_AUDIT_FILENAME,
@@ -214,7 +216,9 @@ def _body_choice(body: _Json, key: str, choices: tuple[str, ...], *, default: st
 
 
 def _query_str(req: _ApiRequest, key: str, *, field: str) -> str:
-    values = req.query.get(key)
+    values = req.query.get(key, [])
+    if key == "vault":
+        values = values + req.query.get("vault_dir", [])
     if not values or not values[0].strip():
         raise _ApiError(HTTPStatus.BAD_REQUEST, f"Please choose a {field}.")
     if len(values) > 1:
@@ -286,7 +290,7 @@ def _friendly_error(exc: BaseException) -> str:
 
 
 def _vault_status(vault: Path) -> _Json:
-    paths = resolve_vault_paths(vault)
+    paths = resolve_existing_vault_paths(vault)
     initialized = paths.config_path.is_file()
 
     total_rows = _sqlite_rows(paths.manifest_db_path, "SELECT COUNT(*) FROM archive_docs")
@@ -609,7 +613,7 @@ def _api_guides(app: LocalUiServer, req: _ApiRequest) -> _Response:
 
 def _api_defaults(app: LocalUiServer, req: _ApiRequest) -> _Response:
     try:
-        home = Path.home()
+        home = app.workspace_root or Path.home()
     except RuntimeError:
         home = Path.cwd()
     exports = home / EXPORTS_FOLDER_NAME
@@ -682,7 +686,7 @@ def _api_check_path(app: LocalUiServer, req: _ApiRequest) -> _Response:
     vault_initialized = False
     if kind == "vault" and is_dir:
         with contextlib.suppress(OSError):
-            vault_initialized = (path / ".yourcontext" / "config.toml").is_file()
+            vault_initialized = resolve_existing_vault_paths(path).config_path.is_file()
     return HTTPStatus.OK, {
         "path": str(absolute),
         "exists": exists,
@@ -838,7 +842,7 @@ def _api_preview(app: LocalUiServer, req: _ApiRequest) -> _Response:
         )
     vault = _to_path(_query_str(req, "vault", field="vault folder"), field="vault folder")
     try:
-        paths = resolve_vault_paths(vault)
+        paths = resolve_existing_vault_paths(vault)
         exports_dir = paths.exports_dir.resolve()
         target = (paths.exports_dir / filename).resolve()
     except OSError as exc:
@@ -906,7 +910,7 @@ def _review_errors() -> Iterator[None]:
 def _review_vault(raw: str) -> Path:
     vault = _to_path(raw, field="vault folder")
     try:
-        initialized = resolve_vault_paths(vault).config_path.is_file()
+        initialized = resolve_existing_vault_paths(vault).config_path.is_file()
     except (OSError, ValueError) as exc:
         raise _ApiError(HTTPStatus.BAD_REQUEST, f"Can't read that vault: {exc}") from exc
     if not initialized:
@@ -918,7 +922,8 @@ def _review_vault(raw: str) -> Path:
 
 
 def _body_vault(body: _Json) -> Path:
-    return _review_vault(_require_str(body, "vault", field="vault folder"))
+    key = "vault" if "vault" in body else "vault_dir"
+    return _review_vault(_require_str(body, key, field="vault folder"))
 
 
 def _body_str_list(body: _Json, key: str, *, required: bool, what: str) -> list[str] | None:
@@ -1037,12 +1042,12 @@ def _api_review_apply(app: LocalUiServer, req: _ApiRequest) -> _Response:
 
 
 def _coarsen_month(date_str: str | None) -> str:
-    if not date_str:
-        return "unknown"
-    stripped = date_str.strip()
-    if len(stripped) >= 7 and stripped[4] == "-":
-        return stripped[:7]
-    return "unknown"
+    match = re.match(r"[0-9]{4}-(?:0[1-9]|1[0-2])\b", (date_str or "").strip())
+    return match[0] if match else "unknown"
+
+
+def _share_heading(handle: str, layer: str, tier: str, month: str) -> str:
+    return f"### [{handle}] (layer={layer}, tier={tier}, date={month})"
 
 
 def _workspace_vault(raw: str) -> Path:
@@ -1104,6 +1109,32 @@ def _body_query_limit(body: _Json, *, default: int = 12, max_value: int = 50) ->
     return raw
 
 
+def _matching_questions(
+    idx: SearchIndex, hits: Sequence[FastSearchHit], query: str
+) -> dict[int, str]:
+    """Keep the matching question when document deduplication selects its answer."""
+    answers = [h.unit_rowid for h in hits if h.role in ("Assistant", "Model")]
+    if not answers:
+        return {}
+    expression = _build_fts5_query(query, strip_stopwords=True)
+    if not expression:
+        return {}
+    placeholders = ",".join("?" for _ in answers)
+    rows = idx._get_conn(readonly=True).execute(
+        f"""
+        SELECT a.unit_rowid, snippet(units_fts, 1, '', '', '...', 24)
+        FROM indexed_units AS a
+        JOIN indexed_units AS q ON q.relpath = a.relpath AND q.doc_id = a.doc_id
+            AND q.unit_idx = a.unit_idx - 1
+        JOIN units_fts ON units_fts.rowid = q.unit_rowid
+        WHERE a.unit_rowid IN ({placeholders}) AND q.role IN ('Human', 'User')
+            AND units_fts MATCH ?
+        """,
+        (*answers, f"processed_text : ({expression})"),
+    )
+    return dict(rows)
+
+
 def _api_query(app: LocalUiServer, req: _ApiRequest) -> _Response:
     body = req.body
     vault = _body_workspace_vault(body)
@@ -1127,6 +1158,7 @@ def _api_query(app: LocalUiServer, req: _ApiRequest) -> _Response:
             )
         else:
             raw_hits = idx.search_fast(query_text, limit=limit, tiers=tiers)
+        questions = _matching_questions(idx, raw_hits, query_text)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     firewall = PrivacyFirewall.for_vault(vault)
@@ -1144,19 +1176,20 @@ def _api_query(app: LocalUiServer, req: _ApiRequest) -> _Response:
     brief_sections: list[str] = []
 
     for i, hit in enumerate(raw_hits, start=1):
-        title_fw = firewall.scrub(hit.title, max_bytes=512)
-        snippet_fw = firewall.scrub(hit.snippet, max_bytes=2048)
+        handle = f"HIT-{i:03d}"
+        question = questions.get(hit.unit_rowid)
+        snippet = f"{question}\n{hit.snippet}" if question else hit.snippet
+        snippet_fw = firewall.scrub(snippet, max_bytes=2048)
         month = _coarsen_month(hit.updated_at)
 
-        for fw_res in (title_fw, snippet_fw):
-            for key, count in fw_res.redaction_counts.items():
-                redaction_totals[key] = redaction_totals.get(key, 0) + count
-            redaction_totals["alias_hits"] += fw_res.alias_hits
+        for key, count in snippet_fw.redaction_counts.items():
+            redaction_totals[key] = redaction_totals.get(key, 0) + count
+        redaction_totals["alias_hits"] += snippet_fw.alias_hits
 
         hits_out.append(
             {
-                "handle": f"HIT-{i:03d}",
-                "title": title_fw.scrubbed_text,
+                "handle": handle,
+                "title": f"[{handle}]",
                 "layer": hit.layer,
                 "tier": hit.tier,
                 "month": month,
@@ -1164,10 +1197,8 @@ def _api_query(app: LocalUiServer, req: _ApiRequest) -> _Response:
                 "snippet": snippet_fw.scrubbed_text,
             }
         )
-        brief_sections.append(
-            f"### [HIT-{i:03d}] {title_fw.scrubbed_text} "
-            f"(layer={hit.layer}, tier={hit.tier}, date={month})\n{snippet_fw.scrubbed_text}"
-        )
+        heading = _share_heading(handle, hit.layer, hit.tier, month)
+        brief_sections.append(f"{heading}\n{snippet_fw.scrubbed_text}")
 
     if brief_sections:
         raw_brief = (
@@ -1268,8 +1299,9 @@ def _api_mcp_config(app: LocalUiServer, req: _ApiRequest) -> _Response:
     }
 
 
-_BRIEF_WORD_RE = re.compile(r"[a-z0-9]{2,}")
-_FRONTMATTER_STRIP_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+_BRIEF_WORD_RE = re.compile(r"\w+")
+_CONTEXT_COMMENT_RE = re.compile(r"<!--\s*yourcontext:.*?-->", re.IGNORECASE | re.DOTALL)
+_CONTEXT_TITLE_RE = re.compile(r"^ {0,3}#[ \t]+.*$", re.MULTILINE)
 
 
 def _body_brief_max_bytes(body: _Json, *, default: int = 12000) -> int:
@@ -1294,39 +1326,50 @@ def _api_brief(app: LocalUiServer, req: _ApiRequest) -> _Response:
 
     with SearchIndex(vault) as idx:
         idx.sync()
+        # Curated context is matched against bodies below. Index search also matches titles.
+        layers = ("archive", "claims")
         if hybrid:
             hits = idx.search_hybrid(
                 topic,
+                layers=layers,
                 base_url=base_url,
                 model=model,
                 limit=12,
             )
         else:
-            hits = idx.search_fast(topic, limit=12)
+            hits = idx.search_fast(topic, layers=layers, limit=12)
 
     paths = resolve_existing_vault_paths(vault)
     context_sections: list[str] = []
-    tokens = set(_BRIEF_WORD_RE.findall(topic.lower()))
+    tokens = set(_BRIEF_WORD_RE.findall(topic.casefold()))
     if paths.context_dir.is_dir() and tokens:
         scored: list[tuple[int, str, str]] = []
         for md_path in sorted(paths.context_dir.rglob("*.md")):
             if not md_path.is_file():
                 continue
             raw_text = md_path.read_text(encoding="utf-8", errors="replace")
-            content = _FRONTMATTER_STRIP_RE.sub("", raw_text).strip()
+            try:
+                meta, body_text = parse_frontmatter_doc(raw_text)
+            except yaml.YAMLError:
+                # Never fall back to sharing an unparsed header.
+                continue
+            content = _CONTEXT_COMMENT_RE.sub(" ", body_text).strip()
+            score = len(tokens.intersection(_BRIEF_WORD_RE.findall(content.casefold())))
+            if not score:
+                continue
+            # The index can use an H1 as the document title. Match it but don't share it.
+            content = _CONTEXT_TITLE_RE.sub("", content).strip()
             if not content:
                 continue
-            haystack = f"{md_path.stem.lower()} {content.lower()}"
-            score = sum(1 for tok in tokens if tok in haystack)
-            if score > 0:
-                excerpt = content[:1500].rstrip()
-                if len(content) > 1500:
-                    excerpt += "\n..."
-                label = md_path.stem.replace("-", " ").replace("_", " ").title()
-                scored.append((score, label, excerpt))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        for idx_num, (_score, label, excerpt) in enumerate(scored[:5], start=1):
-            context_sections.append(f"### [CTX-{idx_num:03d}] {label}\n{excerpt}")
+            excerpt = content[:1500].rstrip()
+            if len(content) > 1500:
+                excerpt += "\n..."
+            month = _coarsen_month(str(meta.get("updated_at", "")))
+            scored.append((score, month, excerpt))
+        scored.sort(key=lambda item: -item[0])
+        for idx_num, (_score, month, excerpt) in enumerate(scored[:5], start=1):
+            heading = _share_heading(f"CTX-{idx_num:03d}", "context", "A", month)
+            context_sections.append(f"{heading}\n{excerpt}")
 
     parts: list[str] = [f"# Portable AI Brief: {topic}", ""]
     if context_sections:
@@ -1339,11 +1382,8 @@ def _api_brief(app: LocalUiServer, req: _ApiRequest) -> _Response:
         parts.append("")
         for idx_num, hit in enumerate(hits, start=1):
             month = _coarsen_month(hit.updated_at)
-            parts.append(
-                f"### [HIT-{idx_num:03d}] {hit.title} "
-                f"(layer={hit.layer}, tier={hit.tier}, date={month})\n"
-                f"{hit.snippet}\n"
-            )
+            heading = _share_heading(f"HIT-{idx_num:03d}", hit.layer, hit.tier, month)
+            parts.append(f"{heading}\n{hit.snippet}\n")
 
     if not context_sections and not hits:
         parts.append("_No matching context or archive hits found for this topic._")
@@ -1353,6 +1393,7 @@ def _api_brief(app: LocalUiServer, req: _ApiRequest) -> _Response:
     fw_result = firewall.scrub(raw_markdown, max_bytes=max_bytes)
 
     return HTTPStatus.OK, {
+        "brief": fw_result.scrubbed_text,
         "brief_markdown": fw_result.scrubbed_text,
         "bytes_out": fw_result.bytes_out,
         "redactions": fw_result.redaction_counts,
@@ -1398,6 +1439,7 @@ _ROUTES: dict[tuple[str, str], Callable[[LocalUiServer, _ApiRequest], _Response]
     ("GET", "/api/preview"): _api_preview,
     ("GET", "/api/llm-guides"): _api_llm_guides,
     ("GET", "/api/review"): _api_review,
+    ("GET", "/api/review/summary"): _api_review,
     ("POST", "/api/review/resolve"): _api_review_resolve,
     ("POST", "/api/review/reject"): _api_review_reject,
     ("POST", "/api/review/promote"): _api_review_promote,
@@ -1592,9 +1634,10 @@ class _UiRequestHandler(BaseHTTPRequestHandler):
 class LocalUiServer:
     """Loopback-only (127.0.0.1) local web UI server with a per-launch auth token."""
 
-    def __init__(self, *, port: int = 0) -> None:
+    def __init__(self, *, port: int = 0, workspace_root: Path | None = None) -> None:
         if not 0 <= port <= 65535:
             raise ValueError(f"Port must be between 0 and 65535, got {port}.")
+        self.workspace_root = workspace_root
         self._auth_token = secrets.token_urlsafe(32)
         self._index_template = _load_index_template()
         self.jobs = _JobManager()
@@ -1614,6 +1657,9 @@ class LocalUiServer:
     @property
     def auth_token(self) -> str:
         return self._auth_token
+
+    base_url = url
+    token = auth_token
 
     def render_index(self) -> str:
         return self._index_template.replace(TOKEN_PLACEHOLDER, self._auth_token)

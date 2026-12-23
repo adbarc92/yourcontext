@@ -6,6 +6,7 @@ Measures wall time (median/p95), throughput, and peak tracemalloc memory across:
   3. Stage 3b:  deterministic synthesize (600 claims, dense conflict/supersede groups)
   4. Stage 4:   budgeted export (250 context files across claude/agents/bundle)
   5. Query:     scan_vault + score_and_extract + render_and_write_outputs (800 docs, 600 claims)
+  6. Index:     cold unit and atom sync, warm FTS5 and safe-pull searches
 
 All fixtures are 100% synthetic and deterministic (zero external/private vault data).
 """
@@ -20,6 +21,7 @@ import tempfile
 import time
 import tracemalloc
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +41,13 @@ from yourcontext.query.spec import (
     QuerySpec,
     WeightedTerm,
 )
+from yourcontext.safe_pull import SafePullEngine
 from yourcontext.synthesize import run_synthesize
 from yourcontext.tier import run_tier
 from yourcontext.triage import run_triage
 from yourcontext.vault import init_vault
 
-# Ratchet ceilings (milliseconds, median wall time, ~2.7x-3x above verified post-opt floor).
+# Ratchet ceilings in milliseconds of median wall time.
 CEILINGS_MS: dict[str, float | None] = {
     "ingest_zip": 2500.0,
     "tier_dedupe": 2500.0,
@@ -53,8 +56,11 @@ CEILINGS_MS: dict[str, float | None] = {
     "query_scan": 1800.0,
     "query_score": 1500.0,
     "query_render": 100.0,
-    "index_sync": 5000.0,
+    # Schema v2 builds both indexes in one cold sync (~4.3 s on the synthetic vault).
+    "index_sync": 10000.0,
+    "atom_index_sync": 10000.0,
     "index_fts_search": 50.0,
+    "safe_pull_search": 25.0,
 }
 
 
@@ -453,7 +459,7 @@ def main() -> int:
         assert render_res.redaction_counts.emails > 0
         assert render_res.redaction_counts.url_queries > 0
 
-        # 6. Persistent FTS5 Search Index: full sync + warm FTS5 search
+        # 6. Each fresh sync builds both indexes, so both throughput rows use the same runs.
         def _run_index_sync_bench() -> Any:
             db_path = vault / ".yourcontext" / "search.sqlite"
             for sidecar in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
@@ -469,6 +475,8 @@ def main() -> int:
         assert idx_sync_res.claims_indexed == 600, f"Unexpected claims_indexed: {idx_sync_res}"
 
         with SearchIndex(vault) as warm_idx:
+            atom_count = sum(warm_idx.get_compartment_counts().values())
+            assert atom_count > 0, "Expected indexed atoms after cold sync"
             fts_med, fts_p95, fts_mem, fts_hits = _time_fn(
                 lambda: warm_idx.search_fast(
                     "telemetry pipeline benchmark",
@@ -478,6 +486,17 @@ def main() -> int:
                 iterations=5,
             )
         assert len(fts_hits) > 0, "Expected warm FTS5 hits"
+
+        with closing(SafePullEngine(vault)) as engine:
+
+            def _run_safe_pull_search() -> int:
+                result = engine.search_work("benchmark latency optimization")
+                assert result.error is None, f"Safe-pull search failed: {result.error}"
+                assert result.handles, "Expected safe-pull hits"
+                return len(result.handles)
+
+            # _time_fn warms the engine once before timing five calls on the same session.
+            pull_med, pull_p95, pull_mem, _ = _time_fn(_run_safe_pull_search, iterations=5)
 
         results = {
             "ingest_zip": (
@@ -528,11 +547,23 @@ def main() -> int:
                 idx_sync_mem,
                 f"{idx_sync_res.units_indexed / (idx_sync_med / 1000):.1f} units/s",
             ),
+            "atom_index_sync": (
+                idx_sync_med,
+                idx_sync_p95,
+                idx_sync_mem,
+                f"{atom_count / (idx_sync_med / 1000):.1f} atoms/s",
+            ),
             "index_fts_search": (
                 fts_med,
                 fts_p95,
                 fts_mem,
                 f"{1000.0 / fts_med:.1f} q/s" if fts_med > 0 else "inf q/s",
+            ),
+            "safe_pull_search": (
+                pull_med,
+                pull_p95,
+                pull_mem,
+                f"{1000.0 / pull_med:.1f} q/s" if pull_med > 0 else "inf q/s",
             ),
         }
 
@@ -585,14 +616,14 @@ def main() -> int:
 
         print("=== yourcontext Whole-Pipeline Stress Benchmark ===")
         print(
-            f"{'Stage':<15} {'Median(ms)':>11} {'p95(ms)':>10} "
+            f"{'Stage':<16} {'Median(ms)':>11} {'p95(ms)':>10} "
             f"{'Peak(KiB)':>10} {'Throughput':>16} {'Ceiling(ms)':>12}"
         )
         failures: list[str] = []
         for stage, (med, p95, mem, tput) in results.items():
             ceil = CEILINGS_MS.get(stage)
             ceil_str = f"{ceil:.1f}" if ceil is not None else "n/a"
-            print(f"{stage:<15} {med:11.2f} {p95:10.2f} {mem:10d} {tput:>16} {ceil_str:>12}")
+            print(f"{stage:<16} {med:11.2f} {p95:10.2f} {mem:10d} {tput:>16} {ceil_str:>12}")
             if ceil is not None and med > ceil:
                 failures.append(f"{stage}: median {med:.2f}ms > ceiling {ceil:.1f}ms")
 

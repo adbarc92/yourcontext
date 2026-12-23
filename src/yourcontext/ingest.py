@@ -15,12 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from yourcontext.adapters import NormalizedDoc, SourceAdapter
-from yourcontext.adapters.anthropic import AnthropicExportAdapter
-from yourcontext.adapters.chatgpt import ChatGPTExportAdapter
-from yourcontext.adapters.claude_code import ClaudeCodeAdapter
-from yourcontext.adapters.documents import DocumentArtifactAdapter
-from yourcontext.adapters.gemini import GeminiTakeoutAdapter
+from yourcontext.adapters import NormalizedDoc, SourceAdapter, get_default_adapters
 from yourcontext.config import RawMode, load_config
 from yourcontext.db import ArchiveDocRow, ManifestDB, ManifestEntry
 from yourcontext.models import ArchiveFrontmatter, estimate_tokens_text, render_frontmatter_doc
@@ -28,13 +23,7 @@ from yourcontext.progress import ProgressCallback
 from yourcontext.triage import _is_zip_slip
 from yourcontext.vault import VaultPaths, resolve_vault_paths
 
-DEFAULT_ADAPTERS: tuple[SourceAdapter, ...] = (
-    AnthropicExportAdapter(),
-    ClaudeCodeAdapter(),
-    ChatGPTExportAdapter(),
-    GeminiTakeoutAdapter(),
-    DocumentArtifactAdapter(),
-)
+DEFAULT_ADAPTERS: tuple[SourceAdapter, ...] = tuple(get_default_adapters())
 
 _BINARY_ASSET_WITH_TEXT_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".doc"})
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")

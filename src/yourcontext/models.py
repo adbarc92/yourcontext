@@ -30,6 +30,9 @@ ExportTarget = Literal["claude", "agents", "bundle"]
 
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
+_UTF8_BOM = "\N{ZERO WIDTH NO-BREAK SPACE}"  # U+FEFF byte order mark
+_FM_OPEN_RE = re.compile(r"---[ \t]*\n")
+_FM_CLOSE_RE = re.compile(r"\n---[ \t]*(?:\n|\Z)")
 
 # Prefer libyaml-backed C loaders/dumpers when available (same resolvers/representers).
 _YAML_SAFE_LOADER: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
@@ -252,17 +255,16 @@ def render_frontmatter_doc(metadata: dict[str, Any], body: str) -> str:
 def parse_frontmatter_doc(text: str) -> tuple[dict[str, Any], str]:
     """Parse YAML frontmatter and body from a Markdown document."""
     normalized = text.replace("\r\n", "\n") if "\r" in text else text
-    if not normalized.startswith("---\n"):
+    if normalized.startswith(_UTF8_BOM):
+        normalized = normalized[len(_UTF8_BOM) :]
+    open_match = _FM_OPEN_RE.match(normalized)
+    if open_match is None:
         return {}, normalized
-    end_marker = "\n---\n"
-    end_idx = normalized.find(end_marker, 4)
-    if end_idx == -1:
-        if normalized.endswith("\n---"):
-            raw_yaml = normalized[4:-4]
-            parsed = _load_frontmatter_yaml(raw_yaml)
-            return (parsed if isinstance(parsed, dict) else {}), ""
+    yaml_start = open_match.end()
+    close_match = _FM_CLOSE_RE.search(normalized, yaml_start)
+    if close_match is None:
         return {}, normalized
-    raw_yaml = normalized[4:end_idx]
-    body = normalized[end_idx + len(end_marker) :].lstrip("\n")
+    raw_yaml = normalized[yaml_start : close_match.start()]
+    body = normalized[close_match.end() :].lstrip("\n")
     parsed = _load_frontmatter_yaml(raw_yaml)
     return (parsed if isinstance(parsed, dict) else {}), body

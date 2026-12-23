@@ -5,10 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+# `yourcontext.index` imports `yourcontext.query.scanner`, so bind the module (resolvable while
+# partially initialised) instead of its names to stay import-order safe.
+from yourcontext import index as _search_index
 from yourcontext.config import LlmConfig, load_config
 from yourcontext.llm import LlmClientError
 from yourcontext.query.render import RenderedQueryOutputs, render_and_write_outputs
-from yourcontext.query.scanner import scan_vault
+from yourcontext.query.scanner import ScanResult, scan_vault
 from yourcontext.query.scoring import score_and_extract
 from yourcontext.query.spec import (
     QuerySpec,
@@ -45,6 +48,16 @@ class QueryRunResult:
     local_llm_used: bool
     local_llm_model: str | None
     fallback_reason: str | None
+
+
+def load_scan_from_index(vault_dir: Path, spec: QuerySpec) -> ScanResult | None:
+    """Load a `ScanResult` from the persistent search index, or `None` if unusable."""
+    return _search_index.load_scan_from_index(vault_dir, spec)
+
+
+def _sync_search_index(vault_root: Path) -> None:
+    with _search_index.SearchIndex(vault_root) as index:
+        index.sync()
 
 
 def run_query(
@@ -103,7 +116,15 @@ def run_query(
             timeout_seconds=base_llm.timeout_seconds,
         )
 
-    scan = scan_vault(paths.root, spec)
+    scan: ScanResult | None = None
+    if (paths.meta_dir / "search.sqlite").is_file():
+        try:
+            _sync_search_index(paths.root)
+            scan = load_scan_from_index(paths.root, spec)
+        except Exception:
+            scan = None
+    if scan is None:
+        scan = scan_vault(paths.root, spec)
     match_set = score_and_extract(scan, spec)
 
     synthesis_markdown: str | None = None

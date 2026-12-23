@@ -302,10 +302,41 @@ deterministic brief is written and the fallback reason is reported.
 | `--out` | Output directory instead of `90_review/extracts/<slug>/` |
 | `--local-llm` / `--base-url` / `--model` / `--allow-llm-fallback` | Loopback synthesis controls (see above) |
 | `--init-spec` | Print the starter spec YAML and exit |
+| `--min-score` | `scoring.min_score` (default `2.0`); documents below it are dropped |
 | `--log-only` | Route all output to `.yourcontext/logs/` and print one JSON line of aggregate counts |
 
-When `--spec` is combined with any of the scope/matching flags or `--slug`, those flags
-override the file's values, and every other section comes from the file.
+When `--spec` is combined with any of the scope/matching flags, `--min-score`, or `--slug`,
+those flags override the file's values, and every other section comes from the file.
+
+---
+
+## Governed SafePull: `yourcontext pull` and split-permission MCP tools
+
+SafePull serves atoms (sentence or clause sized pieces of indexed units) from the
+`indexed_atoms` table in `.yourcontext/search.sqlite`. Each atom gets a salted opaque
+`UNIT-xxxxxxxx` handle, a domain compartment, an epistemic role, a psych-shield level, and a
+quasi-identifier (QID) risk. Output never includes titles, file names, or vault paths.
+
+| Surface | Work-only (auto-approve) | Sensitive facets (gated) |
+| --- | --- | --- |
+| CLI | `yourcontext pull search` / `pull fetch` | `pull sensitive-search` / `pull sensitive-fetch --compartment <c>` |
+| MCP | `search_work` / `fetch_work` (+ `list_context_topics`, `get_profile`) | `search_facet` / `fetch_facet` |
+
+- **Layer 1 (always on):** deterministic classification, secret-taint and psych-shield
+  rejection, alias substitution, date/amount coarsening, a per-session QID budget
+  (`pull reset-budget` starts a new session), and hard UTF-8 byte caps clamped by policy.
+- **Layer 2 (optional):** `yourcontext index --embed --subspace` embeds atoms with the
+  loopback embedding model and stores psych/bio prototype subspace scores. Atoms above the
+  configured thresholds are rejected, and search ranks within the nullspace.
+- **Layer 3 (optional):** `fetch_facet` / `pull sensitive-fetch --mode distill` sends only
+  pre-cleansed atoms to the loopback LLM for minimization. A mandatory deterministic
+  post-verifier drops anything that fails the Layer 1 checks again. `--mode scrubbed`
+  returns Layer 1 output and `--mode auto` follows policy.
+
+Policy lives in `.yourcontext/safe-pull.toml` (`[budgets]`, `[classification]`,
+`[layer2_subspace]`, `[layer3_distill]`) and is reloaded live, as is the alias map. The
+default vault for `pull` resolves from `--vault`, then `YOURCONTEXT_VAULT`, then a pointer
+saved by `pull --set-default-vault`. The resolved path is never printed.
 
 ---
 
