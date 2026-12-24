@@ -2,9 +2,15 @@
 
 ## State summary
 
-`main` is at `v0.2.0` under the standard **MIT License** (reverted from `MITNC-1.0` per NEXUS ADR 0036). All v2 Memory Workspace tracks (SQLite FTS5 + local hybrid RRF search, Obsidian/editor adapters + live watcher, zero-leak MCP firewall + reversible aliases, Expertise Profile, Portable AI Briefs, and Local Browser UI Memory Workspace) are integrated and verified. Ready for `public-main` sync and the Dec 27 public launch.
+`main` is at `v0.2.0` under the standard **MIT License** with all v2 Memory Workspace tracks plus the 3-layer **Surgical Safe-Pull Retrieval & Orthogonal Facet Projection** upgrade (PR #12) integrated and verified (`284 passed`, `ruff`/`mypy --strict` clean, all 11 benchmark ratchets green with warm `safe_pull_search` at `10.04 ms`). Ready for `public-main` sync and launch.
 
 ## Session log
+
+### 2026-12-23 — Surgical Safe-Pull Retrieval & Orthogonal Facet Projection (PR #12)
+
+- **P0 Retrieval Reliability Fixes:** Resolved multi-claim-per-doc `SearchIndex.sync()` crash with latest-wins `claim.id` deduplication, raised CLI `query --terms` weight (`3.0`) + added `--min-score`, enabled multi-turn title-only anchor scoring, added Unicode/stopword-aware FTS5 + `logical_id` deduplication, fixed `[llm].base_url` config loading, wired `get_default_adapters()` in `ingest.py` and `load_scan_from_index` in `run_query`, and hardened BOM frontmatter, root `10_archive/*.md` scanning, Windows spaced-dir redaction, balanced code-fence truncation, and `.ctxvault` UI compatibility.
+- **Layer 1 Deterministic SafePull & Split-Permission Tools:** Added `src/yourcontext/safe_pull/` + SQLite schema v2 (`indexed_atoms`, `atoms_fts`, salted opaque `UNIT-xxxxxxxx` handles), 4-facet fail-closed classification (`domain_compartment`, `epistemic_role`, `psych_shield`, `qid_risk`), post-aliasing QID coarsening/session budget, `.yourcontext/safe-pull.toml` ceilings, `~/.yourcontext/default-vault` pointer, split-permission MCP tools (`search_work`/`fetch_work` vs `search_facet`/`fetch_facet`), work-only `get_profile`, zero-title share-safe views, and `yourcontext pull` CLI.
+- **Opt-In Layers 2 & 3 + Neon Perf-Audit:** Added pure-Python Layer 2 embedding subspace rejection (`subspace.py`, `index --embed --subspace`) and loopback Layer 3 AirGapAgent distillation with mandatory deterministic post-verifier (`distill.py`). Perf-audit cut warm `safe_pull_search` from `99.72 ms` to `10.04 ms` (9.9x) and `atom_index_sync` from `10.3 s` to `4.42 s` (2.3x), ratcheted in `scripts/bench_pipeline_perf.py`.
 
 ### 2026-12-22 — Pre-Launch v0.2.0 Polish (`chore/prelaunch-v020-polish`)
 
