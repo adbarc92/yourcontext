@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+from yourcontext.safe_pull.atomizer import RawAtom, atomize_unit_text
 from yourcontext.safe_pull.classifier import (
     LOCKED_COMPARTMENTS,
     classify_atom,
     classify_document_atoms,
 )
-
-from yourcontext.safe_pull.atomizer import RawAtom, atomize_unit_text
 from yourcontext.safe_pull.config import ClassificationConfig, SafePullPolicy
 
 

@@ -1,0 +1,61 @@
+{
+  "version": 2,
+  "kitVersion": "2.0.0",
+  "modules": [
+    {
+      "name": "privacy-firewall",
+      "globs": [
+        "src/yourcontext/privacy_firewall.py",
+        "src/yourcontext/security.py",
+        "src/yourcontext/query/sanitize.py",
+        "src/yourcontext/ui.py",
+        "src/yourcontext/review_api.py"
+      ],
+      "packages": [
+        "yourcontext.privacy_firewall",
+        "yourcontext.security",
+        "yourcontext.query.sanitize",
+        "yourcontext.ui",
+        "yourcontext.review_api"
+      ]
+    },
+    {
+      "name": "safe-pull",
+      "globs": [
+        "src/yourcontext/safe_pull/**/*.py",
+        "src/yourcontext/mcp_server.py"
+      ],
+      "packages": [
+        "yourcontext.safe_pull",
+        "yourcontext.mcp_server"
+      ]
+    },
+    {
+      "name": "vault-index-ingest",
+      "globs": [
+        "src/yourcontext/index.py",
+        "src/yourcontext/ingest.py",
+        "src/yourcontext/db.py",
+        "src/yourcontext/config.py",
+        "src/yourcontext/adapters/**/*.py"
+      ],
+      "packages": [
+        "yourcontext.index",
+        "yourcontext.ingest",
+        "yourcontext.db",
+        "yourcontext.config",
+        "yourcontext.adapters"
+      ]
+    }
+  ],
+  "unmappedOnPurpose": [
+    "tests/**/*.py",
+    "scripts/**/*.py"
+  ],
+  "checks": {
+    "docs": "shadow",
+    "formchange": "shadow",
+    "lint": "shadow",
+    "duty": "shadow"
+  }
+}

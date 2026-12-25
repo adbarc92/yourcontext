@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "gates": [
+    {
+      "id": "privacy-firewall-suite",
+      "form": "privacy-firewall",
+      "guards": ["I1", "I2", "I3"],
+      "mode": "shadow",
+      "where": ["ci"],
+      "check": "uv run --frozen --offline python -m pytest tests/test_p0_query_and_firewall.py tests/test_config_security.py tests/test_ui_hardening.py tests/test_public_readiness.py -q"
+    },
+    {
+      "id": "safe-pull-suite",
+      "form": "safe-pull-retrieval",
+      "guards": ["I1", "I2", "I3"],
+      "mode": "shadow",
+      "where": ["ci"],
+      "check": "uv run --frozen --offline python -m pytest tests/test_safe_pull_core.py tests/test_safe_pull_classifier.py tests/test_safe_pull_engine.py tests/test_safe_pull_subspace_math.py tests/test_safe_pull_distill_unit.py tests/test_safe_pull_layers2_3.py tests/test_mcp_safe_pull.py -q"
+    },
+    {
+      "id": "vault-index-ingest-suite",
+      "form": "vault-index-and-ingest",
+      "guards": ["I1", "I2"],
+      "mode": "shadow",
+      "where": ["ci"],
+      "check": "uv run --frozen --offline python -m pytest tests/test_p0_index_and_ingest.py tests/test_cli_pull.py -q"
+    }
+  ]
+}

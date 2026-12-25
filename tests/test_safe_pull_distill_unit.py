@@ -8,11 +8,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from yourcontext.safe_pull.distill import PreCleansedAtom, distill_atoms
-
 from yourcontext.config import LlmConfig, VaultConfig, save_config
 from yourcontext.privacy_firewall import AliasMap, PrivacyFirewall
 from yourcontext.safe_pull.config import Layer3DistillConfig, SafePullPolicy
+from yourcontext.safe_pull.distill import PreCleansedAtom, distill_atoms
 from yourcontext.vault import init_vault
 
 
