@@ -346,3 +346,20 @@ def test_query_share_safe_outputs_leak_no_vault_structure_or_pii(tmp_path: Path)
 
     # Read-only: the query never mutates archived sources.
     assert _tree_bytes(vault / "10_archive") == archive_before
+
+
+def test_scripts_and_top_level_docs_contain_zero_personal_references() -> None:
+    extra_markers = (*FORBIDDEN_PERSONAL_MARKERS, "c:/users", "e:/")
+    targets = [
+        *(REPO_ROOT / "scripts").rglob("*.py"),
+        *(REPO_ROOT / "docs").glob("*.md"),
+    ]
+    assert targets
+    for path in sorted(targets):
+        if not path.is_file():
+            continue
+        content_lower = path.read_text(encoding="utf-8").lower()
+        for marker in extra_markers:
+            assert marker not in content_lower, (
+                f"Personal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
+            )

@@ -1,6 +1,7 @@
 """Deterministic quasi-identifier detection, coarsening and session accounting."""
 
 import json
+import os
 import re
 import sys
 import time
@@ -155,13 +156,17 @@ _QID_GATE = re.compile(
 _NO_QID = QidAssessment("NONE", ())
 
 
+_HAS_DIGIT = re.compile(r"\d")
+
+
 def assess_qid(text: str, *, compartment: str = "unclassified") -> QidAssessment:
     """Return coarse tags only. Reassess after aliasing and coarsening."""
     if not _QID_GATE.search(text):
         return _NO_QID
     tags: list[str] = []
     high = False
-    year = _YEAR.search(text)
+    has_digit = _HAS_DIGIT.search(text) is not None
+    year = _YEAR.search(text) if has_digit else None
     if _EMPLOYER.search(text):
         tags.append("employer_tenure")
         high = True
@@ -173,24 +178,32 @@ def assess_qid(text: str, *, compartment: str = "unclassified") -> QidAssessment
         tags.append("geo_anchor")
 
     # Keep a single weak cue for bands, without mistaking their digits for exact pay.
-    raw = _BAND.sub("", text)
-    pay = _PAY.search(raw)
-    amount = _AMOUNT.search(raw)
+    raw = _BAND.sub("", text) if ("$" in text or "[REDACTED_AMOUNT]" in text) else text
+    pay = _PAY.search(raw) if has_digit else None
+    amount = _AMOUNT.search(raw) if has_digit else None
     family = _FAMILY.search(text)
-    age = _AGE.search(raw) or (family and re.search(r"\b(?:is|turned)\s+\d{1,3}\b", raw))
+    age = (
+        (_AGE.search(raw) or (family and re.search(r"\b(?:is|turned)\s+\d{1,3}\b", raw)))
+        if has_digit
+        else None
+    )
     if (
         age
-        or (_BIRTH.search(raw) and (_DATE.search(raw) or re.search(r"\d+/\d+/\d+", raw)))
+        or (
+            has_digit
+            and _BIRTH.search(raw)
+            and (_DATE.search(raw) or re.search(r"\d+/\d+/\d+", raw))
+        )
         or (pay and _PAY_FIGURE.search(_PERIOD.sub("", raw)))
         or (amount and (pay or _PERSONAL.search(raw)))
     ):
         tags.append("exact_bio_num")
         high = True
-    elif amount or raw != text or (_BIRTH.search(raw) and year):
+    elif amount or raw != text or (year and _BIRTH.search(raw)):
         tags.append("exact_bio_num")
     if family and (_EVENT.search(text) or location or year or age):
         tags.append("family_bio")
-    if _IDENTIFIER.search(text):
+    if has_digit and _IDENTIFIER.search(text):
         tags.append("case_account_id")
         high = True
     if len(set(_NAME.findall(text))) >= 2:
@@ -233,23 +246,44 @@ class SessionQidBudget:
         self._read_only = read_only
         self._charged: set[str] = set()
         self._updated_at = 0.0
+        self._cached_sig: tuple[int, int, int] | None = None
 
-    def _active_handles(self, now: float) -> set[str]:
+    def _active_handles(self, now: float, *, use_cache: bool = False) -> set[str]:
         if self._read_only:
             updated_at = self._updated_at
             charged = self._charged
         else:
+            if use_cache:
+                try:
+                    st = self._path.stat()
+                except FileNotFoundError:
+                    self._cached_sig = None
+                    self._charged = set()
+                    self._updated_at = 0.0
+                    return set()
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                if sig == self._cached_sig:
+                    return set(self._charged) if now - self._updated_at < _TTL_SECONDS else set()
             try:
-                state = json.loads(self._path.read_text(encoding="utf-8"))
+                with self._path.open("r", encoding="utf-8") as fh:
+                    fstat = os.fstat(fh.fileno()) if use_cache else None
+                    state = json.load(fh)
             except FileNotFoundError:
+                self._cached_sig = None
+                self._charged = set()
+                self._updated_at = 0.0
                 return set()
             updated_at = state["updated_at"]
             charged = set(state["handles"])
+            if use_cache and fstat is not None:
+                self._cached_sig = (fstat.st_mtime_ns, fstat.st_size, fstat.st_ino)
+                self._updated_at = updated_at
+                self._charged = set(charged)
         return charged if now - updated_at < _TTL_SECONDS else set()
 
     @property
     def points_used(self) -> int:
-        return len(self._active_handles(time.time()))
+        return len(self._active_handles(time.time(), use_cache=True))
 
     def charge_handles(
         self, handles: Sequence[tuple[str, QidRisk]], *, max_points: int
@@ -282,6 +316,10 @@ class SessionQidBudget:
         else:
             state = {"updated_at": now, "handles": sorted(charged)}
             _write_atomic(self._path, json.dumps(state))
+            # Invalidate cache so a concurrent writer replacing the file cannot alias stale state.
+            self._cached_sig = None
+            self._charged = set()
+            self._updated_at = 0.0
         return permitted - blocked, blocked
 
 

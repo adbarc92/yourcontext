@@ -20,12 +20,20 @@ assistant can read.
 
 ---
 
-## Quickstart
+## Quickstart (60 seconds, no LLM needed)
 
 You need Python 3.12+ and [uv](https://docs.astral.sh/uv/getting-started/installation/).
 None of these steps need a local LLM.
 
-**macOS / Linux (`bash` / `zsh`):**
+**Try the 30-second offline synthetic demo first** (builds a complete sample vault with
+`CLAUDE.md`, `AGENTS.md`, FTS5 index, and SafePull work-vs-sensitive isolation without
+touching your files):
+
+```bash
+uvx --from git+https://github.com/adbarc92/yourcontext yourcontext demo
+```
+
+**Then run on your own exports — macOS / Linux (`bash` / `zsh`):**
 
 ```bash
 # 1. Install
@@ -546,21 +554,44 @@ but your server shouldn't be reachable from your network either.
 
 ---
 
-## 🔒 Privacy guarantees
+## 🔒 Privacy & air-gap guarantees
 
-- **Loopback-only HTTP.** Any endpoint whose host isn't `127.0.0.1`, `localhost`, or `::1`
-  is rejected. The HTTP client uses `trust_env=False`, so `OPENAI_API_KEY`,
-  `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, and `HTTP(S)_PROXY` are ignored.
-- **Read-only sources.** Your exports are never modified, moved, or deleted. Zip-slip and
-  zip-bomb guards protect against hostile archives.
-- **Share-safe reporting.** `90_review/triage-stats-safe.md` contains only redacted
-  aggregate stats (no paths or filenames). `triage-report.md` is for your eyes only.
-- **Share-safe topic briefs.** `yourcontext query` writes a redacted `.share-safe.md` that
-  uses opaque `[DOC-###]` handles instead of titles or paths, next to a `.private.md` that
-  stays on your machine. See [Surgical topic queries](#-surgical-topic-queries-yourcontext-query).
-- **No telemetry.** yourcontext never phones home.
+| Guarantee | How it is enforced in code |
+| --- | --- |
+| **Loopback-only HTTP** | Any endpoint whose host isn't `127.0.0.1`, `localhost`, or `::1` is rejected with exit code `2` (`security.py`). |
+| **Zero cloud key / proxy leakage** | HTTP clients use `trust_env=False`, ignoring `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, and `HTTP(S)_PROXY`. |
+| **Read-only sources** | Your exports are never modified, moved, or deleted. Zip-slip, drive-letter, and zip-bomb guards protect against hostile archives. |
+| **Fail-closed SafePull firewall** | 4-facet classification (`domain_compartment`, `epistemic_role`, `psych_shield`, `qid_risk`), reversible local aliases, and uniform `handle_not_permitted` refusal notices prevent sensitive/secret atoms or titles from leaking to assistants. |
+| **Share-safe outputs** | `90_review/triage-stats-safe.md`, `yourcontext brief`, `yourcontext query` (`.share-safe.md`), and `yourcontext pull` strip paths, emails, secrets, titles, and filenames before emitting bytes. |
+| **No telemetry** | yourcontext never phones home. |
 
 Full threat model: [SECURITY.md](SECURITY.md) · How it works: [docs/architecture.md](docs/architecture.md)
+
+---
+
+## 📊 Reproducible local benchmarks
+
+Run the deterministic synthetic stress benchmark locally (400-member zip ingest, 800 archive
+docs, 250 context files, 600 claims, ~26,000 SafePull atoms, zero private data):
+
+```bash
+uv run python scripts/bench_pipeline_perf.py
+```
+
+| Stage | Synthetic Workload | Reference Throughput | Regression Ceiling |
+| --- | --- | ---: | ---: |
+| `ingest_zip` | Triage + ingest 400 zip members (478 docs) | ~180 docs/s | 2,500 ms |
+| `tier_dedupe` | Deterministic A/B/C tiering + MinHash near-dedupe (800 docs) | ~480 docs/s | 2,500 ms |
+| `synthesize` | Merge 600 claims with dense conflict/supersede groups | ~1,680 claims/s | 400 ms |
+| `export` | Budgeted `CLAUDE.md` / `AGENTS.md` / `context-bundle.md` (255 files) | ~1,470 ctx/s | 230 ms |
+| `query_scan` | Read-only multi-layer scan (896 docs, 5,376 units) | ~1,100 docs/s | 1,800 ms |
+| `query_score` | BM25 + structural scoring + near-dedupe (5,376 units) | ~5,900 units/s | 1,500 ms |
+| `index_sync` | Cold SQLite FTS5 + 4-facet SafePull atom index (~26k atoms) | ~4,000 atoms/s | 10,000 ms |
+| `index_fts_search` | Warm FTS5 BM25 search (top 25) | ~90 q/s (~11 ms) | 50 ms |
+| `safe_pull_search` | Warm governed SafePull search + scrub + QID budget | ~30–100 q/s | 25 ms |
+
+*(Timings depend on local CPU and disk/antivirus I/O; `scripts/bench_pipeline_perf.py` asserts
+an exact deterministic correctness fingerprint on every run.)*
 
 ---
 

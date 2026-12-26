@@ -40,9 +40,33 @@ def compute_atom_handle(vault_salt: str, doc_id: str, unit_idx: int, atom_idx: i
     return f"UNIT-{sha256(key).hexdigest()[:8]}"
 
 
+def _is_word_char(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+
 def _with_context(context: str, text: str) -> str:
-    if context and not re.search(rf"(?<!\w){re.escape(context)}(?!\w)", text, re.I):
-        return f"{context}: {text}" if text else context
+    if not context:
+        return text
+    if not text:
+        return context
+    if context.isascii() and text.isascii():
+        ctx_low = context.lower()
+        txt_low = text.lower()
+        n_ctx = len(ctx_low)
+        n_txt = len(txt_low)
+        start = 0
+        while True:
+            pos = txt_low.find(ctx_low, start)
+            if pos == -1:
+                return f"{context}: {text}"
+            left_ok = pos == 0 or not _is_word_char(txt_low[pos - 1])
+            end = pos + n_ctx
+            right_ok = end == n_txt or not _is_word_char(txt_low[end])
+            if left_ok and right_ok:
+                return text
+            start = pos + 1
+    if not re.search(rf"(?<!\w){re.escape(context)}(?!\w)", text, re.I):
+        return f"{context}: {text}"
     return text
 
 
@@ -108,9 +132,15 @@ def _bounded_code(block: str, fence: str) -> str:
 def atomize_unit_text(
     text: str, *, heading: str = "", keep_code_blocks: bool = True
 ) -> list[RawAtom]:
-    _, body = parse_frontmatter_doc(text)
-    body = _MARKER.sub("", _COMMENT.sub("", body))
-    lines = _INLINE_MARKER.sub("", body).splitlines()
+    if text.startswith(("---", "\ufeff---")):
+        _, body = parse_frontmatter_doc(text)
+    else:
+        body = text.removeprefix("\ufeff")
+    if "<!--" in body:
+        body = _COMMENT.sub("", body)
+    if "[" in body:
+        body = _INLINE_MARKER.sub("", _MARKER.sub("", body))
+    lines = body.splitlines()
     atoms: list[RawAtom] = []
     group = 0
     index = 0

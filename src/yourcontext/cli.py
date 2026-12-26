@@ -1123,25 +1123,39 @@ def demo_cmd(
     table.add_row("Context files", f"{summary.context_files:,}")
     table.add_row("Unresolved conflicts", f"{summary.unresolved_conflicts:,}")
     table.add_row("Exports written", f"{len(summary.exports_written):,}")
+    table.add_row(
+        "Indexed units / SafePull atoms",
+        f"{summary.indexed_units:,} / {summary.indexed_atoms:,}",
+    )
+    table.add_row("SafePull work hits (sample)", f"{summary.safe_pull_work_hits:,}")
     console.print()
     console.print(table)
 
     vault_root = summary.vault_dir
     console.print(f"\n[green]Demo vault:[/green]    {vault_root}", soft_wrap=True)
     console.print(f"[green]Sample inputs:[/green] {summary.sample_inputs_dir}", soft_wrap=True)
-    console.print("\n[bold]Next steps:[/bold]")
+    console.print("\n[bold]Try these next (60-second tour):[/bold]")
     console.print(
-        f"  1. Open the compiled context: {vault_root / '30_exports' / 'CLAUDE.md'}",
+        f"  1. Open compiled context:   {vault_root / '30_exports' / 'CLAUDE.md'}",
         soft_wrap=True,
     )
     console.print(
-        f"  2. Review dispositions/conflicts: {vault_root / '90_review'}", soft_wrap=True
+        f'  2. Governed SafePull query: yourcontext pull search "FastAPI PostgreSQL" '
+        f'--vault "{vault_root}"',
+        soft_wrap=True,
     )
     console.print(
-        f"  3. Inspect the dashboard: yourcontext status --vault {vault_root}", soft_wrap=True
+        f'  3. Share-safe topic brief:  yourcontext brief "Project Atlas" '
+        f'--vault "{vault_root}"',
+        soft_wrap=True,
     )
     console.print(
-        "  4. Try it on your own data: yourcontext run <your-export-dirs> --vault <new-vault>",
+        f'  4. Dashboard / UI:          yourcontext status --vault "{vault_root}" '
+        "(or yourcontext ui)",
+        soft_wrap=True,
+    )
+    console.print(
+        "  5. Run on your own exports: yourcontext run <your-export-dirs> --vault <new-vault>",
         soft_wrap=True,
     )
 

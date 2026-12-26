@@ -196,7 +196,8 @@ class SafePullEngine:
         if policy_key != self._policy_key:
             self._policy = load_safe_pull_policy(self.vault_dir)
             self._policy_key = policy_key
-        self._index.sync()
+        policy_hash = policy_key.hex() if policy_key is not None else "default"
+        self._index.sync(policy_hash=policy_hash)
 
     # Layer 2 -------------------------------------------------------------------------------
 
@@ -350,9 +351,9 @@ class SafePullEngine:
 
     # Output --------------------------------------------------------------------------------
 
-    def _footer(self, withheld: dict[str, int]) -> str:
+    def _footer(self, withheld: dict[str, int], *, points: tuple[int, int] | None = None) -> str:
         parts = " ".join(f"{k}={v}" for k, v in sorted(withheld.items()) if v > 0)
-        used, remaining = self._points()
+        used, remaining = self._points() if points is None else points
         return f"withheld: {parts or 'none'}\nqid_points: {used} used, {remaining} remaining"
 
     def _points(self) -> tuple[int, int]:
@@ -447,6 +448,7 @@ class SafePullEngine:
 
         lines: list[str] = []
         handles: list[str] = []
+        points = self._points()
         for atom in candidates:
             if len(handles) >= max(0, max_results):
                 break
@@ -454,10 +456,13 @@ class SafePullEngine:
             if item is None:
                 continue
             entry = [_atom_header(item), f"  {_preview(item.text)}"]
-            projected = "\n".join([*lines, *entry, self._footer(tally.withheld)])
+            projected = "\n".join([*lines, *entry, self._footer(tally.withheld, points=points)])
             if _nbytes(projected) > max_bytes:
                 break
-            if not self._charge(item):
+            charged = self._charge(item)
+            if item.risk == "LOW":
+                points = self._points()
+            if not charged:
                 tally.withhold("qid_budget")
                 continue
             tally.absorb(item)
@@ -574,8 +579,15 @@ class SafePullEngine:
         items: list[_Passed] = []
         seen_units: set[int] = set()
 
+        points_box = [self._points()]
+
+        def refresh_points() -> None:
+            points_box[0] = self._points()
+
         def fits(block: list[str]) -> bool:
-            projected = "\n".join([*lines, *block, self._footer(tally.withheld)])
+            projected = "\n".join(
+                [*lines, *block, self._footer(tally.withheld, points=points_box[0])]
+            )
             return _nbytes(projected) <= max_bytes
 
         for handle in clamped:
@@ -590,7 +602,10 @@ class SafePullEngine:
                 if atom is not None
                 else None
             )
-            if item is None or not self._charge(item):
+            charged = self._charge(item) if item is not None else False
+            if item is not None and item.risk == "LOW":
+                refresh_points()
+            if item is None or not charged:
                 tally.withhold(_NOT_PERMITTED)
                 if fits(notice):
                     lines.extend(notice)
@@ -610,7 +625,16 @@ class SafePullEngine:
             seen_units.add(item.atom.unit_rowid)
             siblings = self._index.get_sibling_atoms(item.atom.unit_rowid, exclude_handle=handle)
             if expand_siblings:
-                self._expand_siblings(item, siblings, target, tally, lines, emitted, fits)
+                self._expand_siblings(
+                    item,
+                    siblings,
+                    target,
+                    tally,
+                    lines,
+                    emitted,
+                    fits,
+                    refresh_points=refresh_points,
+                )
             else:
                 for sib in siblings:
                     if sib.domain_compartment == "secret_tainted":
@@ -635,6 +659,8 @@ class SafePullEngine:
         lines: list[str],
         emitted: list[str],
         fits: Callable[[list[str]], bool],
+        *,
+        refresh_points: Callable[[], None] | None = None,
     ) -> None:
         for sib in siblings:
             if sib.handle in emitted:
@@ -645,7 +671,10 @@ class SafePullEngine:
             block = [f"  + [{sib.handle}] qid:{passed.risk} {passed.text}"]
             if not fits(block):
                 continue
-            if not self._charge(passed):
+            charged = self._charge(passed)
+            if passed.risk == "LOW" and refresh_points is not None:
+                refresh_points()
+            if not charged:
                 tally.withhold("qid_budget")
                 continue
             tally.absorb(passed)

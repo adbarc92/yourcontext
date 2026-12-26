@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -698,6 +700,148 @@ def _passes_date_bounds(
     return not (until is not None and until_ts and until_ts[:10] > until)
 
 
+_SCAN_IO_WORKERS = 8
+_SCAN_IO_THRESHOLD = 32
+
+
+def _scandir_md_files(
+    base_dir: Path,
+    root_dir: Path,
+    *,
+    recursive: bool,
+    exact_case_md: bool = False,
+) -> list[tuple[Path, str]]:
+    """Collect `(path, relpath_posix)` for Markdown files without extra `stat()` syscalls."""
+    found: list[tuple[Path, str]] = []
+    base_rel = base_dir.relative_to(root_dir).as_posix()
+    prefix = "" if base_rel == "." else base_rel
+
+    def _walk(directory: str, rel_prefix: str) -> None:
+        try:
+            entries = os.scandir(directory)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return
+        with entries:
+            for entry in entries:
+                name = entry.name
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                if recursive and entry.is_dir(follow_symlinks=False):
+                    _walk(entry.path, rel)
+                    continue
+                if exact_case_md:
+                    if not name.endswith(".md"):
+                        continue
+                else:
+                    lower_name = name.lower() if os.name == "nt" else name
+                    if not lower_name.endswith(".md"):
+                        continue
+                if entry.is_file(follow_symlinks=False) or (
+                    entry.is_symlink() and entry.is_file()
+                ):
+                    found.append((Path(entry.path), rel))
+
+    _walk(str(base_dir), prefix)
+    found.sort(key=lambda item: item[1])
+    return found
+
+
+def _read_archive_file_for_filter(
+    item: tuple[Path, str, str],
+    allowed_tiers: frozenset[str],
+    since: str | None,
+    until: str | None,
+) -> _ArchiveCandidate | None:
+    md_path, relpath, source_subdir = item
+    # Single-open read: read head first, check tier/date filters, then read remainder
+    # from the same file descriptor without a second open() or stat() syscall.
+    with md_path.open("rb") as fh:
+        head_bytes = fh.read(_ARCHIVE_HEAD_BYTES)
+        head_is_complete = len(head_bytes) < _ARCHIVE_HEAD_BYTES
+        head_text = head_bytes.decode("utf-8", errors="replace")
+        if "\r" in head_text:
+            head_text = head_text.replace("\r\n", "\n").replace("\r", "\n")
+
+        head_parsed = None if head_is_complete else _parse_head_frontmatter(head_text)
+        body: str | None
+        size_bytes = len(head_bytes)
+        if head_is_complete:
+            meta, body = _safe_parse_frontmatter(head_text)
+        elif head_parsed is not None:
+            meta, body = head_parsed[0], None
+        else:
+            rest_bytes = fh.read()
+            size_bytes += len(rest_bytes)
+            raw_text = (head_bytes + rest_bytes).decode("utf-8", errors="replace")
+            if "\r" in raw_text:
+                raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+            meta, body = _safe_parse_frontmatter(raw_text)
+
+        signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
+        if signal_tier not in allowed_tiers:
+            return None
+
+        created_at = _coerce_ts_str(meta.get("created_at"))
+        updated_at = _coerce_ts_str(meta.get("updated_at"))
+        if not _passes_date_bounds(
+            since_ts=updated_at,
+            until_ts=created_at,
+            since=since,
+            until=until,
+        ):
+            return None
+
+        if body is None and head_parsed is not None:
+            rest_bytes = fh.read()
+            size_bytes += len(rest_bytes)
+            if not rest_bytes:
+                body = head_text[head_parsed[1] :].lstrip("\n")
+            else:
+                raw_text = (head_bytes + rest_bytes).decode("utf-8", errors="replace")
+                if "\r" in raw_text:
+                    raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+                body_offset = head_parsed[1]
+                if raw_text.startswith(head_text[:body_offset]):
+                    body = raw_text[body_offset:].lstrip("\n")
+                else:
+                    meta, body = _safe_parse_frontmatter(raw_text)
+                    signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
+                    created_at = _coerce_ts_str(meta.get("created_at"))
+                    updated_at = _coerce_ts_str(meta.get("updated_at"))
+                    if signal_tier not in allowed_tiers or not _passes_date_bounds(
+                        since_ts=updated_at,
+                        until_ts=created_at,
+                        since=since,
+                        until=until,
+                    ):
+                        return None
+        if body is None:
+            return None
+
+    doc_id, title = _resolve_doc_identity(
+        meta,
+        body,
+        stem=md_path.stem,
+        relpath=relpath,
+        fallback_prefix="doc",
+    )
+
+    raw_lid = meta.get("logical_id")
+    logical_id = str(raw_lid).strip() if raw_lid is not None and str(raw_lid).strip() else None
+
+    return _ArchiveCandidate(
+        doc_id=doc_id,
+        logical_id=logical_id,
+        source_subdir=source_subdir,
+        relpath=relpath,
+        title=title,
+        signal_tier=signal_tier,
+        created_at=created_at,
+        updated_at=updated_at,
+        size_bytes=size_bytes,
+        body=body,
+    )
+
+
 def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[ScannedDoc], int]:
     if not paths.archive_dir.is_dir():
         return ([], 0)
@@ -705,7 +849,7 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
     allowed_subdirs = (
         set(spec.scope.include_archive_subdirs) if spec.scope.include_archive_subdirs else None
     )
-    allowed_tiers = set(spec.scope.tiers)
+    allowed_tiers = frozenset(spec.scope.tiers)
     since = spec.scope.since
     until = spec.scope.until
 
@@ -724,121 +868,63 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
 
     if allowed_subdirs is None:
         subdir_paths.append(paths.archive_dir)
+
+    work_items: list[tuple[Path, str, str]] = []
     for subdir_path in subdir_paths:
         is_root = subdir_path == paths.archive_dir
         source_subdir = "" if is_root else subdir_path.name
-        pattern = "*.md" if is_root else "**/*.md"
-        md_files = sorted(
-            (p for p in subdir_path.glob(pattern) if p.is_file()),
-            key=lambda p: p.relative_to(paths.root).as_posix(),
-        )
-        for md_path in md_files:
-            relpath = md_path.relative_to(paths.root).as_posix()
+        for md_path, relpath in _scandir_md_files(
+            subdir_path,
+            paths.root,
+            recursive=not is_root,
+            exact_case_md=False,
+        ):
+            work_items.append((md_path, relpath, source_subdir))
 
-            # Single-open read: read head first, check tier/date filters, then read remainder
-            # from the same file descriptor without a second open() or stat() syscall.
-            with md_path.open("rb") as fh:
-                head_bytes = fh.read(_ARCHIVE_HEAD_BYTES)
-                head_is_complete = len(head_bytes) < _ARCHIVE_HEAD_BYTES
-                head_text = head_bytes.decode("utf-8", errors="replace")
-                if "\r" in head_text:
-                    head_text = head_text.replace("\r\n", "\n").replace("\r", "\n")
-
-                head_parsed = None if head_is_complete else _parse_head_frontmatter(head_text)
-                body: str | None
-                size_bytes = len(head_bytes)
-                if head_is_complete:
-                    meta, body = _safe_parse_frontmatter(head_text)
-                elif head_parsed is not None:
-                    meta, body = head_parsed[0], None
-                else:
-                    rest_bytes = fh.read()
-                    size_bytes += len(rest_bytes)
-                    raw_text = (head_bytes + rest_bytes).decode("utf-8", errors="replace")
-                    if "\r" in raw_text:
-                        raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-                    meta, body = _safe_parse_frontmatter(raw_text)
-
-                signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
-                if signal_tier not in allowed_tiers:
-                    continue
-
-                created_at = _coerce_ts_str(meta.get("created_at"))
-                updated_at = _coerce_ts_str(meta.get("updated_at"))
-                if not _passes_date_bounds(
-                    since_ts=updated_at,
-                    until_ts=created_at,
-                    since=since,
-                    until=until,
-                ):
-                    continue
-
-                if body is None and head_parsed is not None:
-                    rest_bytes = fh.read()
-                    size_bytes += len(rest_bytes)
-                    if not rest_bytes:
-                        body = head_text[head_parsed[1] :].lstrip("\n")
-                    else:
-                        raw_text = (head_bytes + rest_bytes).decode("utf-8", errors="replace")
-                        if "\r" in raw_text:
-                            raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-                        body_offset = head_parsed[1]
-                        if raw_text.startswith(head_text[:body_offset]):
-                            body = raw_text[body_offset:].lstrip("\n")
-                        else:
-                            meta, body = _safe_parse_frontmatter(raw_text)
-                            signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
-                            created_at = _coerce_ts_str(meta.get("created_at"))
-                            updated_at = _coerce_ts_str(meta.get("updated_at"))
-                            if signal_tier not in allowed_tiers or not _passes_date_bounds(
-                                since_ts=updated_at,
-                                until_ts=created_at,
-                                since=since,
-                                until=until,
-                            ):
-                                continue
-                if body is None:
-                    continue
-
-            doc_id, title = _resolve_doc_identity(
-                meta,
-                body,
-                stem=md_path.stem,
-                relpath=relpath,
-                fallback_prefix="doc",
-            )
-
-            raw_lid = meta.get("logical_id")
-            logical_id = (
-                str(raw_lid).strip() if raw_lid is not None and str(raw_lid).strip() else None
-            )
-
-            candidate = _ArchiveCandidate(
-                doc_id=doc_id,
-                logical_id=logical_id,
-                source_subdir=source_subdir,
-                relpath=relpath,
-                title=title,
-                signal_tier=signal_tier,
-                created_at=created_at,
-                updated_at=updated_at,
-                size_bytes=size_bytes,
-                body=body,
-            )
-
-            if logical_id is None:
-                no_logical_id.append(candidate)
-            elif logical_id not in by_logical_id:
-                by_logical_id[logical_id] = candidate
+    chunk_size = 64
+    pool: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=_SCAN_IO_WORKERS)
+        if len(work_items) >= _SCAN_IO_THRESHOLD
+        else None
+    )
+    try:
+        for start in range(0, len(work_items), chunk_size):
+            batch = work_items[start : start + chunk_size]
+            if pool is not None:
+                candidates = list(
+                    pool.map(
+                        lambda it: _read_archive_file_for_filter(
+                            it, allowed_tiers, since, until
+                        ),
+                        batch,
+                    )
+                )
             else:
-                logical_dupes_collapsed += 1
-                prev = by_logical_id[logical_id]
-                if (candidate.updated_at, candidate.size_bytes, candidate.relpath) > (
-                    prev.updated_at,
-                    prev.size_bytes,
-                    prev.relpath,
-                ):
+                candidates = [
+                    _read_archive_file_for_filter(it, allowed_tiers, since, until)
+                    for it in batch
+                ]
+
+            for candidate in candidates:
+                if candidate is None:
+                    continue
+                logical_id = candidate.logical_id
+                if logical_id is None:
+                    no_logical_id.append(candidate)
+                elif logical_id not in by_logical_id:
                     by_logical_id[logical_id] = candidate
+                else:
+                    logical_dupes_collapsed += 1
+                    prev = by_logical_id[logical_id]
+                    if (candidate.updated_at, candidate.size_bytes, candidate.relpath) > (
+                        prev.updated_at,
+                        prev.size_bytes,
+                        prev.relpath,
+                    ):
+                        by_logical_id[logical_id] = candidate
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     winners = sorted(
         [*no_logical_id, *by_logical_id.values()],
@@ -876,59 +962,76 @@ def _scan_context_layer(paths: VaultPaths, spec: QuerySpec) -> list[ScannedDoc]:
 
     since = spec.scope.since
     until = spec.scope.until
-    md_files = sorted(
-        (p for p in paths.context_dir.rglob("*.md") if p.is_file()),
-        key=lambda p: p.relative_to(paths.root).as_posix(),
-    )
+    md_items = _scandir_md_files(paths.context_dir, paths.root, recursive=True)
 
     docs: list[ScannedDoc] = []
-    for md_path in md_files:
-        relpath = md_path.relative_to(paths.root).as_posix()
-        raw_text = md_path.read_text(encoding="utf-8", errors="replace")
-        meta, body = _safe_parse_frontmatter(raw_text)
+    chunk_size = 64
+    pool: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=_SCAN_IO_WORKERS)
+        if len(md_items) >= _SCAN_IO_THRESHOLD
+        else None
+    )
+    try:
+        for start in range(0, len(md_items), chunk_size):
+            batch = md_items[start : start + chunk_size]
+            if pool is not None:
+                raw_texts = list(
+                    pool.map(
+                        lambda item: item[0].read_text(encoding="utf-8", errors="replace"),
+                        batch,
+                    )
+                )
+            else:
+                raw_texts = [p.read_text(encoding="utf-8", errors="replace") for p, _ in batch]
 
-        updated_at = _coerce_ts_str(meta.get("updated_at"))
-        created_at = _coerce_ts_str(meta.get("created_at"))
-        if not _passes_date_bounds(
-            since_ts=updated_at,
-            until_ts=updated_at,
-            since=since,
-            until=until,
-        ):
-            continue
+            for (md_path, relpath), raw_text in zip(batch, raw_texts, strict=True):
+                meta, body = _safe_parse_frontmatter(raw_text)
 
-        cleaned_body = _CONTEXT_MARKER_LINE_RE.sub("", _crlf_to_lf(body))
-        doc_id, title = _resolve_doc_identity(
-            meta,
-            cleaned_body,
-            stem=md_path.stem,
-            relpath=relpath,
-            fallback_prefix="ctx",
-        )
+                updated_at = _coerce_ts_str(meta.get("updated_at"))
+                created_at = _coerce_ts_str(meta.get("created_at"))
+                if not _passes_date_bounds(
+                    since_ts=updated_at,
+                    until_ts=updated_at,
+                    since=since,
+                    until=until,
+                ):
+                    continue
 
-        ctx_parts = md_path.relative_to(paths.context_dir).parts
-        source_subdir = ctx_parts[0] if len(ctx_parts) > 1 else ""
+                cleaned_body = _CONTEXT_MARKER_LINE_RE.sub("", _crlf_to_lf(body))
+                doc_id, title = _resolve_doc_identity(
+                    meta,
+                    cleaned_body,
+                    stem=md_path.stem,
+                    relpath=relpath,
+                    fallback_prefix="ctx",
+                )
 
-        units = _segment_document_units(
-            doc_id=doc_id,
-            layer="context",
-            body=cleaned_body,
-            spec=spec,
-        )
-        docs.append(
-            ScannedDoc(
-                doc_id=doc_id,
-                logical_id=None,
-                layer="context",
-                source_subdir=source_subdir,
-                relpath=relpath,
-                title=title,
-                signal_tier="A",
-                created_at=created_at,
-                updated_at=updated_at,
-                units=units,
-            )
-        )
+                ctx_parts = md_path.relative_to(paths.context_dir).parts
+                source_subdir = ctx_parts[0] if len(ctx_parts) > 1 else ""
+
+                units = _segment_document_units(
+                    doc_id=doc_id,
+                    layer="context",
+                    body=cleaned_body,
+                    spec=spec,
+                )
+                docs.append(
+                    ScannedDoc(
+                        doc_id=doc_id,
+                        logical_id=None,
+                        layer="context",
+                        source_subdir=source_subdir,
+                        relpath=relpath,
+                        title=title,
+                        signal_tier="A",
+                        created_at=created_at,
+                        updated_at=updated_at,
+                        units=units,
+                    )
+                )
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     return docs
 
 

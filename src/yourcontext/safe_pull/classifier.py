@@ -370,12 +370,17 @@ def _hits(pattern: re.Pattern[str], text: str, *, limit: int | None = None) -> i
 
 
 def _sensitive_scores(
-    text: str, *, strong_only: bool = False
+    text: str,
+    *,
+    strong_only: bool = False,
+    text_lower: str | None = None,
+    is_ascii: bool | None = None,
 ) -> tuple[DomainCompartment | None, bool]:
     """Short-circuit thresholds, but preserve full weighted scores for competing domains."""
+    ascii_flag = text.isascii() if is_ascii is None else is_ascii
     if not (
-        _ASCII_SENSITIVE_GATE.search(text.lower())
-        if text.isascii()
+        _ASCII_SENSITIVE_GATE.search(text.lower() if text_lower is None else text_lower)
+        if ascii_flag
         else _ANY_SENSITIVE_GATE_RE.search(text)
     ):
         return None, False
@@ -490,7 +495,13 @@ def _document_rules(relpath: str, policy: SafePullPolicy) -> _DocumentRules:
     )
 
 
-def _domain(text: str, rules: _DocumentRules) -> DomainCompartment:
+def _domain(
+    text: str,
+    rules: _DocumentRules,
+    *,
+    text_lower: str | None = None,
+    is_ascii: bool | None = None,
+) -> DomainCompartment:
     if rules.blocked or (_SECRET_GATE.search(text) and _ANY_SECRET_RE.search(text)):
         return "secret_tainted"
     if rules.deny_terms:
@@ -499,12 +510,18 @@ def _domain(text: str, rules: _DocumentRules) -> DomainCompartment:
             return "secret_tainted"
     if rules.override is not None:
         return rules.override
-    sensitive, any_hit = _sensitive_scores(text)
+    ascii_flag = text.isascii() if is_ascii is None else is_ascii
+    lower = text.lower() if (ascii_flag and text_lower is None) else text_lower
+    sensitive, any_hit = _sensitive_scores(text, text_lower=lower, is_ascii=ascii_flag)
     if sensitive is not None:
         return sensitive
     if not any_hit and (
         rules.work_context
-        or (_ASCII_WORK.search(text.lower()) if text.isascii() else _WORK.search(text))
+        or (
+            _ASCII_WORK.search(lower if lower is not None else text.lower())
+            if ascii_flag
+            else _WORK.search(text)
+        )
     ):
         return "work"
     return "unclassified"
@@ -615,8 +632,15 @@ _ROLE_GATE = re.compile(
 )
 
 
-def _role(text: str, claim_kind: str | None) -> EpistemicRole:
-    if text.isascii() and not _ROLE_GATE.search(text.lower()):
+def _role(
+    text: str,
+    claim_kind: str | None,
+    *,
+    text_lower: str | None = None,
+    is_ascii: bool | None = None,
+) -> EpistemicRole:
+    ascii_flag = text.isascii() if is_ascii is None else is_ascii
+    if ascii_flag and not _ROLE_GATE.search(text.lower() if text_lower is None else text_lower):
         return _CLAIM_ROLES.get((claim_kind or "").strip().casefold(), "reference")
     for role, pattern in _ROLE_CUES:
         if pattern.search(text):
@@ -667,13 +691,22 @@ _PSYCH_GATE = re.compile(
 _ASCII_PSYCH_GATE = re.compile(_PSYCH_GATE.pattern)
 
 
-def _psych(text: str, rules: _DocumentRules) -> PsychShield:
+def _psych(
+    text: str,
+    rules: _DocumentRules,
+    *,
+    text_lower: str | None = None,
+    is_ascii: bool | None = None,
+) -> PsychShield:
     if rules.psych_terms:
         folded = text.casefold()
         if any(term in folded for term in rules.psych_terms):
             return "BLOCKED"
+    ascii_flag = text.isascii() if is_ascii is None else is_ascii
     if not (
-        _ASCII_PSYCH_GATE.search(text.lower()) if text.isascii() else _PSYCH_GATE.search(text)
+        _ASCII_PSYCH_GATE.search(text.lower() if text_lower is None else text_lower)
+        if ascii_flag
+        else _PSYCH_GATE.search(text)
     ):
         return "NONE"
     if _PSYCH_STRONG.search(text):
@@ -708,10 +741,12 @@ def classify_atom(
 def _classify(
     text: str, rules: _DocumentRules, claim_kind: str | None, sibling_psych_blocked: bool = False
 ) -> AtomClassification:
-    normalized = _normalize_text(text)
-    domain = _domain(normalized, rules)
-    role = _role(normalized, claim_kind)
-    shield = _psych(normalized, rules)
+    is_ascii = text.isascii()
+    normalized = text if is_ascii else _normalize_text(text)
+    lower = normalized.lower() if is_ascii else None
+    domain = _domain(normalized, rules, text_lower=lower, is_ascii=is_ascii)
+    role = _role(normalized, claim_kind, text_lower=lower, is_ascii=is_ascii)
+    shield = _psych(normalized, rules, text_lower=lower, is_ascii=is_ascii)
     if shield == "NONE" and sibling_psych_blocked and role not in POSITIVE_EPISTEMIC_ROLES:
         shield = "ELEVATED"
     qid = assess_qid(text, compartment=domain)

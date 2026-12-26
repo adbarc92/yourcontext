@@ -12,7 +12,7 @@ import re
 import threading
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -20,9 +20,11 @@ from typing import Any
 from yourcontext.db import ManifestDB
 from yourcontext.export import run_export
 from yourcontext.extract import run_extract
+from yourcontext.index import SearchIndex
 from yourcontext.ingest import run_ingest
 from yourcontext.models import SignalTier
 from yourcontext.reports import write_triage_reports
+from yourcontext.safe_pull import SafePullEngine
 from yourcontext.synthesize import run_synthesize
 from yourcontext.tier import run_tier
 from yourcontext.triage import run_triage
@@ -45,6 +47,10 @@ class DemoSummary:
     context_files: int
     unresolved_conflicts: int
     exports_written: list[Path]
+    indexed_units: int = 0
+    indexed_atoms: int = 0
+    safe_pull_work_hits: int = 0
+    safe_pull_withheld: dict[str, int] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +200,12 @@ Notes to self, April 2026.
 - Blog idea: why I switched every Python project to uv.
 """
 
+_SENSITIVE_SAMPLE_NOTE = """# Personal household checklist (synthetic)
+
+- Doctor appointment scheduled for next Tuesday to review blood pressure prescription.
+- Monthly mortgage payment and tax return filing reminder for April 2026.
+"""
+
 
 def _write_sample_inputs(inputs_dir: Path) -> None:
     inputs_dir.mkdir(parents=True, exist_ok=True)
@@ -218,6 +230,7 @@ def _write_sample_inputs(inputs_dir: Path) -> None:
     notes_dir = inputs_dir / "notes"
     notes_dir.mkdir(parents=True, exist_ok=True)
     (notes_dir / "reading-list.md").write_text(_LOOSE_NOTE, encoding="utf-8")
+    (notes_dir / "personal-checklist.md").write_text(_SENSITIVE_SAMPLE_NOTE, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +482,14 @@ def run_demo(demo_dir: Path, *, on_stage: StageCallback | None = None) -> DemoSu
     _stage("Stage 4: export")
     export_results = run_export(vault_dir, fmt="all")
 
+    _stage("Stage 5: SQLite FTS5 & SafePull atom index")
+    with SearchIndex(vault_dir) as idx:
+        sync_stats = idx.sync()
+        indexed_atoms = sum(idx.get_compartment_counts().values())
+
+    with SafePullEngine(vault_dir, read_only_audit=True) as engine:
+        pull_preview = engine.search_work("FastAPI PostgreSQL")
+
     context_files = sum(1 for _ in paths.context_dir.rglob("*.md"))
 
     return DemoSummary(
@@ -480,4 +501,8 @@ def run_demo(demo_dir: Path, *, on_stage: StageCallback | None = None) -> DemoSu
         context_files=context_files,
         unresolved_conflicts=synth_summary.unresolved_conflicts,
         exports_written=[res.output_path for res in export_results],
+        indexed_units=sync_stats.units_indexed,
+        indexed_atoms=indexed_atoms,
+        safe_pull_work_hits=len(pull_preview.handles),
+        safe_pull_withheld=dict(pull_preview.withheld),
     )

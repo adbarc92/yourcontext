@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -608,6 +609,15 @@ def _segment_doc_for_index(
 _FileSnapshot = dict[str, tuple[int, int, str]]
 
 
+_PREFETCH_WORKERS = 8
+_PREFETCH_THRESHOLD = 32
+_PREFETCH_CHUNK_SIZE = 64
+
+
+def _read_utf8_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 def _collect_vault_files(paths: VaultPaths) -> _FileSnapshot:
     """Read metadata from directory entries. Materialize Paths only for changed files."""
     discovered: _FileSnapshot = {}
@@ -629,8 +639,11 @@ def _collect_vault_files(paths: VaultPaths) -> _FileSnapshot:
                         continue
                 elif not (name.lower() if os.name == "nt" else name).endswith(".md"):
                     continue
-                if entry.is_file():
-                    st = entry.stat(follow_symlinks=entry.is_symlink())
+                if entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    discovered[f"{prefix}/{name}"] = (st.st_mtime_ns, st.st_size, layer)
+                elif entry.is_symlink() and entry.is_file():
+                    st = entry.stat(follow_symlinks=True)
                     discovered[f"{prefix}/{name}"] = (st.st_mtime_ns, st.st_size, layer)
 
     scan(str(paths.archive_dir), paths.archive_dir.name, "archive", root=True)
@@ -680,6 +693,10 @@ class SearchIndex:
         self._conn_readonly: bool = False
         self._snapshot: _FileSnapshot | None = None
         self._snapshot_version: tuple[int, int] | None = None
+        self._meta_cache_version: tuple[int, int] | None = None
+        self._meta_schema_version: str | None = None
+        self._meta_policy_hash: str | None = None
+        self._meta_counts: tuple[int, int, int] | None = None
         self._atom_queries: dict[_AtomQuery, list[IndexedAtomRow]] = {}
         self._query_version: tuple[int, int] | None = None
 
@@ -728,6 +745,10 @@ class SearchIndex:
             )
         self._snapshot = None
         self._snapshot_version = None
+        self._meta_cache_version = None
+        self._meta_schema_version = None
+        self._meta_policy_hash = None
+        self._meta_counts = None
         self._atom_queries.clear()
 
     def close(self) -> None:
@@ -737,6 +758,10 @@ class SearchIndex:
             self._conn = None
             self._snapshot = None
             self._snapshot_version = None
+            self._meta_cache_version = None
+            self._meta_schema_version = None
+            self._meta_policy_hash = None
+            self._meta_counts = None
             self._atom_queries.clear()
 
     def __enter__(self) -> SearchIndex:
@@ -750,7 +775,9 @@ class SearchIndex:
     ) -> None:
         self.close()
 
-    def sync(self, vault_dir: Path | None = None) -> IndexSyncStats:
+    def sync(
+        self, vault_dir: Path | None = None, *, policy_hash: str | None = None
+    ) -> IndexSyncStats:
         """Incrementally sync `10_archive/`, `20_context/`, `30_exports/`, and `claims.jsonl`."""
         t0 = time.perf_counter()
         if vault_dir is not None:
@@ -763,18 +790,53 @@ class SearchIndex:
 
         discovered = _collect_vault_files(self.paths)
         # Hash before loading so a concurrent edit is caught by the next sync, never missed.
-        policy_hash = _policy_fingerprint(self.paths.meta_dir / _SAFE_PULL_POLICY_FILENAME)
+        if policy_hash is None:
+            policy_hash = _policy_fingerprint(self.paths.meta_dir / _SAFE_PULL_POLICY_FILENAME)
         if self.db_path.is_file():
             conn = self._get_conn(readonly=True)
-            if _read_stored_schema_version(conn) != _SCHEMA_VERSION:
+            version = _database_version(conn)
+            if self._meta_cache_version != version:
+                self._meta_schema_version = _read_stored_schema_version(conn)
+                self._meta_policy_hash = (
+                    _read_meta_value(conn, "safe_pull_policy_hash")
+                    if self._meta_schema_version == _SCHEMA_VERSION
+                    else None
+                )
+                self._meta_counts = None
+                self._meta_cache_version = version
+            if self._meta_schema_version != _SCHEMA_VERSION:
                 self.close()
-            elif _read_meta_value(conn, "safe_pull_policy_hash") == policy_hash:
-                version = _database_version(conn)
+            elif self._meta_policy_hash == policy_hash:
                 if self._snapshot_version != version:
                     self._snapshot = _indexed_files(conn)
                     self._snapshot_version = version
                 if discovered == self._snapshot:
-                    return self._sync_stats(conn, t0, 0, 0, 0, len(discovered))
+                    if self._meta_counts is None:
+                        files_row = conn.execute(
+                            "SELECT COUNT(*) AS c FROM indexed_files"
+                        ).fetchone()
+                        units_row = conn.execute(
+                            "SELECT COUNT(*) AS c FROM indexed_units"
+                        ).fetchone()
+                        claims_row = conn.execute(
+                            "SELECT COUNT(*) AS c FROM indexed_claims"
+                        ).fetchone()
+                        self._meta_counts = (
+                            int(files_row["c"]) if files_row is not None else 0,
+                            int(units_row["c"]) if units_row is not None else 0,
+                            int(claims_row["c"]) if claims_row is not None else 0,
+                        )
+                    files_indexed, units_indexed, claims_indexed = self._meta_counts
+                    return IndexSyncStats(
+                        files_added=0,
+                        files_updated=0,
+                        files_removed=0,
+                        files_unchanged=len(discovered),
+                        units_indexed=units_indexed,
+                        claims_indexed=claims_indexed,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        files_indexed=files_indexed,
+                    )
         elif self._conn is not None:
             self.close()
 
@@ -817,44 +879,100 @@ class SearchIndex:
                 conn.execute("DELETE FROM indexed_files WHERE relpath = ?", (relpath,))
                 files_removed += 1
 
-            for relpath in sorted(discovered, key=_file_order):
-                mtime_ns, size_bytes, layer = discovered[relpath]
+            ordered_paths = sorted(discovered, key=_file_order)
+            changed_paths: list[str] = []
+            for relpath in ordered_paths:
                 prev = existing.get(relpath)
+                layer = discovered[relpath][2]
                 if prev == discovered[relpath] and (not force_atoms or layer == "exports"):
                     files_unchanged += 1
                     continue
+                changed_paths.append(relpath)
 
-                file_path = self.paths.root / relpath
-                if prev is not None:
-                    files_updated += 1
-                else:
-                    files_added += 1
+            bulk_fts = not existing and len(changed_paths) >= _PREFETCH_THRESHOLD
+            if bulk_fts:
+                conn.execute("DROP TRIGGER IF EXISTS indexed_units_ai")
+                conn.execute("DROP TRIGGER IF EXISTS indexed_atoms_ai")
 
-                if layer == "claims":
-                    conn.execute("DELETE FROM indexed_claims")
-                conn.execute("DELETE FROM indexed_units WHERE relpath = ?", (relpath,))
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(unit_rowid), 0) AS m FROM indexed_units"
+            ).fetchone()
+            next_unit_rowid = (int(max_row["m"]) if max_row is not None else 0) + 1
 
-                if layer == "claims":
-                    malformed_claims_skipped = self._index_claims_file(
-                        conn,
-                        relpath,
-                        file_path,
-                        mtime_ns,
-                        size_bytes,
-                        policy=policy,
-                        vault_salt=vault_salt,
-                    )
-                else:
-                    self._index_markdown_file(
-                        conn,
-                        relpath=relpath,
-                        layer=cast(DocLayer, layer),
-                        file_path=file_path,
-                        mtime_ns=mtime_ns,
-                        size_bytes=size_bytes,
-                        policy=policy,
-                        vault_salt=vault_salt,
-                    )
+            use_prefetch = (
+                sum(1 for rel in changed_paths if discovered[rel][2] != "claims")
+                >= _PREFETCH_THRESHOLD
+            )
+            pool: ThreadPoolExecutor | None = (
+                ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) if use_prefetch else None
+            )
+            try:
+                for chunk_start in range(0, len(changed_paths), _PREFETCH_CHUNK_SIZE):
+                    chunk = changed_paths[chunk_start : chunk_start + _PREFETCH_CHUNK_SIZE]
+                    prefetched_texts: dict[str, str] = {}
+                    if pool is not None:
+                        md_chunk = [rel for rel in chunk if discovered[rel][2] != "claims"]
+                        if md_chunk:
+                            md_paths = [self.paths.root / rel for rel in md_chunk]
+                            for rel, text in zip(
+                                md_chunk, pool.map(_read_utf8_text, md_paths), strict=True
+                            ):
+                                prefetched_texts[rel] = text
+
+                    for relpath in chunk:
+                        mtime_ns, size_bytes, layer = discovered[relpath]
+                        prev = existing.get(relpath)
+                        file_path = self.paths.root / relpath
+                        if prev is not None:
+                            files_updated += 1
+                        else:
+                            files_added += 1
+
+                        if layer == "claims":
+                            conn.execute("DELETE FROM indexed_claims")
+                        if prev is not None:
+                            conn.execute("DELETE FROM indexed_units WHERE relpath = ?", (relpath,))
+
+                        if layer == "claims":
+                            malformed_claims_skipped, next_unit_rowid = self._index_claims_file(
+                                conn,
+                                relpath,
+                                file_path,
+                                mtime_ns,
+                                size_bytes,
+                                policy=policy,
+                                vault_salt=vault_salt,
+                                next_unit_rowid=next_unit_rowid,
+                            )
+                        else:
+                            next_unit_rowid = self._index_markdown_file(
+                                conn,
+                                relpath=relpath,
+                                layer=cast(DocLayer, layer),
+                                file_path=file_path,
+                                mtime_ns=mtime_ns,
+                                size_bytes=size_bytes,
+                                policy=policy,
+                                vault_salt=vault_salt,
+                                next_unit_rowid=next_unit_rowid,
+                                raw_text=prefetched_texts.pop(relpath, None),
+                            )
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True)
+
+            if bulk_fts:
+                conn.execute("INSERT INTO units_fts(units_fts) VALUES('rebuild')")
+                conn.execute("INSERT INTO atoms_fts(atoms_fts) VALUES('rebuild')")
+                conn.execute(
+                    "CREATE TRIGGER IF NOT EXISTS indexed_atoms_ai AFTER INSERT ON indexed_atoms "
+                    "BEGIN INSERT INTO atoms_fts(rowid, text) VALUES (new.id, new.text); END"
+                )
+                conn.execute(
+                    "CREATE TRIGGER IF NOT EXISTS indexed_units_ai AFTER INSERT ON indexed_units "
+                    "BEGIN INSERT INTO units_fts(rowid, title, processed_text) "
+                    "VALUES (new.unit_rowid, new.title, new.processed_text); END"
+                )
 
             conn.execute(
                 "INSERT OR REPLACE INTO index_meta(key, value) "
@@ -917,8 +1035,11 @@ class SearchIndex:
         size_bytes: int,
         policy: SafePullPolicy,
         vault_salt: str,
-    ) -> None:
-        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        next_unit_rowid: int,
+        raw_text: str | None = None,
+    ) -> int:
+        if raw_text is None:
+            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
         meta, body = _safe_parse_frontmatter(raw_text)
 
         if layer == "context":
@@ -981,10 +1102,14 @@ class SearchIndex:
 
         segmented = _segment_doc_for_index(doc_id=doc_id, layer=layer, body=body)
         if not segmented:
-            return
+            return next_unit_rowid
 
         rows: list[tuple[object, ...]] = []
+        rowid_by_idx: dict[int, int] = {}
         for unit, raw_sec in segmented:
+            unit_rowid = next_unit_rowid
+            next_unit_rowid += 1
+            rowid_by_idx[unit.unit_index] = unit_rowid
             dl = len(_TOKEN_RE.findall(unit.text.lower()))
             code_heavy = (
                 1
@@ -993,6 +1118,7 @@ class SearchIndex:
             )
             rows.append(
                 (
+                    unit_rowid,
                     relpath,
                     doc_id,
                     unit.unit_index,
@@ -1021,17 +1147,17 @@ class SearchIndex:
         conn.executemany(
             """
             INSERT INTO indexed_units (
-                relpath, doc_id, unit_idx, layer, title, role, turn_ts, heading,
+                unit_rowid, relpath, doc_id, unit_idx, layer, title, role, turn_ts, heading,
                 text, processed_text, dl, raw_char_count, code_char_count,
                 has_table, has_list, list_item_count, has_heading, code_heavy,
                 tier, source_type, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
 
         if layer == "exports":
-            return
+            return next_unit_rowid
         self._index_document_atoms(
             conn,
             relpath=relpath,
@@ -1044,9 +1170,11 @@ class SearchIndex:
             source_subdir=source_subdir,
             updated_at=updated_at,
             segmented=segmented,
+            rowid_by_idx=rowid_by_idx,
             policy=policy,
             vault_salt=vault_salt,
         )
+        return next_unit_rowid
 
     def _index_document_atoms(
         self,
@@ -1062,16 +1190,10 @@ class SearchIndex:
         source_subdir: str,
         updated_at: str,
         segmented: Sequence[tuple[QueryUnit, str]],
+        rowid_by_idx: dict[int, int],
         policy: SafePullPolicy,
         vault_salt: str,
     ) -> None:
-        rowid_by_idx: dict[int, int] = {
-            int(r["unit_idx"]): int(r["unit_rowid"])
-            for r in conn.execute(
-                "SELECT unit_idx, unit_rowid FROM indexed_units WHERE relpath = ? AND doc_id = ?",
-                (relpath, doc_id),
-            )
-        }
 
         placed: list[tuple[int, int, RawAtom]] = []  # (unit_rowid, unit_idx, atom)
         group_offset = 0
@@ -1161,7 +1283,8 @@ class SearchIndex:
         *,
         policy: SafePullPolicy | None = None,
         vault_salt: str | None = None,
-    ) -> int:
+        next_unit_rowid: int = 1,
+    ) -> tuple[int, int]:
         conn.execute(
             """
             INSERT OR REPLACE INTO indexed_files (
@@ -1187,7 +1310,11 @@ class SearchIndex:
                 latest_claims[parsed.id] = parsed
 
         doc_unit_idx: dict[str, int] = {}
-        cur = conn.cursor()
+        unit_rows: list[tuple[object, ...]] = []
+        claim_rows: list[tuple[object, ...]] = []
+        atom_rows: list[tuple[object, ...]] = []
+        atom_positions: list[tuple[str, int, int]] = []
+
         for claim in latest_claims.values():
             unit_idx = doc_unit_idx.get(claim.doc_id, 0)
             doc_unit_idx[claim.doc_id] = unit_idx + 1
@@ -1218,20 +1345,12 @@ class SearchIndex:
                 and (unit.code_char_count / unit.raw_char_count) > 0.40
                 else 0
             )
+            unit_rowid = next_unit_rowid
+            next_unit_rowid += 1
 
-            cur.execute(
-                """
-                INSERT INTO indexed_units (
-                    relpath, doc_id, unit_idx, layer, title, role, turn_ts, heading,
-                    text, processed_text, dl, raw_char_count, code_char_count,
-                    has_table, has_list, list_item_count, has_heading, code_heavy,
-                    tier, source_type, created_at, updated_at
-                ) VALUES (
-                    ?, ?, ?, 'claims', ?, NULL, '', ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, 'A', ?, ?, ?
-                )
-                """,
+            unit_rows.append(
                 (
+                    unit_rowid,
                     relpath,
                     claim.doc_id,
                     unit_idx,
@@ -1250,16 +1369,9 @@ class SearchIndex:
                     claim.kind,
                     timestamp,
                     timestamp,
-                ),
+                )
             )
-            unit_rowid = int(cur.lastrowid or 0)
-            cur.execute(
-                """
-                INSERT OR REPLACE INTO indexed_claims (
-                    claim_id, doc_id, source_archive, subject, kind, statement,
-                    evidence_quote, entities_json, timestamp, confidence, unit_rowid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+            claim_rows.append(
                 (
                     claim.id,
                     claim.doc_id,
@@ -1272,7 +1384,7 @@ class SearchIndex:
                     timestamp,
                     float(claim.confidence),
                     unit_rowid,
-                ),
+                )
             )
             if policy is None or not vault_salt:
                 continue
@@ -1286,15 +1398,11 @@ class SearchIndex:
                 policy=policy,
                 claim_kind=claim.kind,
             )
-            # Namespaced so claim handles never collide with their source document's atoms.
-            _insert_atom(
-                conn,
-                vault_salt=vault_salt,
-                doc_key=f"claims:{claim.doc_id}",
-                unit_idx=unit_idx,
-                atom_idx=atom.atom_idx,
-                relpath=relpath,
-                values=(
+            doc_key = f"claims:{claim.doc_id}"
+            atom_positions.append((doc_key, unit_idx, atom.atom_idx))
+            atom_rows.append(
+                (
+                    compute_atom_handle(vault_salt, doc_key, unit_idx, atom.atom_idx),
                     unit_rowid,
                     relpath,
                     claim.doc_id,
@@ -1309,11 +1417,60 @@ class SearchIndex:
                     cls.epistemic_role,
                     cls.psych_shield,
                     cls.qid_risk,
-                    json.dumps(list(cls.qid_tags)),
+                    json.dumps(cls.qid_tags) if cls.qid_tags else "[]",
                     timestamp,
-                ),
+                )
             )
-        return malformed_skipped
+
+        if unit_rows:
+            conn.executemany(
+                """
+                INSERT INTO indexed_units (
+                    unit_rowid, relpath, doc_id, unit_idx, layer, title, role, turn_ts, heading,
+                    text, processed_text, dl, raw_char_count, code_char_count,
+                    has_table, has_list, list_item_count, has_heading, code_heavy,
+                    tier, source_type, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, 'claims', ?, NULL, '', ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, 'A', ?, ?, ?
+                )
+                """,
+                unit_rows,
+            )
+        if claim_rows:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO indexed_claims (
+                    claim_id, doc_id, source_archive, subject, kind, statement,
+                    evidence_quote, entities_json, timestamp, confidence, unit_rowid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                claim_rows,
+            )
+        if atom_rows and vault_salt:
+            inserted = 0
+
+            def _claim_atom_batch() -> Iterator[tuple[object, ...]]:
+                nonlocal inserted
+                for row in atom_rows:
+                    yield row
+                    inserted += 1
+
+            try:
+                conn.executemany(_ATOM_INSERT_SQL, _claim_atom_batch())
+            except sqlite3.IntegrityError:
+                for i in range(inserted, len(atom_rows)):
+                    doc_key, unit_idx, atom_idx = atom_positions[i]
+                    _insert_atom(
+                        conn,
+                        vault_salt=vault_salt,
+                        doc_key=doc_key,
+                        unit_idx=unit_idx,
+                        atom_idx=atom_idx,
+                        relpath=relpath,
+                        values=atom_rows[i][1:],
+                    )
+        return malformed_skipped, next_unit_rowid
 
     def search_fast(
         self,
