@@ -218,14 +218,181 @@ def test_health_counts_stale_files_and_missing_paths(tmp_path: Path) -> None:
 def test_capsule_includes_context_and_health(tmp_path: Path) -> None:
     paths, notes, _ = _setup(tmp_path)
     _add_context(paths, "topic.md", "# Topic\n\nCapsule body text.")
-    (result,) = run_export(paths.root, fmt="capsule")
+    (result,) = run_export(paths.root, fmt="capsule", include_health=True)
     text = result.output_path.read_text(encoding="utf-8")
     assert result.output_path.name == "CAPSULE.md"
     assert "Capsule body text." in text
     assert "## Live Sources" in text
+    assert text.index("Capsule body text.") < text.index("## Live Sources")
     assert "`live:handbook`" in text
     assert str(notes) not in text
     assert {r.target for r in run_export(paths.root)} == {"claude", "agents", "bundle"}
+    with pytest.raises(ValueError, match="capsule"):
+        run_export(paths.root, include_health=True)
+
+
+def _churn_live_source(notes: Path) -> None:
+    old = time.time() - 90 * 86_400
+    os.utime(notes / "alpha.md", (old, old))
+    for i in range(120):
+        _write(notes / f"extra-{i}.md", "# Extra\n\nMore notes.\n")
+
+
+def test_default_capsule_ignores_live_source_changes(tmp_path: Path) -> None:
+    paths, notes, _ = _setup(tmp_path)
+    _add_context(paths, "topic.md", "# Topic\n\nCapsule body text.")
+    (result,) = run_export(paths.root, fmt="capsule")
+    before = result.output_path.read_bytes()
+    assert b"Capsule body text." in before
+    assert b"## Live Sources" not in before
+
+    _churn_live_source(notes)
+    (result,) = run_export(paths.root, fmt="capsule")
+    assert result.output_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("budget", [700, 900, 1200, 2000])
+def test_health_changes_never_alter_capsule_prefix(tmp_path: Path, budget: int) -> None:
+    paths, notes, _ = _setup(tmp_path)
+    for i in range(12):
+        _add_context(paths, f"topic-{i:02}.md", f"# Topic {i}\n\n" + "Detail line.\n" * (i + 1))
+
+    def compile_parts() -> tuple[str, str]:
+        (result,) = run_export(
+            paths.root, fmt="capsule", budget_bytes_override=budget, include_health=True
+        )
+        assert result.bytes_written <= budget
+        text = result.output_path.read_text(encoding="utf-8")
+        prefix, marker, health = text.partition("## Live Sources")
+        assert marker
+        return prefix, health
+
+    prefix, health = compile_parts()
+    _churn_live_source(notes)
+    new_prefix, new_health = compile_parts()
+    assert new_health != health
+    assert new_prefix == prefix
+
+
+def _add_note(paths: VaultPaths, name: str, frontmatter: str, body: str) -> None:
+    _write(paths.context_dir / name, f"---\n{frontmatter}\n---\n\n{body}\n")
+
+
+def test_slice_capsule_selects_pinned_and_matching_entries(tmp_path: Path) -> None:
+    paths, _, _ = _setup(tmp_path)
+    _add_note(paths, "pinned.md", "priority: 1\nexport_targets: [bundle]", "Pinned invariant.")
+    _add_note(
+        paths, "tagged.md", "export_targets: [bundle]\nslices: [Finance, ops]", "Tagged finance."
+    )
+    _add_note(paths, "only.md", "slices: [finance]\nslice_only: true", "Sliceonly finance.")
+    _add_note(
+        paths,
+        "only-targeted.md",
+        "export_targets: [capsule]\nslices: [ops]\nslice_only: true",
+        "Sliceonly ops.",
+    )
+    _add_note(paths, "untagged.md", "export_targets: [bundle]", "Untagged note.")
+
+    (result,) = run_export(paths.root, slice_name="FINANCE")
+    assert result.output_path.name == "CAPSULE-finance.md"
+    text = result.output_path.read_text(encoding="utf-8")
+    assert result.included_count == 3
+    for expected in ("Pinned invariant.", "Tagged finance.", "Sliceonly finance."):
+        assert expected in text
+    assert "Sliceonly ops." not in text
+    assert "Untagged note." not in text
+    assert not (paths.exports_dir / "CAPSULE.md").exists()
+
+    (result,) = run_export(paths.root, fmt="capsule")
+    text = result.output_path.read_text(encoding="utf-8")
+    assert result.output_path.name == "CAPSULE.md"
+    for expected in ("Pinned invariant.", "Tagged finance.", "Untagged note."):
+        assert expected in text
+    assert "Sliceonly" not in text
+
+
+def test_untargeted_pinned_note_reaches_only_slice_capsules(tmp_path: Path) -> None:
+    paths, _, _ = _setup(tmp_path)
+    _add_note(paths, "pinned.md", "priority: 1", "Untargeted invariant.")
+
+    (result,) = run_export(paths.root, slice_name="finance")
+    assert result.output_path.name == "CAPSULE-finance.md"
+    assert "Untargeted invariant." in result.output_path.read_text(encoding="utf-8")
+
+    others = [*run_export(paths.root), *run_export(paths.root, fmt="capsule")]
+    assert {r.target for r in others} == {"claude", "agents", "bundle", "capsule"}
+    for other in others:
+        text = other.output_path.read_text(encoding="utf-8")
+        assert "Untargeted invariant." not in text
+        assert "pinned.md" not in text
+
+
+@pytest.mark.parametrize("budget", [1, 151, 400, 900])
+def test_slice_capsule_never_exceeds_budget(tmp_path: Path, budget: int) -> None:
+    paths, _, _ = _setup(tmp_path)
+    for i in range(10):
+        _add_note(paths, f"fin-{i}.md", "slices: [finance]", "Détail of the ledger.\n" * 8)
+        _add_note(paths, f"other-{i}.md", "export_targets: [bundle]", "Unrelated note.")
+    (result,) = run_export(
+        paths.root, slice_name="finance", budget_bytes_override=budget, include_health=True
+    )
+    assert result.bytes_written == result.output_path.stat().st_size <= budget
+    assert result.included_count + result.overflow_count == 10
+    assert "other-" not in result.output_path.read_text(encoding="utf-8")
+
+
+def test_slice_names_are_sanitized_and_validated(tmp_path: Path) -> None:
+    paths, _, _ = _setup(tmp_path)
+    (result,) = run_export(paths.root, slice_name="../Q3 Ops")
+    assert result.output_path.name == "CAPSULE-q3-ops.md"
+    assert (paths.exports_dir / "CAPSULE-q3-ops.md").is_file()
+    with pytest.raises(ValueError, match="Slice name"):
+        run_export(paths.root, slice_name="../")
+    with pytest.raises(ValueError, match="capsule"):
+        run_export(paths.root, fmt="claude", slice_name="ops")
+
+
+def test_cli_slice_and_include_health(tmp_path: Path) -> None:
+    paths, _, _ = _setup(tmp_path)
+    _add_note(paths, "ledger.md", "slices: [finance]", "Ledger rules.")
+    args = ["export", "--vault", str(paths.root), "--slice", "Finance"]
+    runner = CliRunner()
+    capsule = paths.exports_dir / "CAPSULE-finance.md"
+
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    text = capsule.read_text(encoding="utf-8")
+    assert "Ledger rules." in text
+    assert "## Live Sources" not in text
+
+    result = runner.invoke(app, [*args, "--include-health"])
+    assert result.exit_code == 0, result.output
+    assert "## Live Sources" in capsule.read_text(encoding="utf-8")
+
+
+def test_status_breaks_lexical_ties_and_backfills_older_indexes(tmp_path: Path) -> None:
+    paths, _, _ = _setup(tmp_path)
+    body = "# Rollout\n\nThe marblecascade rollout plan."
+    # Without the status nudge the newer superseded note would win the tie.
+    _add_note(paths, "a-old.md", "status: superseded\nupdated_at: '2026-06-01'", body)
+    _add_note(paths, "b-new.md", "status: Decided\nupdated_at: '2026-01-01'", body)
+    expected = ["20_context/b-new.md", "20_context/a-old.md"]
+
+    with SearchIndex(paths.root) as idx:
+        idx.sync()
+        hits = idx.search_fast("marblecascade")
+        assert [h.relpath for h in hits] == expected
+        assert hits[0].score > hits[1].score
+        assert [h.relpath for h in idx.search_fast("marblecascade", limit=1)] == expected[:1]
+        idx._get_conn(readonly=False).execute("DROP TABLE doc_status")
+
+    with SearchIndex(paths.root) as idx:
+        assert [h.relpath for h in idx.search_fast("marblecascade")] == expected[::-1]
+        stats = idx.sync()
+        assert (stats.files_updated, stats.files_unchanged) == (0, 4)
+        backfilled = idx.search_fast("marblecascade")
+        assert [h.relpath for h in backfilled] == expected
+        assert [h.unit_rowid for h in backfilled] == [h.unit_rowid for h in hits]
 
 
 @pytest.mark.parametrize("budget", [1, 40, 151, 300, 512, 900, 4096])
@@ -235,7 +402,9 @@ def test_capsule_never_exceeds_budget(tmp_path: Path, budget: int) -> None:
     save_config(VaultConfig(live_sources=sources), paths.config_path)
     for i in range(8):
         _add_context(paths, f"topic-{i}.md", f"# Topic {i}\n\n" + "Détails of the topic.\n" * 12)
-    (result,) = run_export(paths.root, fmt="capsule", budget_bytes_override=budget)
+    (result,) = run_export(
+        paths.root, fmt="capsule", budget_bytes_override=budget, include_health=True
+    )
     assert result.budget_bytes == budget
     assert result.bytes_written == result.output_path.stat().st_size <= budget
     if budget >= 512:

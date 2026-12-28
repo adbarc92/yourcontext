@@ -116,11 +116,28 @@ DROP TABLE IF EXISTS unit_embeddings;
 DROP TABLE IF EXISTS indexed_claims;
 DROP TABLE IF EXISTS indexed_units;
 DROP TABLE IF EXISTS indexed_files;
+DROP TABLE IF EXISTS doc_status;
 DROP TABLE IF EXISTS index_meta;
 COMMIT;
 """
 
-_SCHEMA_SQL = """
+# Small enough to settle near-ties without overriding a clearly better lexical match.
+_STATUS_MULTIPLIERS: dict[str, float] = {
+    "decided": 1.03,
+    "active": 1.03,
+    "superseded": 0.97,
+    "archived": 0.97,
+}
+
+# Additive side table: a schema version bump would discard every stored embedding.
+_DOC_STATUS_SQL = """
+CREATE TABLE IF NOT EXISTS doc_status (
+    relpath TEXT PRIMARY KEY,
+    status TEXT NOT NULL
+);
+"""
+
+_SCHEMA_SQL = _DOC_STATUS_SQL + """
 CREATE TABLE IF NOT EXISTS index_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -413,6 +430,23 @@ def _read_meta_value(conn: sqlite3.Connection, key: str) -> str | None:
     return str(row["value"]) if row is not None else None
 
 
+def _has_doc_status(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_status'"
+    ).fetchone()
+    return row is not None
+
+
+def _store_doc_status(conn: sqlite3.Connection, relpath: str, raw_status: object) -> None:
+    status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+    if status:
+        conn.execute(
+            "INSERT OR REPLACE INTO doc_status(relpath, status) VALUES (?, ?)", (relpath, status)
+        )
+    else:
+        conn.execute("DELETE FROM doc_status WHERE relpath = ?", (relpath,))
+
+
 def _atomize_section(raw_section: str, heading: str) -> list[RawAtom]:
     # Sections never carry frontmatter; a leading `---` rule must not be parsed as YAML.
     text = raw_section
@@ -478,6 +512,28 @@ def _dedupe_hits(hits: Sequence[FastSearchHit]) -> list[FastSearchHit]:
             winners[key] = idx
     keep = set(winners.values())
     return [hit for idx, hit in enumerate(hits) if idx in keep]
+
+
+def _apply_status_multipliers(
+    conn: sqlite3.Connection, hits: list[FastSearchHit]
+) -> list[FastSearchHit]:
+    """Nudge scores by frontmatter `status`; the stable sort keeps all other ordering."""
+    if not hits or not _has_doc_status(conn):
+        return hits
+    relpaths = json.dumps(sorted({hit.relpath for hit in hits}))
+    multipliers = {
+        str(row["relpath"]): _STATUS_MULTIPLIERS.get(str(row["status"]), 1.0)
+        for row in conn.execute(
+            "SELECT relpath, status FROM doc_status "
+            "WHERE relpath IN (SELECT value FROM json_each(?))",
+            (relpaths,),
+        )
+    }
+    if not multipliers:
+        return hits
+    scored = [replace(h, score=h.score * multipliers.get(h.relpath, 1.0)) for h in hits]
+    scored.sort(key=lambda h: h.score, reverse=True)
+    return scored
 
 
 def _apply_recency_fallback(
@@ -814,9 +870,10 @@ class SearchIndex:
             version = _database_version(conn)
             if self._meta_cache_version != version:
                 self._meta_schema_version = _read_stored_schema_version(conn)
+                # An index without `doc_status` must take the write path once to backfill it.
                 self._meta_policy_hash = (
                     _read_meta_value(conn, "safe_pull_policy_hash")
-                    if self._meta_schema_version == _SCHEMA_VERSION
+                    if self._meta_schema_version == _SCHEMA_VERSION and _has_doc_status(conn)
                     else None
                 )
                 self._meta_counts = None
@@ -883,6 +940,8 @@ class SearchIndex:
             policy_hash = _policy_fingerprint(self.paths.meta_dir / _SAFE_PULL_POLICY_FILENAME)
             # Recheck under the writer lock in case another process synced first.
             existing = _indexed_files(conn)
+            if not _has_doc_status(conn):
+                self._backfill_doc_status(conn, existing, live_paths)
             # A changed safe-pull.toml re-classifies every atom-bearing file immediately.
             force_atoms = _read_meta_value(conn, "safe_pull_policy_hash") != policy_hash
             removed_paths = sorted(set(existing.keys()) - set(discovered.keys()))
@@ -894,6 +953,7 @@ class SearchIndex:
                     malformed_claims_skipped = 0
                 conn.execute("DELETE FROM indexed_units WHERE relpath = ?", (relpath,))
                 conn.execute("DELETE FROM indexed_files WHERE relpath = ?", (relpath,))
+                conn.execute("DELETE FROM doc_status WHERE relpath = ?", (relpath,))
                 files_removed += 1
 
             ordered_paths = sorted(discovered, key=_file_order)
@@ -954,7 +1014,7 @@ class SearchIndex:
                             except OSError:
                                 # Another app may lock or delete a live file mid-sync: drop it now
                                 # and retry on the next sync instead of failing the whole vault.
-                                for table in ("indexed_units", "indexed_files"):
+                                for table in ("indexed_units", "indexed_files", "doc_status"):
                                     conn.execute(
                                         f"DELETE FROM {table} WHERE relpath = ?", (relpath,)
                                     )
@@ -1032,6 +1092,20 @@ class SearchIndex:
         return self._sync_stats(
             conn, t0, files_added, files_updated, files_removed, files_unchanged
         )
+
+    def _backfill_doc_status(
+        self, conn: sqlite3.Connection, existing: _FileSnapshot, live_paths: dict[str, Path]
+    ) -> None:
+        """Create `doc_status` in an older index without re-indexing (and un-embedding) files."""
+        conn.execute(_DOC_STATUS_SQL)
+        for relpath, (_, _, layer) in existing.items():
+            is_live = relpath.startswith(LIVE_PREFIX)
+            path = live_paths.get(relpath) if is_live else self.paths.root / relpath
+            if layer == "claims" or path is None:
+                continue
+            with suppress(OSError):
+                meta, _ = _safe_parse_frontmatter(_read_utf8_text(path))
+                _store_doc_status(conn, relpath, meta.get("status"))
 
     @staticmethod
     def _sync_stats(
@@ -1147,6 +1221,8 @@ class SearchIndex:
                 updated_at,
             ),
         )
+
+        _store_doc_status(conn, relpath, meta.get("status"))
 
         segmented = _segment_doc_for_index(doc_id=doc_id, layer=layer, body=body)
         if not segmented:
@@ -1573,7 +1649,7 @@ class SearchIndex:
                     until=until,
                     limit=raw_limit,
                 )
-        return _dedupe_hits(hits)[:limit]
+        return _dedupe_hits(_apply_status_multipliers(conn, hits))[:limit]
 
     def _run_fts_query(
         self,

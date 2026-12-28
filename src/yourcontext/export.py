@@ -23,6 +23,12 @@ _FENCE_COMMENT_RE = re.compile(
     r"<!--\s*(?:yourcontext|manual):(?:begin|end)\s*-->\s*\n?",
     flags=re.IGNORECASE,
 )
+_SLICE_UNSAFE_RE = re.compile(r"[^a-z0-9_-]+")
+
+# Live-source table reserve. It depends only on how many sources are configured, never on their
+# health, so changing counts cannot alter which context entries precede the table.
+_HEALTH_RESERVE_BASE_BYTES = 160
+_HEALTH_RESERVE_PER_SOURCE_BYTES = 256
 
 _TARGET_SPECS: dict[ExportTarget, tuple[str, str]] = {
     "claude": ("CLAUDE.md", "Compiled Context for Claude (`CLAUDE.md`)"),
@@ -53,10 +59,22 @@ class _ContextEntry:
     targets: frozenset[str]
     body: str
     body_bytes: int
+    slices: frozenset[str] = frozenset()
+    slice_only: bool = False
 
 
 def _clean_export_body(body: str) -> str:
     return _FENCE_COMMENT_RE.sub("", body).strip()
+
+
+def _slice_slug(name: str) -> str:
+    """Case-fold a slice name into the `[a-z0-9_-]+` form used for matching and filenames."""
+    return _SLICE_UNSAFE_RE.sub("-", name.strip().lower()).strip("-")
+
+
+def _parse_slices(raw: object) -> frozenset[str]:
+    items = raw if isinstance(raw, list) else [raw] if isinstance(raw, str) else []
+    return frozenset(slug for item in items if (slug := _slice_slug(str(item))))
 
 
 def _load_context_entries(context_dir: Path) -> list[_ContextEntry]:
@@ -67,17 +85,21 @@ def _load_context_entries(context_dir: Path) -> list[_ContextEntry]:
         raw = md_path.read_text(encoding="utf-8")
         meta, body = parse_frontmatter_doc(raw)
         raw_targets = meta.get("export_targets")
-        if not isinstance(raw_targets, list):
-            continue
-        targets = frozenset(str(t).strip().lower() for t in raw_targets if isinstance(t, str))
-        if not targets:
-            continue
+        targets: frozenset[str] = (
+            frozenset(str(t).strip().lower() for t in raw_targets if isinstance(t, str))
+            if isinstance(raw_targets, list)
+            else frozenset()
+        )
+        slices = _parse_slices(meta.get("slices"))
         raw_prio = meta.get("priority", 3)
         priority = (
             raw_prio
             if isinstance(raw_prio, int) and not isinstance(raw_prio, bool) and 1 <= raw_prio <= 5
             else 3
         )
+        # Priority 1 entries are pinned into every slice, so they need no targets or slices.
+        if not targets and not slices and priority != 1:
+            continue
         updated_at = str(meta.get("updated_at") or "")
         summary = str(meta.get("summary") or "").strip() or md_path.stem
         rel = md_path.relative_to(context_dir).as_posix()
@@ -93,6 +115,8 @@ def _load_context_entries(context_dir: Path) -> list[_ContextEntry]:
                 targets=targets,
                 body=cleaned_body,
                 body_bytes=len(cleaned_body.encode("utf-8")),
+                slices=slices,
+                slice_only=meta.get("slice_only") is True,
             )
         )
     return entries
@@ -163,17 +187,25 @@ def _compile_target(
     budget_bytes: int,
     exports_dir: Path,
     live_health: Sequence[LiveSourceHealth] = (),
+    slice_slug: str | None = None,
 ) -> ExportResult:
     filename, title = _TARGET_SPECS[target]
+    if slice_slug is not None:
+        filename = f"CAPSULE-{slice_slug}.md"
+        title = f"Portable Context Capsule (`{filename}`)"
     header = (
         f"# {title}\n\n"
         f"> Deterministically compiled from `20_context/` "
         f"(budget: {budget_bytes:,} bytes)."
     )
 
-    # Context files written before `capsule` existed opt in through their `bundle` target.
-    accepted: set[str] = {"capsule", "bundle"} if target == "capsule" else {target}
-    matching = [e for e in entries if accepted & e.targets]
+    if slice_slug is not None:
+        # Priority 1 entries are pinned invariants and belong to every slice.
+        matching = [e for e in entries if e.priority == 1 or slice_slug in e.slices]
+    else:
+        # Context files written before `capsule` existed opt in through their `bundle` target.
+        accepted: set[str] = {"capsule", "bundle"} if target == "capsule" else {target}
+        matching = [e for e in entries if accepted & e.targets and not e.slice_only]
     # Deterministic ordering: priority ASC, updated_at DESC, relpath ASC
     matching.sort(key=lambda e: e.relpath)
     matching.sort(key=lambda e: e.updated_at, reverse=True)
@@ -192,12 +224,16 @@ def _compile_target(
     current_bytes = len(header.rstrip().encode("utf-8")) + 1
 
     # Reserve the live-source table up front, capped at half the budget so context still fits.
-    appendix = fit_live_sources_markdown(
-        live_health,
-        min(budget_bytes // 2, budget_bytes - current_bytes - separator_overhead),
-    )
-    if appendix:
-        current_bytes += separator_overhead + len(appendix.encode("utf-8"))
+    appendix = ""
+    if live_health:
+        health_reserve = min(
+            budget_bytes // 2,
+            budget_bytes - current_bytes - separator_overhead,
+            _HEALTH_RESERVE_BASE_BYTES + _HEALTH_RESERVE_PER_SOURCE_BYTES * len(live_health),
+        )
+        if health_reserve > 0:
+            appendix = fit_live_sources_markdown(live_health, health_reserve)
+            current_bytes += separator_overhead + health_reserve
 
     for idx, candidate in enumerate(matching):
         has_more = bool(omitted) or (idx + 1 < len(matching))
@@ -241,14 +277,30 @@ def run_export(
     *,
     fmt: ExportFormat = "all",
     budget_bytes_override: int | None = None,
+    include_health: bool = False,
+    slice_name: str | None = None,
 ) -> list[ExportResult]:
     """Deterministically compile `20_context/` into budgeted `30_exports/` files.
 
     `fmt="all"` covers claude, agents, and bundle; `capsule` must be requested explicitly.
     `budget_bytes_override` replaces the configured budget of every selected target.
+    `include_health` appends the volatile live-source table to the end of a capsule; it is off
+    by default so an unchanged `20_context/` always yields byte-identical capsules.
+    `slice_name` compiles only `CAPSULE-<slice>.md`, from entries whose `slices` frontmatter
+    names that slice plus every priority 1 entry.
     """
     if budget_bytes_override is not None and budget_bytes_override < 1:
         raise ValueError("budget_bytes_override must be at least 1.")
+    slice_slug: str | None = None
+    if slice_name is not None:
+        if fmt not in ("all", "capsule"):
+            raise ValueError(f"A slice can only be exported as a capsule, not {fmt!r}.")
+        slice_slug = _slice_slug(slice_name)
+        if not slice_slug:
+            raise ValueError("Slice name must contain at least one of a-z, 0-9, or _.")
+        fmt = "capsule"
+    if include_health and fmt != "capsule":
+        raise ValueError("Live-source health can only be included in a capsule export.")
     paths = resolve_vault_paths(vault_dir)
     if not paths.config_path.is_file():
         raise FileNotFoundError(
@@ -269,9 +321,10 @@ def run_export(
     entries = _load_context_entries(paths.context_dir)
     live_health = (
         [inspect_live_source_health(source) for source in cfg.live_sources]
-        if fmt == "capsule"
+        if include_health
         else []
     )
     return [
-        _compile_target(t, entries, budgets[t], paths.exports_dir, live_health) for t in targets
+        _compile_target(t, entries, budgets[t], paths.exports_dir, live_health, slice_slug)
+        for t in targets
     ]

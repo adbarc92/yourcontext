@@ -705,6 +705,20 @@ def export_cmd(
             help="Override each selected target's budget (approximated as 3 bytes per token).",
         ),
     ] = None,
+    include_health: Annotated[
+        bool,
+        typer.Option(
+            "--include-health",
+            help="Append volatile live-source health to the end of the capsule (capsule only).",
+        ),
+    ] = False,
+    slice_name: Annotated[
+        str | None,
+        typer.Option(
+            "--slice",
+            help="Write only CAPSULE-<slice>.md: notes tagged with this slice plus priority 1.",
+        ),
+    ] = None,
     log_only: Annotated[
         bool,
         typer.Option(
@@ -720,6 +734,8 @@ def export_cmd(
                 vault,
                 fmt=fmt,
                 budget_bytes_override=int(budget_tokens * 3) if budget_tokens is not None else None,
+                include_health=include_health,
+                slice_name=slice_name,
             )
         except Exception as exc:
             _handle_common_error(exc, command="export", session=session)
