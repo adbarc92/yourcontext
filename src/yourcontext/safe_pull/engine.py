@@ -1,17 +1,21 @@
 """Shared SafePull engine behind the MCP tools and the `pull` CLI.
 
 Every emitted atom passes the same gates: compartment, psych shield, epistemic filter,
-scrub + coarsen, post-scrub QID reassessment and the session QID budget. Output never carries
-titles, filenames, paths, raw queries or the compartment of a refused handle.
+scrub + coarsen, post-scrub QID reassessment and the session QID budget. Atom output never
+carries titles, filenames, paths, raw queries or the compartment of a refused handle. Only
+`route_topics` emits titles and slugs, each classified as clean work and scrubbed first.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import weakref
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from types import TracebackType
 
@@ -20,11 +24,12 @@ import httpx
 from yourcontext import index as search_index
 from yourcontext.config import load_config
 from yourcontext.embeddings import DEFAULT_BASE_URL, LocalEmbeddingClient
+from yourcontext.live_sources import LIVE_PREFIX
 from yourcontext.llm import LlmClientError
 from yourcontext.privacy_firewall import ALIAS_MAP_FILENAME, AliasMap, PrivacyFirewall, hash_query
 from yourcontext.vault import resolve_existing_vault_paths
 
-from .classifier import LOCKED_COMPARTMENTS
+from .classifier import LOCKED_COMPARTMENTS, classify_atom
 from .config import SafePullPolicy, load_safe_pull_policy
 from .distill import PreCleansedAtom, distill_atoms
 from .qid import QidRisk, SessionQidBudget, assess_qid, coarsen_text
@@ -41,8 +46,10 @@ _RRF_K = 60
 # nullspace cosine itself is added on top; at 0.05 it outweighs any rank difference in RRF.
 _NULLSPACE_WEIGHT = 0.05
 _QUERY_EMBED_TIMEOUT_S = 10.0
+_ROUTE_MAX_BYTES = 8192
 
 FileKey = bytes | None
+_StatKey = tuple[int, int] | None  # (mtime_ns, size), or None for a missing path.
 
 
 @dataclass(frozen=True)
@@ -73,8 +80,8 @@ class _Tally:
     redactions: dict[str, int] = field(default_factory=dict)
     alias_hits: int = 0
 
-    def withhold(self, reason: str) -> None:
-        self.withheld[reason] = self.withheld.get(reason, 0) + 1
+    def withhold(self, reason: str, count: int = 1) -> None:
+        self.withheld[reason] = self.withheld.get(reason, 0) + count
 
     def absorb(self, passed: _Passed) -> None:
         for key, value in passed.redactions.items():
@@ -91,11 +98,44 @@ class _FetchState:
     items: list[_Passed]
 
 
-def _file_key(path: Path) -> FileKey:
+@dataclass(frozen=True)
+class _RouteNode:
+    """A routing node that passed classification. Its fields are not scrubbed yet."""
+
+    slug: str
+    title: str
+    summary: str
+    slices: tuple[str, ...]
+
+    def words(self) -> set[str]:
+        return _words(" ".join([self.slug, self.title, self.summary, *self.slices]))
+
+
+def _stat_key(path: Path) -> _StatKey:
     try:
-        return hashlib.sha256(path.read_bytes()).digest()
+        st = os.stat(path)
     except FileNotFoundError:
         return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _spaced(label: str) -> str:
+    return label.replace("-", " ").replace("_", " ")
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"\w+", _spaced(text).casefold())) - search_index._STOPWORDS
+
+
+def _join_items(prefix: str, items: Iterable[str], max_bytes: int) -> str:
+    """`prefix a, b, c`, dropping the items that would push the line past `max_bytes`."""
+    line = prefix
+    for item in items:
+        grown = f"{line} {item}" if line == prefix else f"{line}, {item}"
+        if _nbytes(grown) > max_bytes:
+            break
+        line = grown
+    return f"{prefix} none" if line == prefix else line
 
 
 def _locked_reason(compartment: str) -> str:
@@ -151,15 +191,28 @@ def _atom_header(item: _Passed) -> str:
 class SafePullEngine:
     """Gate, scrub and budget atoms from the local SQLite atom index."""
 
-    def __init__(self, vault_dir: Path, *, read_only_audit: bool = False) -> None:
+    def __init__(
+        self, vault_dir: Path, *, read_only_audit: bool = False, auto_sync: bool = True
+    ) -> None:
+        """With `auto_sync=False`, sync only if the index is unusable or the policy changed."""
         self.vault_dir = vault_dir.resolve()
         self.read_only_audit = read_only_audit
-        meta_dir = resolve_existing_vault_paths(self.vault_dir).meta_dir
-        self._alias_path = meta_dir / ALIAS_MAP_FILENAME
-        self._policy_path = meta_dir / _POLICY_FILENAME
-        self._alias_key: FileKey = _file_key(self._alias_path)
+        self._auto_sync = auto_sync
+        paths = resolve_existing_vault_paths(self.vault_dir)
+        self._alias_path = paths.meta_dir / ALIAS_MAP_FILENAME
+        self._policy_path = paths.meta_dir / _POLICY_FILENAME
+        self._fingerprint_paths = (
+            paths.archive_dir,
+            paths.context_dir,
+            paths.exports_dir,
+            paths.meta_dir,
+            paths.config_path,
+            paths.claims_path,
+        )
+        self._vault_fp: tuple[_StatKey, ...] | None = None
+        self._alias_key: FileKey = self._file_key(self._alias_path)
         self._alias_map = AliasMap.load(self.vault_dir)
-        self._policy_key: FileKey = _file_key(self._policy_path)
+        self._policy_key: FileKey = self._file_key(self._policy_path)
         self._policy = load_safe_pull_policy(self.vault_dir)
         self._firewall = PrivacyFirewall(alias_map=self._alias_map)
         self._budget = SessionQidBudget(self.vault_dir, read_only=read_only_audit)
@@ -186,18 +239,45 @@ class SafePullEngine:
 
     # Setup ---------------------------------------------------------------------------------
 
+    def _file_key(self, path: Path) -> FileKey:
+        """Content-based SHA-256 for small config files (catches timestamp-preserving edits)."""
+        try:
+            return hashlib.sha256(path.read_bytes()).digest()
+        except FileNotFoundError:
+            return None
+
+    def _fast_vault_stat_fingerprint(self) -> tuple[_StatKey, ...]:
+        """Stat the top-level vault entries only, never the files below them.
+
+        Changes inside subdirectories or live sources are invisible here. They are picked up by
+        the next explicit sync (`index`, `query`, `watch`) or by any top-level change.
+        """
+        return tuple(_stat_key(path) for path in self._fingerprint_paths)
+
     def _prepare(self) -> None:
-        alias_key = _file_key(self._alias_path)
+        # Keys are stored only after a successful load, so a broken file keeps failing closed.
+        alias_key = self._file_key(self._alias_path)
         if alias_key != self._alias_key:
             self._alias_map = AliasMap.load(self.vault_dir)
             self._firewall = PrivacyFirewall(alias_map=self._alias_map)
             self._alias_key = alias_key
-        policy_key = _file_key(self._policy_path)
-        if policy_key != self._policy_key:
+        policy_key = self._file_key(self._policy_path)
+        policy_changed = policy_key != self._policy_key
+        if policy_changed:
             self._policy = load_safe_pull_policy(self.vault_dir)
             self._policy_key = policy_key
         policy_hash = policy_key.hex() if policy_key is not None else "default"
+
+        if not policy_changed and self._index.is_index_ready(policy_hash=policy_hash):
+            if not self._auto_sync:
+                return
+            if self._vault_fp is not None:
+                fingerprint = self._fast_vault_stat_fingerprint()
+                if fingerprint == self._vault_fp:
+                    return
         self._index.sync(policy_hash=policy_hash)
+        # Taken after the sync, which itself creates files in the meta directory.
+        self._vault_fp = self._fast_vault_stat_fingerprint()
 
     # Layer 2 -------------------------------------------------------------------------------
 
@@ -427,21 +507,21 @@ class SafePullEngine:
     ) -> SafePullResult:
         tally = _Tally()
         epi = [e for e in (epistemic or []) if e] or None
-        # Withheld counts come from the unfiltered candidate set; target rows are judged below.
-        candidates = self._index.search_atoms(query, limit=_CANDIDATE_LIMIT)
-        filtered = False
-        for atom in candidates:
-            if atom.domain_compartment != target:
-                self._evaluate(atom, target, tally, epistemic=epi, max_bytes=max_bytes)
-                filtered = True
-            elif epi and atom.epistemic_role not in epi:
-                filtered = True
-        if filtered:
-            candidates = self._index.search_atoms(
-                query, limit=_CANDIDATE_LIMIT, compartment=target, epistemic=epi
-            )
+        l2 = self._policy.layer2_subspace
+        # SQL tallies the withheld non-target atoms; target rows are judged below.
+        candidates, withheld = self._index.search_atoms_for_safepull(
+            query,
+            target=target,
+            limit=_CANDIDATE_LIMIT,
+            epistemic=epi,
+            l2_enabled=l2.enabled,
+            psych_thresh=l2.psych_reject_threshold,
+            bio_thresh=l2.bio_reject_threshold,
+        )
+        for reason, count in withheld.items():
+            tally.withhold(reason, count)
         layer2_used = False
-        if self._policy.layer2_subspace.enabled:
+        if l2.enabled:
             ranked = self._layer2_rank(query, candidates, target=target, epistemic=epi)
             if ranked is not None:
                 candidates, layer2_used = ranked, True
@@ -792,6 +872,146 @@ class SafePullEngine:
         return self._finish(
             tool="list_work_topics",
             audit_key="",
+            lines=lines,
+            handles=[],
+            tally=tally,
+            max_bytes=cap,
+        )
+
+    # Router --------------------------------------------------------------------------------
+
+    def _routing_reason(self, text: str, relpath: str) -> str | None:
+        """Why routing metadata must be withheld, or None if it is clean work."""
+        label = classify_atom(text, relpath=relpath, layer="context", policy=self._policy)
+        comp = label.domain_compartment
+        if comp == "secret_tainted":
+            return comp
+        if label.psych_shield != "NONE":
+            return "psych_shield"
+        return None if comp == "work" else _locked_reason(comp)
+
+    def _clean_routing_nodes(self, tally: _Tally) -> list[_RouteNode]:
+        """Gate titles, summaries and slices; the index only vouches for the note bodies."""
+        nodes: list[_RouteNode] = []
+        for raw in self._index.list_clean_routing_nodes():
+            relpath = str(raw["relpath"])
+            if relpath.startswith(LIVE_PREFIX):
+                # Policy globs see `live/<ns>/<relpath>`, as they do during indexing.
+                relpath = relpath.replace(":", "/", 2)
+            slug, title, summary = (
+                " ".join(str(raw[key]).split()) for key in ("slug", "title", "summary")
+            )
+            text = "\n".join([slug, _spaced(slug), title, summary])
+            reason = self._routing_reason(text, relpath)
+            if reason is not None:
+                tally.withhold(reason)
+                continue
+            cleaned_meta = self._clean_label(f"{title} {summary}", tally)
+            if cleaned_meta is None:
+                tally.withhold("qid_risk")
+                continue
+            raw_slices = raw["slices"]
+            names = [str(s) for s in raw_slices] if isinstance(raw_slices, list) else []
+            # A short slice name is ambiguous alone, so judge it alongside its clean note.
+            slices = tuple(
+                name
+                for name in names
+                if name.strip()
+                and self._routing_reason(f"{text}\n{name}\n{_spaced(name)}", relpath) is None
+                and self._clean_label(name, _Tally()) is not None
+            )
+            nodes.append(_RouteNode(slug=slug, title=title, summary=summary, slices=slices))
+        return nodes
+
+    def _live_namespace_items(self, tally: _Tally) -> list[str]:
+        items: list[str] = []
+        for namespace, count in self._index.list_live_namespaces():
+            reason = self._routing_reason(_spaced(namespace), f"live/{namespace}/")
+            # A bare name carries no work cue, so only positively sensitive ones are withheld.
+            if reason is not None and reason != "unclassified":
+                tally.withhold(reason)
+                continue
+            label = self._clean_label(namespace, tally)
+            if label is None:
+                tally.withhold("qid_risk")
+                continue
+            items.append(f"{label}={count}")
+        return items
+
+    def _clean_label(self, text: str, tally: _Tally) -> str | None:
+        """Apply aliasing, QID coarsening, firewall scrubbing, and post-scrub QID gating."""
+        aliased, alias_hits = self._alias_map.pseudonymize(" ".join(text.split()))
+        coarse = coarsen_text(
+            aliased,
+            compartment="work",
+            strict_amount_redaction=self._policy.budgets.strict_amount_redaction,
+        )
+        scrubbed = self._firewall.scrub(coarse)
+        post = assess_qid(scrubbed.scrubbed_text, compartment="work")
+        if post.risk == "HIGH":
+            return None
+        tally.alias_hits += alias_hits + scrubbed.alias_hits
+        for key, count in scrubbed.redaction_counts.items():
+            tally.redactions[key] = tally.redactions.get(key, 0) + count
+        return _preview(scrubbed.scrubbed_text)
+
+    def _scrub_label(self, text: str, tally: _Tally) -> str:
+        cleaned = self._clean_label(text, tally)
+        return cleaned if cleaned is not None else "[REDACTED]"
+
+    def _route_line(self, node: _RouteNode, tally: _Tally) -> str:
+        line = f"- {self._scrub_label(node.slug, tally)}: {self._scrub_label(node.title, tally)}"
+        if node.summary:
+            line += f" - {self._scrub_label(node.summary, tally)}"
+        if node.slices:
+            line += f" [{self._scrub_label(', '.join(node.slices), tally)}]"
+        return line
+
+    def route_topics(
+        self, query: str | None = None, *, max_bytes: int = _ROUTE_MAX_BYTES
+    ) -> SafePullResult:
+        """Compact map of clean work notes, best `query` matches first, within `max_bytes`."""
+        self._prepare()
+        cap = max(1, min(max_bytes, _ROUTE_MAX_BYTES))
+        tally = _Tally()
+        comps = self._index.get_compartment_counts()
+        roles = self._index.get_epistemic_counts(work_only=True)
+        live_items = self._live_namespace_items(tally)
+        nodes = self._clean_routing_nodes(tally)
+        if terms := _words(query or ""):
+            # Stable sort: ties keep the index order (router docs, priority, newest first).
+            nodes.sort(key=lambda node: -len(terms & node.words()))
+
+        slice_counts = Counter(name for node in nodes for name in node.slices)
+        ranked_slices = sorted(slice_counts.items(), key=lambda item: (-item[1], item[0]))
+        # Neither list may crowd out the routes themselves.
+        list_cap = cap // 4
+        header = [
+            f"route_topics: {len(nodes)} route(s)",
+            "compartments: "
+            + (" ".join(f"{k}={v}" for k, v in sorted(comps.items())) or "none"),
+            "work epistemic: "
+            + (" ".join(f"{k}={v}" for k, v in sorted(roles.items())) or "none"),
+            _join_items(
+                "slices:",
+                (f"{self._scrub_label(name, tally)}={n}" for name, n in ranked_slices),
+                list_cap,
+            ),
+            _join_items("live_sources:", live_items, list_cap),
+            "routes:",
+        ]
+
+        # Reserve the footer up front: `_cap_bytes` would otherwise drop it first.
+        room = cap - _nbytes(self._footer(tally.withheld))
+        lines: list[str] = []
+        for line in chain(header, (self._route_line(node, tally) for node in nodes)):
+            room -= _nbytes(line) + 1
+            if room < 0:
+                break
+            lines.append(line)
+        return self._finish(
+            tool="route_topics",
+            audit_key=query or "",
             lines=lines,
             handles=[],
             tally=tally,

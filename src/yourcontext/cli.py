@@ -21,7 +21,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from yourcontext.config import RawMode
+from yourcontext.config import RawMode, load_config
 from yourcontext.db import ManifestDB
 from yourcontext.demo import run_demo
 from yourcontext.doctor import run_doctor
@@ -30,6 +30,7 @@ from yourcontext.extract import run_extract
 from yourcontext.guides import PROVIDER_GUIDES
 from yourcontext.index import SearchIndex
 from yourcontext.ingest import run_ingest
+from yourcontext.live_sources import inspect_live_source_health, load_live_sources
 from yourcontext.llm import LlmClientError
 from yourcontext.llm_guides import get_llm_setup_guide
 from yourcontext.logging_utils import LogOnlySession, emit_safe_metrics
@@ -691,8 +692,33 @@ def export_cmd(
     ],
     fmt: Annotated[
         ExportFormat,
-        typer.Option("--format", help="Export target: claude, agents, bundle, or all."),
+        typer.Option(
+            "--format",
+            help="Export target: claude, agents, bundle, capsule, or all (all excludes capsule).",
+        ),
     ] = "all",
+    budget_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--budget-tokens",
+            min=1,
+            help="Override each selected target's budget (approximated as 3 bytes per token).",
+        ),
+    ] = None,
+    include_health: Annotated[
+        bool,
+        typer.Option(
+            "--include-health",
+            help="Append volatile live-source health to the end of the capsule (capsule only).",
+        ),
+    ] = False,
+    slice_name: Annotated[
+        str | None,
+        typer.Option(
+            "--slice",
+            help="Write only CAPSULE-<slice>.md: notes tagged with this slice plus priority 1.",
+        ),
+    ] = None,
     log_only: Annotated[
         bool,
         typer.Option(
@@ -704,7 +730,13 @@ def export_cmd(
     """Stage 4 deterministic budgeted compilation into `30_exports/`."""
     with _command_output("export", vault, log_only) as (out, session):
         try:
-            results = run_export(vault, fmt=fmt)
+            results = run_export(
+                vault,
+                fmt=fmt,
+                budget_bytes_override=int(budget_tokens * 3) if budget_tokens is not None else None,
+                include_health=include_health,
+                slice_name=slice_name,
+            )
         except Exception as exc:
             _handle_common_error(exc, command="export", session=session)
             return
@@ -2117,7 +2149,12 @@ def watch_cmd(
                     if detected not in watch_targets:
                         watch_targets.append(detected)
 
-            watcher = VaultWatcher(vault, watch_targets, raw_mode=raw_mode)
+            watcher = VaultWatcher(
+                vault,
+                watch_targets,
+                raw_mode=raw_mode,
+                live_sources=load_live_sources(paths.config_path),
+            )
 
             if once:
                 stats = watcher.run_once()
@@ -2254,8 +2291,74 @@ def brief_cmd(
         _handle_common_error(exc, command="brief")
 
 
+sources_app = typer.Typer(
+    name="sources", help="Inspect configured live sources.", no_args_is_help=True
+)
+app.add_typer(sources_app, name="sources")
+
+
+@sources_app.callback()
+def _sources_callback() -> None:
+    """Inspect configured live sources."""
+
+
+@sources_app.command("health")
+def sources_health_cmd(
+    vault: Annotated[
+        Path,
+        typer.Option("--vault", help="Path to an initialized yourcontext vault."),
+    ],
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print machine-readable JSON."),
+    ] = False,
+) -> None:
+    """Report file counts, staleness, and Git state for each live source (read-only)."""
+    with _command_output("sources-health", vault, False) as (out, session):
+        try:
+            paths = resolve_vault_paths(vault)
+            if not paths.config_path.is_file():
+                raise FileNotFoundError(
+                    f"Vault not initialized at {paths.root}. Run `yourcontext init` first."
+                )
+            sources = load_config(paths.config_path).live_sources
+            health_list = [inspect_live_source_health(source) for source in sources]
+        except Exception as exc:
+            _handle_common_error(exc, command="sources-health", session=session)
+            return
+
+        if as_json and session is None:
+            typer.echo(json.dumps([h.model_dump() for h in health_list], indent=2))
+            return
+        table = Table(title="Live Source Health")
+        for column in ("Source", "Path", "Files", "Stale", "Branch", "Behind", "Warnings"):
+            table.add_column(column)
+        for h in health_list:
+            table.add_row(
+                escape(h.name),
+                escape(h.path),
+                f"{h.file_count:,}",
+                f"{h.stale_file_count:,}",
+                escape(h.git_branch or "-"),
+                str(h.git_behind_count) if h.git_behind_count is not None else "-",
+                escape("; ".join(h.warnings) or "ok"),
+            )
+        out.print(table)
+        if session is not None:
+            emit_safe_metrics(
+                "sources-health",
+                ok=True,
+                metrics={
+                    "sources": len(health_list),
+                    "files": sum(h.file_count for h in health_list),
+                    "stale_files": sum(h.stale_file_count for h in health_list),
+                    "warnings": sum(len(h.warnings) for h in health_list),
+                },
+            )
+
+
 # ---------------------------------------------------------------------------
-# pull: governed SafePull retrieval (never echoes vault paths or titles)
+# pull: governed SafePull retrieval (never echoes vault paths; only `route` shows clean titles)
 # ---------------------------------------------------------------------------
 
 pull_app = typer.Typer(
@@ -2349,6 +2452,28 @@ def pull_set_default_vault_cmd(
 ) -> None:
     """Save the default vault used when `--vault` is omitted (path is not echoed)."""
     _save_default_vault(path)
+
+
+@pull_app.command("route")
+def pull_route_cmd(
+    query: Annotated[
+        str | None, typer.Argument(help="Optional topic; matching notes are listed first.")
+    ] = None,
+    max_bytes: Annotated[
+        int, typer.Option("--max-bytes", min=1, help="UTF-8 byte cap (at most 8192).")
+    ] = 8192,
+    vault: Annotated[Path | None, typer.Option("--vault", help=_PULL_VAULT_HELP)] = None,
+    read_only_audit: Annotated[
+        bool, typer.Option("--read-only-audit", help=_PULL_AUDIT_HELP)
+    ] = False,
+) -> None:
+    """Print a compact map of clean work notes, slices and live sources."""
+    _run_pull(
+        vault,
+        read_only_audit,
+        lambda engine: engine.route_topics(query, max_bytes=max_bytes),
+        fail_on_error=False,
+    )
 
 
 @pull_app.command("search")

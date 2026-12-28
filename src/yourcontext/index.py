@@ -11,13 +11,15 @@ import re
 import secrets
 import sqlite3
 import time
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import httpx
 from pydantic import BaseModel
@@ -30,12 +32,16 @@ from yourcontext.embeddings import (
     pack_vector,
     recency_boost,
     unpack_vector,
+    vector_view,
 )
+from yourcontext.export import _parse_slices
+from yourcontext.live_sources import LIVE_PREFIX, collect_live_files, load_live_sources
 from yourcontext.llm import LlmClientError
 from yourcontext.models import Claim, SignalTier
 from yourcontext.query.scanner import (
     _CONTEXT_MARKER_LINE_RE,
     DocLayer,
+    PoolTotals,
     QueryUnit,
     ScannedClaim,
     ScannedDoc,
@@ -52,7 +58,7 @@ from yourcontext.query.scanner import (
     _split_chat_turns,
     _split_h2_sections,
 )
-from yourcontext.query.spec import QuerySpec
+from yourcontext.query.spec import QueryMatching, QuerySpec, WeightedTerm
 from yourcontext.safe_pull.atomizer import (
     RawAtom,
     atomize_claim,
@@ -76,6 +82,12 @@ _SAFE_PULL_POLICY_FILENAME = "safe-pull.toml"
 _MONTH_PREFIX_RE = re.compile(r"^\d{4}-\d{2}")
 _HANDLE_ATTEMPTS = 8
 _ATOM_SEARCH_MAX_LIMIT = 200
+_WITHHELD_TALLY_LIMIT = 40
+_STAGED_RERANK_MIN_EMBEDDINGS = 512
+_ROUTER_DOC_NAMES: frozenset[str] = frozenset({"router.md", "index.md", "status.md"})
+_DEFAULT_ROUTING_PRIORITY = 3
+# Terms whose regex matches are always FTS5 matches too: ASCII words, optionally a final prefix.
+_FTS_SAFE_TERM_RE = re.compile(r"[A-Za-z0-9]+(?: +[A-Za-z0-9]+)*\*?")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _TURN_TS_RE = re.compile(r"\(([^)\n]+)\)\s*$")
 _FTS_TOKEN_RE = re.compile(r"(?u)\w+(?:\*)?")
@@ -114,11 +126,44 @@ DROP TABLE IF EXISTS unit_embeddings;
 DROP TABLE IF EXISTS indexed_claims;
 DROP TABLE IF EXISTS indexed_units;
 DROP TABLE IF EXISTS indexed_files;
+DROP TABLE IF EXISTS doc_status;
+DROP TABLE IF EXISTS routing_nodes;
 DROP TABLE IF EXISTS index_meta;
 COMMIT;
 """
 
-_SCHEMA_SQL = """
+# Small enough to settle near-ties without overriding a clearly better lexical match.
+_STATUS_MULTIPLIERS: dict[str, float] = {
+    "decided": 1.03,
+    "active": 1.03,
+    "superseded": 0.97,
+    "archived": 0.97,
+    "closed": 0.97,
+}
+
+# Additive side tables: a schema version bump would discard every stored embedding.
+_DOC_STATUS_SQL = """
+CREATE TABLE IF NOT EXISTS doc_status (
+    relpath TEXT PRIMARY KEY,
+    status TEXT NOT NULL
+);
+"""
+
+_ROUTING_NODES_SQL = """
+CREATE TABLE IF NOT EXISTS routing_nodes (
+    relpath TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    slices_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 3,
+    updated_at TEXT NOT NULL DEFAULT '',
+    is_router_doc INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+_SCHEMA_SQL = _DOC_STATUS_SQL + _ROUTING_NODES_SQL + """
 CREATE TABLE IF NOT EXISTS index_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -352,6 +397,66 @@ _ATOM_SELECT = """
            COALESCE(e.bio_proj_score, 0.0) AS bio_proj_score
 """
 
+_STATUS_MULT_SQL = (
+    "CASE COALESCE(ds.status, '') "
+    "WHEN 'decided' THEN 1.03 "
+    "WHEN 'active' THEN 1.03 "
+    "WHEN 'superseded' THEN 0.97 "
+    "WHEN 'archived' THEN 0.97 "
+    "WHEN 'closed' THEN 0.97 "
+    "ELSE 1.0 END"
+)
+
+
+def _safepull_sql(*, has_status: bool) -> str:
+    # One FTS5 pass feeding both target candidates and withheld tally. Applying status multipliers
+    # before LIMIT prevents demoted docs from crowding active ones out even at limit=1 or 200.
+    status_join = "LEFT JOIN doc_status AS ds ON ds.relpath = a.relpath" if has_status else ""
+    bm_expr = f"bm25(atoms_fts) * ({_STATUS_MULT_SQL})" if has_status else "bm25(atoms_fts)"
+    return f"""
+        WITH hits AS MATERIALIZED (
+            SELECT a.id, a.updated_at, a.domain_compartment AS comp, a.epistemic_role AS role,
+                   {bm_expr} AS bm
+            FROM atoms_fts
+            JOIN indexed_atoms AS a ON a.id = atoms_fts.rowid
+            {status_join}
+            WHERE atoms_fts MATCH :expr
+        ),
+        top_hits AS (
+            SELECT id, comp FROM hits
+            ORDER BY bm ASC, updated_at DESC, id ASC
+            LIMIT :tally_limit
+        ),
+        target_hits AS (
+            SELECT id, bm FROM hits
+            WHERE comp = :target
+              AND (:any_role OR role IN (SELECT value FROM json_each(:roles)))
+            ORDER BY bm ASC, updated_at DESC, id ASC
+            LIMIT :target_limit
+        )
+        SELECT 'total' AS kind, '' AS label, COUNT(*) AS val FROM hits
+        UNION ALL
+        SELECT 'target', id, -bm FROM target_hits
+        UNION ALL
+        SELECT 'withheld',
+               CASE
+                   WHEN t.comp = 'secret_tainted' THEN 'secret_tainted'
+                   WHEN :l2 AND COALESCE(e.psych_proj_score, 0.0) >= :psych THEN 'psych_shield'
+                   WHEN :l2 AND COALESCE(e.bio_proj_score, 0.0) >= :bio THEN 'qid_risk'
+                   WHEN t.comp = 'unclassified' THEN 'unclassified'
+                   ELSE 'locked_' || t.comp
+               END AS reason,
+               COUNT(*)
+        FROM top_hits AS t
+        LEFT JOIN atom_embeddings AS e ON e.atom_id = t.id
+        WHERE t.comp != :target
+        GROUP BY reason
+    """
+
+
+_SAFEPULL_SQL_WITH_STATUS = _safepull_sql(has_status=True)
+_SAFEPULL_SQL_NO_STATUS = _safepull_sql(has_status=False)
+
 _ATOM_INSERT_SQL = """
     INSERT INTO indexed_atoms (
         handle, unit_rowid, relpath, doc_id, logical_id, layer, tier, source_subdir,
@@ -409,6 +514,85 @@ def _read_meta_value(conn: sqlite3.Connection, key: str) -> str | None:
     except sqlite3.OperationalError:
         return None
     return str(row["value"]) if row is not None else None
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _has_doc_status(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "doc_status")
+
+
+def _has_routing_nodes(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "routing_nodes")
+
+
+def _normalize_status(raw_status: object) -> str:
+    return raw_status.strip().lower() if isinstance(raw_status, str) else ""
+
+
+def _file_name(relpath: str) -> str:
+    """Basename of a vault relpath or of the `<rel>` part of `live:<ns>:<rel>`."""
+    if relpath.startswith(LIVE_PREFIX):
+        relpath = relpath.split(":", 2)[-1]
+    return relpath.rsplit("/", 1)[-1]
+
+
+def _is_routing_path(relpath: str, layer: str) -> bool:
+    return layer == "context" or (
+        layer == "archive" and _file_name(relpath).lower() in _ROUTER_DOC_NAMES
+    )
+
+
+def _store_routing_node(
+    conn: sqlite3.Connection,
+    relpath: str,
+    meta: dict[str, Any],
+    *,
+    title: str,
+    updated_at: str,
+) -> None:
+    name = _file_name(relpath)
+    raw_priority = meta.get("priority")
+    priority = (
+        raw_priority
+        if isinstance(raw_priority, int)
+        and not isinstance(raw_priority, bool)
+        and 1 <= raw_priority <= 5
+        else _DEFAULT_ROUTING_PRIORITY
+    )
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO routing_nodes (
+            relpath, slug, title, summary, slices_json, status, priority, updated_at, is_router_doc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            relpath,
+            Path(name).stem,
+            title,
+            " ".join(str(meta.get("summary") or "").split()),
+            json.dumps(sorted(_parse_slices(meta.get("slices")))),
+            _normalize_status(meta.get("status")),
+            priority,
+            updated_at,
+            1 if name.lower() in _ROUTER_DOC_NAMES else 0,
+        ),
+    )
+
+
+def _store_doc_status(conn: sqlite3.Connection, relpath: str, raw_status: object) -> None:
+    status = _normalize_status(raw_status)
+    if status:
+        conn.execute(
+            "INSERT OR REPLACE INTO doc_status(relpath, status) VALUES (?, ?)", (relpath, status)
+        )
+    else:
+        conn.execute("DELETE FROM doc_status WHERE relpath = ?", (relpath,))
 
 
 def _atomize_section(raw_section: str, heading: str) -> list[RawAtom]:
@@ -476,6 +660,77 @@ def _dedupe_hits(hits: Sequence[FastSearchHit]) -> list[FastSearchHit]:
             winners[key] = idx
     keep = set(winners.values())
     return [hit for idx, hit in enumerate(hits) if idx in keep]
+
+
+def _load_status_multipliers(
+    conn: sqlite3.Connection, relpaths: Iterable[str]
+) -> dict[str, float]:
+    if not _has_doc_status(conn):
+        return {}
+    return {
+        str(row["relpath"]): _STATUS_MULTIPLIERS.get(str(row["status"]), 1.0)
+        for row in conn.execute(
+            "SELECT relpath, status FROM doc_status "
+            "WHERE relpath IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(set(relpaths))),),
+        )
+    }
+
+
+def _apply_status_multipliers(
+    conn: sqlite3.Connection, hits: list[FastSearchHit]
+) -> list[FastSearchHit]:
+    """Nudge scores by frontmatter `status`; the stable sort keeps all other ordering."""
+    multipliers = _load_status_multipliers(conn, (h.relpath for h in hits)) if hits else {}
+    if not multipliers:
+        return hits
+    scored = [replace(h, score=h.score * multipliers.get(h.relpath, 1.0)) for h in hits]
+    scored.sort(key=lambda h: h.score, reverse=True)
+    return scored
+
+
+def _rank_atoms(conn: sqlite3.Connection, atoms: list[IndexedAtomRow]) -> list[IndexedAtomRow]:
+    """Apply `status` multipliers and order by `(-score, updated_at DESC, id ASC)`."""
+    multipliers = _load_status_multipliers(conn, (a.relpath for a in atoms)) if atoms else {}
+    ranked = [
+        replace(a, score=a.score * multipliers[a.relpath]) if a.relpath in multipliers else a
+        for a in atoms
+    ]
+    ranked.sort(key=lambda a: a.id)
+    ranked.sort(key=lambda a: a.updated_at, reverse=True)
+    ranked.sort(key=lambda a: a.score, reverse=True)
+    return ranked
+
+
+def _atom_raw_limit(conn: sqlite3.Connection, limit: int) -> int:
+    # Over-fetch so demoted docs cannot crowd active ones out before the multipliers apply.
+    return min(limit * 2, _ATOM_SEARCH_MAX_LIMIT) if _has_doc_status(conn) else limit
+
+
+def _unit_filters(
+    *,
+    layers: Sequence[str],
+    tiers: Sequence[str],
+    source_types: Sequence[str] | None,
+    since: str | None,
+    until: str | None,
+) -> tuple[list[str], list[object]]:
+    """SQL predicates and parameters scoping `indexed_units AS u`."""
+    clauses = [
+        f"u.layer IN ({','.join('?' for _ in layers)})",
+        f"u.tier IN ({','.join('?' for _ in tiers)})",
+    ]
+    params: list[object] = [*layers, *tiers]
+    if source_types:
+        clauses.append(f"u.source_type IN ({','.join('?' for _ in source_types)})")
+        params.extend(source_types)
+    if since is not None:
+        clauses.append("(u.updated_at = '' OR substr(u.updated_at, 1, 10) >= ?)")
+        params.append(since)
+    if until is not None:
+        clauses.append("(u.created_at = '' OR substr(u.created_at, 1, 10) <= ?)")
+        params.append(until)
+    return clauses, params
 
 
 def _apply_recency_fallback(
@@ -569,6 +824,33 @@ def _build_fts5_query(
     if operator == "OR" and len(parts) > 1:
         return " OR ".join(parts)
     return " ".join(parts)
+
+
+def _fts_term_expr(term: WeightedTerm) -> str | None:
+    """FTS5 expression matching a superset of the term's regex, or None if none is safe."""
+    raw = term.term
+    if term.regex or _FTS_SAFE_TERM_RE.fullmatch(raw) is None:
+        return None
+    phrase = " ".join(raw.removesuffix("*").split())
+    return f'"{phrase}"*' if raw.endswith("*") else f'"{phrase}"'
+
+
+def _build_scan_prefilter(matching: QueryMatching) -> tuple[str, str] | None:
+    """`(doc_expr, term_expr)` for `load_scan_from_index`, or None to materialize every doc.
+
+    `doc_expr` finds docs that can match; `term_expr` finds every unit that contributes to the
+    document frequency of an anchor or booster.
+    """
+    if matching.use_regex or matching.case_sensitive:
+        return None
+    exprs: list[str] = []
+    for term in (*matching.anchors, *matching.boosters):
+        expr = _fts_term_expr(term)
+        if expr is None:
+            return None
+        exprs.append(expr)
+    operator = " AND " if matching.require_all_anchors else " OR "
+    return operator.join(exprs[: len(matching.anchors)]), " OR ".join(exprs)
 
 
 def _segment_doc_for_index(
@@ -675,6 +957,7 @@ def _file_order(relpath: str) -> tuple[str, str, str]:
 
 
 _AtomQuery = tuple[str, int, str | None, tuple[str, ...]]
+_SafePullQuery = tuple[str, str, int, tuple[str, ...], bool, float, float]
 
 
 def _database_version(conn: sqlite3.Connection) -> tuple[int, int]:
@@ -698,6 +981,9 @@ class SearchIndex:
         self._meta_policy_hash: str | None = None
         self._meta_counts: tuple[int, int, int] | None = None
         self._atom_queries: dict[_AtomQuery, list[IndexedAtomRow]] = {}
+        self._safepull_queries: dict[
+            _SafePullQuery, tuple[list[IndexedAtomRow], dict[str, int]]
+        ] = {}
         self._query_version: tuple[int, int] | None = None
 
     def _get_conn(self, *, readonly: bool = False) -> sqlite3.Connection:
@@ -750,6 +1036,7 @@ class SearchIndex:
         self._meta_policy_hash = None
         self._meta_counts = None
         self._atom_queries.clear()
+        self._safepull_queries.clear()
 
     def close(self) -> None:
         if self._conn is not None:
@@ -763,6 +1050,7 @@ class SearchIndex:
             self._meta_policy_hash = None
             self._meta_counts = None
             self._atom_queries.clear()
+            self._safepull_queries.clear()
 
     def __enter__(self) -> SearchIndex:
         return self
@@ -775,10 +1063,25 @@ class SearchIndex:
     ) -> None:
         self.close()
 
+    def _collect_files(self) -> tuple[_FileSnapshot, dict[str, Path]]:
+        """Snapshot vault files plus live sources, with the absolute path of each live file."""
+        discovered = _collect_vault_files(self.paths)
+        live_paths: dict[str, Path] = {}
+        sources = load_live_sources(self.paths.config_path)
+        if sources:
+            live_files = collect_live_files(sources, self.paths.root)
+            for relpath, (path, mtime_ns, size_bytes) in live_files.items():
+                discovered[relpath] = (mtime_ns, size_bytes, "archive")
+                live_paths[relpath] = path
+        return discovered, live_paths
+
     def sync(
         self, vault_dir: Path | None = None, *, policy_hash: str | None = None
     ) -> IndexSyncStats:
-        """Incrementally sync `10_archive/`, `20_context/`, `30_exports/`, and `claims.jsonl`."""
+        """Incrementally sync vault layers, `claims.jsonl`, and configured live sources.
+
+        Live sources are read in place and stored in the archive layer as `live:<ns>:<relpath>`.
+        """
         t0 = time.perf_counter()
         if vault_dir is not None:
             resolved = vault_dir.resolve()
@@ -788,7 +1091,7 @@ class SearchIndex:
                 self.paths = resolve_existing_vault_paths(self.vault_dir)
                 self.db_path = self.paths.meta_dir / "search.sqlite"
 
-        discovered = _collect_vault_files(self.paths)
+        discovered, live_paths = self._collect_files()
         # Hash before loading so a concurrent edit is caught by the next sync, never missed.
         if policy_hash is None:
             policy_hash = _policy_fingerprint(self.paths.meta_dir / _SAFE_PULL_POLICY_FILENAME)
@@ -797,9 +1100,12 @@ class SearchIndex:
             version = _database_version(conn)
             if self._meta_cache_version != version:
                 self._meta_schema_version = _read_stored_schema_version(conn)
+                # An index missing a side table must take the write path once to backfill it.
                 self._meta_policy_hash = (
                     _read_meta_value(conn, "safe_pull_policy_hash")
                     if self._meta_schema_version == _SCHEMA_VERSION
+                    and _has_doc_status(conn)
+                    and _has_routing_nodes(conn)
                     else None
                 )
                 self._meta_counts = None
@@ -862,10 +1168,14 @@ class SearchIndex:
         conn.execute("BEGIN IMMEDIATE")
         try:
             # Re-scan filesystem under the writer lock so concurrent syncs never drop new files.
-            discovered = _collect_vault_files(self.paths)
+            discovered, live_paths = self._collect_files()
             policy_hash = _policy_fingerprint(self.paths.meta_dir / _SAFE_PULL_POLICY_FILENAME)
             # Recheck under the writer lock in case another process synced first.
             existing = _indexed_files(conn)
+            if not _has_doc_status(conn):
+                self._backfill_doc_status(conn, existing, live_paths)
+            if not _has_routing_nodes(conn):
+                self._backfill_routing_nodes(conn, existing, live_paths)
             # A changed safe-pull.toml re-classifies every atom-bearing file immediately.
             force_atoms = _read_meta_value(conn, "safe_pull_policy_hash") != policy_hash
             removed_paths = sorted(set(existing.keys()) - set(discovered.keys()))
@@ -877,6 +1187,8 @@ class SearchIndex:
                     malformed_claims_skipped = 0
                 conn.execute("DELETE FROM indexed_units WHERE relpath = ?", (relpath,))
                 conn.execute("DELETE FROM indexed_files WHERE relpath = ?", (relpath,))
+                conn.execute("DELETE FROM doc_status WHERE relpath = ?", (relpath,))
+                conn.execute("DELETE FROM routing_nodes WHERE relpath = ?", (relpath,))
                 files_removed += 1
 
             ordered_paths = sorted(discovered, key=_file_order)
@@ -911,7 +1223,11 @@ class SearchIndex:
                     chunk = changed_paths[chunk_start : chunk_start + _PREFETCH_CHUNK_SIZE]
                     prefetched_texts: dict[str, str] = {}
                     if pool is not None:
-                        md_chunk = [rel for rel in chunk if discovered[rel][2] != "claims"]
+                        md_chunk = [
+                            rel
+                            for rel in chunk
+                            if discovered[rel][2] != "claims" and rel not in live_paths
+                        ]
                         if md_chunk:
                             md_paths = [self.paths.root / rel for rel in md_chunk]
                             for rel, text in zip(
@@ -922,7 +1238,28 @@ class SearchIndex:
                     for relpath in chunk:
                         mtime_ns, size_bytes, layer = discovered[relpath]
                         prev = existing.get(relpath)
-                        file_path = self.paths.root / relpath
+                        raw_text = prefetched_texts.pop(relpath, None)
+                        live_path = live_paths.get(relpath)
+                        if live_path is None:
+                            file_path = self.paths.root / relpath
+                        else:
+                            file_path = live_path
+                            try:
+                                raw_text = _read_utf8_text(live_path)
+                            except OSError:
+                                # Another app may lock or delete a live file mid-sync: drop it now
+                                # and retry on the next sync instead of failing the whole vault.
+                                for table in (
+                                    "indexed_units",
+                                    "indexed_files",
+                                    "doc_status",
+                                    "routing_nodes",
+                                ):
+                                    conn.execute(
+                                        f"DELETE FROM {table} WHERE relpath = ?", (relpath,)
+                                    )
+                                files_removed += 1 if prev is not None else 0
+                                continue
                         if prev is not None:
                             files_updated += 1
                         else:
@@ -955,7 +1292,7 @@ class SearchIndex:
                                 policy=policy,
                                 vault_salt=vault_salt,
                                 next_unit_rowid=next_unit_rowid,
-                                raw_text=prefetched_texts.pop(relpath, None),
+                                raw_text=raw_text,
                             )
             finally:
                 if pool is not None:
@@ -995,6 +1332,50 @@ class SearchIndex:
         return self._sync_stats(
             conn, t0, files_added, files_updated, files_removed, files_unchanged
         )
+
+    def _backfill_doc_status(
+        self, conn: sqlite3.Connection, existing: _FileSnapshot, live_paths: dict[str, Path]
+    ) -> None:
+        """Create `doc_status` in an older index without re-indexing (and un-embedding) files."""
+        conn.execute(_DOC_STATUS_SQL)
+        for relpath, (_, _, layer) in existing.items():
+            if layer == "claims":
+                continue
+            meta = self._read_frontmatter(relpath, live_paths)
+            if meta is not None:
+                _store_doc_status(conn, relpath, meta.get("status"))
+
+    def _backfill_routing_nodes(
+        self, conn: sqlite3.Connection, existing: _FileSnapshot, live_paths: dict[str, Path]
+    ) -> None:
+        """Create `routing_nodes` in an older index without re-indexing files."""
+        conn.execute(_ROUTING_NODES_SQL)
+        for row in conn.execute("SELECT relpath, title, updated_at FROM indexed_files").fetchall():
+            relpath = str(row["relpath"])
+            if relpath not in existing or not _is_routing_path(relpath, existing[relpath][2]):
+                continue
+            meta = self._read_frontmatter(relpath, live_paths)
+            if meta is not None:
+                _store_routing_node(
+                    conn,
+                    relpath,
+                    meta,
+                    title=str(row["title"]),
+                    updated_at=str(row["updated_at"]),
+                )
+
+    def _read_frontmatter(
+        self, relpath: str, live_paths: dict[str, Path]
+    ) -> dict[str, Any] | None:
+        """Frontmatter of an indexed Markdown file, or None if it is no longer readable."""
+        is_live = relpath.startswith(LIVE_PREFIX)
+        path = live_paths.get(relpath) if is_live else self.paths.root / relpath
+        if path is None:
+            return None
+        try:
+            return _safe_parse_frontmatter(_read_utf8_text(path))[0]
+        except OSError:
+            return None
 
     @staticmethod
     def _sync_stats(
@@ -1056,6 +1437,14 @@ class SearchIndex:
             source_subdir = ""
             source_type = "export"
             logical_id = None
+        elif relpath.startswith(LIVE_PREFIX):
+            # Frontmatter ids are not unique across external vaults; derive the id from relpath.
+            meta = {key: value for key, value in meta.items() if key != "id"}
+            fallback_prefix = "live"
+            signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
+            source_subdir = "live"
+            source_type = "live"
+            logical_id = None
         else:
             fallback_prefix = "doc"
             signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
@@ -1069,6 +1458,9 @@ class SearchIndex:
 
         created_at = _coerce_ts_str(meta.get("created_at"))
         updated_at = _coerce_ts_str(meta.get("updated_at"))
+        if not updated_at and relpath.startswith(LIVE_PREFIX):
+            modified = datetime.fromtimestamp(mtime_ns / 1e9, tz=UTC)
+            updated_at = modified.strftime("%Y-%m-%dT%H:%M:%SZ")
         doc_id, title = _resolve_doc_identity(
             meta,
             body,
@@ -1099,6 +1491,10 @@ class SearchIndex:
                 updated_at,
             ),
         )
+
+        _store_doc_status(conn, relpath, meta.get("status"))
+        if _is_routing_path(relpath, layer):
+            _store_routing_node(conn, relpath, meta, title=title, updated_at=updated_at)
 
         segmented = _segment_doc_for_index(doc_id=doc_id, layer=layer, body=body)
         if not segmented:
@@ -1212,11 +1608,16 @@ class SearchIndex:
 
         if not placed:
             return
+        # Policy globs match whole path segments, so expose `live/<ns>/<relpath>` to them;
+        # otherwise `**/Health/**` would miss a top-level `live:<ns>:Health/` folder.
+        policy_relpath = (
+            relpath.replace(":", "/", 2) if relpath.startswith(LIVE_PREFIX) else relpath
+        )
         classifications = classify_document_atoms(
             [atom for _, _, atom in placed],
             doc_text=body,
             doc_title=title,
-            relpath=relpath,
+            relpath=policy_relpath,
             layer=layer,
             policy=policy,
         )
@@ -1520,7 +1921,7 @@ class SearchIndex:
                     until=until,
                     limit=raw_limit,
                 )
-        return _dedupe_hits(hits)[:limit]
+        return _dedupe_hits(_apply_status_multipliers(conn, hits))[:limit]
 
     def _run_fts_query(
         self,
@@ -1534,33 +1935,11 @@ class SearchIndex:
         until: str | None,
         limit: int,
     ) -> list[FastSearchHit]:
-        where_clauses = ["units_fts MATCH ?"]
-        params: list[object] = [fts_expr]
-
-        layer_placeholders = ",".join("?" for _ in layers)
-        where_clauses.append(f"u.layer IN ({layer_placeholders})")
-        params.extend(layers)
-
-        tier_placeholders = ",".join("?" for _ in tiers)
-        where_clauses.append(f"u.tier IN ({tier_placeholders})")
-        params.extend(tiers)
-
-        if source_types:
-            st_placeholders = ",".join("?" for _ in source_types)
-            where_clauses.append(f"u.source_type IN ({st_placeholders})")
-            params.extend(source_types)
-
-        if since is not None:
-            where_clauses.append("(u.updated_at = '' OR substr(u.updated_at, 1, 10) >= ?)")
-            params.append(since)
-
-        if until is not None:
-            where_clauses.append(
-                "(u.created_at = '' OR substr(u.created_at, 1, 10) <= ?)"
-            )
-            params.append(until)
-
-        params.append(limit)
+        filters, filter_params = _unit_filters(
+            layers=layers, tiers=tiers, source_types=source_types, since=since, until=until
+        )
+        where_clauses = ["units_fts MATCH ?", *filters]
+        params: list[object] = [fts_expr, *filter_params, limit]
         sql = f"""
             SELECT
                 u.unit_rowid,
@@ -1614,6 +1993,39 @@ class SearchIndex:
             )
         return hits
 
+    @staticmethod
+    def _lexical_candidate_ids(
+        conn: sqlite3.Connection,
+        query_text: str,
+        *,
+        filters: Sequence[str],
+        filter_params: Sequence[object],
+        limit: int,
+    ) -> list[int]:
+        """Top unit rowids by BM25 (`AND -> OR`), without building snippets or hits."""
+        operators: tuple[Literal["AND", "OR"], ...] = ("AND", "OR")
+        for operator in operators:
+            expr = _build_fts5_query(query_text, operator=operator, strip_stopwords=True)
+            if expr is None:
+                return []
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT u.unit_rowid
+                    FROM units_fts
+                    JOIN indexed_units AS u ON u.unit_rowid = units_fts.rowid
+                    WHERE {' AND '.join(['units_fts MATCH ?', *filters])}
+                    ORDER BY bm25(units_fts, 3.0, 1.0) ASC, u.updated_at DESC, u.doc_id ASC
+                    LIMIT ?
+                    """,
+                    [expr, *filter_params, limit],
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            if rows:
+                return [int(r["unit_rowid"]) for r in rows]
+        return []
+
     def _atom_conn(self) -> sqlite3.Connection | None:
         if not self.db_path.is_file():
             return None
@@ -1655,6 +2067,103 @@ class SearchIndex:
                 )
         return rows
 
+    def search_atoms_for_safepull(
+        self,
+        query_text: str,
+        *,
+        target: str,
+        limit: int = 40,
+        epistemic: Sequence[str] | None = None,
+        l2_enabled: bool = False,
+        psych_thresh: float = 0.58,
+        bio_thresh: float = 0.62,
+    ) -> tuple[list[IndexedAtomRow], dict[str, int]]:
+        """`(target candidates, withheld counts by reason)` from one FTS5 pass per operator.
+
+        Counts cover non-target atoms among the top unfiltered matches. Only target rows are
+        loaded, and callers must still gate each of them before emitting text or handles.
+        """
+        limit = min(limit, _ATOM_SEARCH_MAX_LIMIT)
+        if limit <= 0 or _is_stopword_only_query(query_text):
+            return [], {}
+        and_expr = _build_fts5_query(query_text, operator="AND", strip_stopwords=True)
+        if and_expr is None:
+            return [], {}
+        conn = self._atom_conn()
+        if conn is None:
+            return [], {}
+
+        self._refresh_query_caches(conn)
+        roles = tuple(epistemic or ())
+        key = (and_expr, target, limit, roles, l2_enabled, psych_thresh, bio_thresh)
+        cached = self._safepull_queries.get(key)
+        if cached is not None and not conn.in_transaction:
+            return cached[0].copy(), cached[1].copy()
+
+        has_status = _has_doc_status(conn)
+        params: dict[str, object] = {
+            "target": target,
+            "any_role": not roles,
+            "roles": json.dumps(roles),
+            "tally_limit": _WITHHELD_TALLY_LIMIT,
+            "target_limit": limit,
+            "l2": l2_enabled,
+            "psych": psych_thresh,
+            "bio": bio_thresh,
+        }
+        safepull_sql = _SAFEPULL_SQL_WITH_STATUS if has_status else _SAFEPULL_SQL_NO_STATUS
+        or_expr = _build_fts5_query(query_text, operator="OR", strip_stopwords=True)
+        exprs = [and_expr] if or_expr is None or or_expr == and_expr else [and_expr, or_expr]
+        withheld: dict[str, int] = {}
+        scores: dict[int, float] = {}
+        tallied = False
+        for expr in exprs:
+            try:
+                found = conn.execute(safepull_sql, {**params, "expr": expr}).fetchall()
+            except sqlite3.OperationalError:
+                return [], {}
+            total = sum(int(r["val"]) for r in found if r["kind"] == "total")
+            if total and not tallied:
+                # The tally describes the first operator with any match, even if the target
+                # compartment itself needs the broader one.
+                withheld = {
+                    str(r["label"]): int(r["val"]) for r in found if r["kind"] == "withheld"
+                }
+                tallied = True
+            scores = {int(r["label"]): float(r["val"]) for r in found if r["kind"] == "target"}
+            if scores:
+                break
+
+        rows: list[IndexedAtomRow] = []
+        if scores:
+            loaded = conn.execute(
+                f"""
+                {_ATOM_SELECT}
+                FROM indexed_atoms AS a
+                LEFT JOIN atom_embeddings AS e ON e.atom_id = a.id
+                WHERE a.id IN (SELECT value FROM json_each(?))
+                """,
+                (json.dumps(list(scores)),),
+            ).fetchall()
+            rows = [_atom_from_row(r, score=scores[int(r["id"])]) for r in loaded]
+            rows.sort(key=lambda a: a.id)
+            rows.sort(key=lambda a: a.updated_at, reverse=True)
+            rows.sort(key=lambda a: a.score, reverse=True)
+            rows = rows[:limit]
+        if not conn.in_transaction:
+            if len(self._safepull_queries) >= 4:
+                self._safepull_queries.clear()
+            self._safepull_queries[key] = (rows.copy(), withheld.copy())
+        return rows, withheld
+
+    def _refresh_query_caches(self, conn: sqlite3.Connection) -> None:
+        """Drop cached lexical hits as soon as any connection has changed the database."""
+        version = _database_version(conn)
+        if self._query_version != version:
+            self._atom_queries.clear()
+            self._safepull_queries.clear()
+            self._query_version = version
+
     def _run_atom_query(
         self,
         conn: sqlite3.Connection,
@@ -1666,10 +2175,7 @@ class SearchIndex:
     ) -> list[IndexedAtomRow]:
         # Only cache immutable lexical hits. Every pull still evaluates the current
         # policy, redactions, session budget and audit for each candidate.
-        version = _database_version(conn)
-        if self._query_version != version:
-            self._atom_queries.clear()
-            self._query_version = version
+        self._refresh_query_caches(conn)
         key = (fts_expr, limit, compartment, tuple(epistemic or ()))
         if not conn.in_transaction and key in self._atom_queries:
             return self._atom_queries[key].copy()
@@ -1683,13 +2189,17 @@ class SearchIndex:
             where.append(f"a.epistemic_role IN ({','.join('?' for _ in epistemic)})")
             params.extend(epistemic)
         params.append(limit)
+        has_status = _has_doc_status(conn)
+        status_join = "LEFT JOIN doc_status AS ds ON ds.relpath = a.relpath" if has_status else ""
+        bm_expr = f"bm25(atoms_fts) * ({_STATUS_MULT_SQL})" if has_status else "bm25(atoms_fts)"
         sql = f"""
-            {_ATOM_SELECT}, -bm25(atoms_fts) AS score
+            {_ATOM_SELECT}, -({bm_expr}) AS score
             FROM atoms_fts
             JOIN indexed_atoms AS a ON a.id = atoms_fts.rowid
             LEFT JOIN atom_embeddings AS e ON e.atom_id = a.id
+            {status_join}
             WHERE {' AND '.join(where)}
-            ORDER BY bm25(atoms_fts) ASC, a.updated_at DESC, a.id ASC
+            ORDER BY {bm_expr} ASC, a.updated_at DESC, a.id ASC
             LIMIT ?
         """
         try:
@@ -1790,6 +2300,69 @@ class SearchIndex:
         if conn is None:
             return False
         return conn.execute("SELECT 1 FROM indexed_files LIMIT 1").fetchone() is not None
+
+    def is_index_ready(self, *, policy_hash: str) -> bool:
+        """Whether queries can be served without `sync()`; does not detect changed files."""
+        try:
+            conn = self._atom_conn()
+            return (
+                conn is not None
+                and _read_meta_value(conn, "safe_pull_policy_hash") == policy_hash
+                and _has_doc_status(conn)
+                and _has_routing_nodes(conn)
+                and self.has_indexed_files()
+            )
+        except sqlite3.DatabaseError:
+            return False
+
+    def list_clean_routing_nodes(self) -> list[dict[str, object]]:
+        """Routing nodes whose every indexed atom is clean `work`, router docs first.
+
+        Only body atoms are classified: callers must gate `title`, `summary` and `slices`
+        before emitting them.
+        """
+        conn = self._atom_conn()
+        if conn is None or not _has_routing_nodes(conn):
+            return []
+        rows = conn.execute(
+            """
+            SELECT r.relpath, r.slug, r.title, r.summary, r.slices_json, r.status, r.priority,
+                   r.updated_at, r.is_router_doc
+            FROM routing_nodes AS r
+            JOIN indexed_units AS u ON u.relpath = r.relpath
+            JOIN indexed_atoms AS a ON a.unit_rowid = u.unit_rowid
+            GROUP BY r.relpath
+            HAVING SUM(a.domain_compartment != 'work' OR a.psych_shield != 'NONE') = 0
+            ORDER BY r.is_router_doc DESC, r.priority ASC, r.updated_at DESC, r.relpath ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "relpath": str(r["relpath"]),
+                "slug": str(r["slug"]),
+                "title": str(r["title"]),
+                "summary": str(r["summary"]),
+                "slices": [str(s) for s in json.loads(str(r["slices_json"]))],
+                "status": str(r["status"]),
+                "priority": int(r["priority"]),
+                "updated_at": str(r["updated_at"]),
+                "is_router_doc": bool(r["is_router_doc"]),
+            }
+            for r in rows
+        ]
+
+    def list_live_namespaces(self) -> list[tuple[str, int]]:
+        """Sorted `(namespace, file_count)` of indexed live sources, without their paths."""
+        conn = self._atom_conn()
+        if conn is None:
+            return []
+        counts = Counter(
+            str(r["relpath"]).split(":", 2)[1]
+            for r in conn.execute(
+                "SELECT relpath FROM indexed_files WHERE relpath LIKE ?", (f"{LIVE_PREFIX}%",)
+            )
+        )
+        return sorted(counts.items())
 
     def _resolve_base_url(self, base_url: str | None) -> str:
         """Explicit `base_url`, else `[llm].base_url` from the vault `config.toml`, else default."""
@@ -2123,11 +2696,15 @@ class SearchIndex:
         compartment: str | None = None,
         epistemic: Sequence[str] | None = None,
         limit: int = 40,
+        candidate_ids: Sequence[int] | None = None,
     ) -> list[tuple[IndexedAtomRow, float]]:
         """Top atoms by `cosine_in_nullspace(query_vec, atom_vec, forbid_basis)`.
 
-        Callers must gate every row before emitting text or handles.
+        `candidate_ids` restricts scoring to those atoms. Callers must gate every row before
+        emitting text or handles.
         """
+        if candidate_ids is not None and not candidate_ids:
+            return []
         limit = min(limit, _ATOM_SEARCH_MAX_LIMIT)
         conn = self._atom_conn()
         if conn is None or limit <= 0 or not query_vec:
@@ -2144,6 +2721,9 @@ class SearchIndex:
         if epistemic:
             where.append(f"a.epistemic_role IN ({','.join('?' for _ in epistemic)})")
             params.extend(epistemic)
+        if candidate_ids is not None:
+            where.append("a.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps([int(i) for i in candidate_ids]))
         sql = f"""
             SELECT e.atom_id, e.norm, e.vec
             FROM atom_embeddings AS e
@@ -2161,7 +2741,7 @@ class SearchIndex:
                 norm = float(r["norm"])
                 if norm <= 1e-12:
                     continue
-                vec = unpack_vector(bytes(r["vec"]))
+                vec = vector_view(bytes(r["vec"]))
                 residual_sq = 1.0 - sum(
                     (dot_product(vec, q) / norm) ** 2 for q in forbid_basis
                 )
@@ -2231,6 +2811,11 @@ class SearchIndex:
         )
 
         conn = self._get_conn(readonly=True)
+
+        def lexical_fallback() -> list[FastSearchHit]:
+            hits = _apply_recency_fallback(lex_hits, limit=limit, recency_weight=recency_weight)
+            return _apply_status_multipliers(conn, hits)
+
         try:
             embed_info = conn.execute(
                 """
@@ -2242,14 +2827,10 @@ class SearchIndex:
                 """
             ).fetchone()
         except sqlite3.OperationalError:
-            return _apply_recency_fallback(
-                lex_hits, limit=limit, recency_weight=recency_weight
-            )
+            return lexical_fallback()
 
         if embed_info is None or int(embed_info["c"]) <= 0:
-            return _apply_recency_fallback(
-                lex_hits, limit=limit, recency_weight=recency_weight
-            )
+            return lexical_fallback()
 
         stored_model_id = str(embed_info["model_id"])
         endpoint = self._resolve_base_url(base_url)
@@ -2262,68 +2843,75 @@ class SearchIndex:
                 query_vecs = client.embed_texts([query_text], batch_size=1)
                 active_model_id = client.resolve_model()
         except (LlmClientError, httpx.HTTPError, OSError):
-            return _apply_recency_fallback(
-                lex_hits, limit=limit, recency_weight=recency_weight
-            )
+            return lexical_fallback()
 
         if not query_vecs or not query_vecs[0]:
-            return _apply_recency_fallback(
-                lex_hits, limit=limit, recency_weight=recency_weight
-            )
+            return lexical_fallback()
 
         query_vec = query_vecs[0]
         query_dims = len(query_vec)
         query_norm = math.sqrt(float(math.sumprod(query_vec, query_vec)))
         if query_norm <= 0.0:
-            return _apply_recency_fallback(
-                lex_hits, limit=limit, recency_weight=recency_weight
+            return lexical_fallback()
+
+        filters, filter_params = _unit_filters(
+            layers=layers, tiers=tiers, source_types=source_types, since=since, until=until
+        )
+        where_clauses = ["e.dims = ?", "e.model_id = ?", *filters]
+        params: list[object] = [query_dims, active_model_id, *filter_params]
+
+        embedded_rows = int(embed_info["c"])
+        if active_model_id != stored_model_id:
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM unit_embeddings WHERE model_id = ?", (active_model_id,)
+            ).fetchone()
+            embedded_rows = int(count_row["c"])
+        base_where = list(where_clauses)
+        base_params = list(params)
+        was_staged = False
+        if embedded_rows > _STAGED_RERANK_MIN_EMBEDDINGS:
+            staged_ids = self._lexical_candidate_ids(
+                conn,
+                query_text,
+                filters=filters,
+                filter_params=filter_params,
+                limit=max(limit * 10, 256),
             )
+            # Gate on this set, not `lex_hits`, which is capped at `limit * 3`. Too few lexical
+            # matches means the query needs the full semantic scan.
+            if len(staged_ids) >= max(limit * 4, 64):
+                where_clauses.append("e.unit_rowid IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(staged_ids))
+                was_staged = True
 
-        where_clauses = ["e.dims = ?", "e.model_id = ?"]
-        params: list[object] = [query_dims, active_model_id]
+        def _score_vectors(
+            clauses: Sequence[str], q_params: Sequence[object]
+        ) -> list[tuple[float, int]]:
+            vec_sql = f"""
+                SELECT e.unit_rowid, e.norm, e.vec
+                FROM unit_embeddings AS e
+                JOIN indexed_units AS u ON u.unit_rowid = e.unit_rowid
+                WHERE {' AND '.join(clauses)}
+            """
+            out: list[tuple[float, int]] = []
+            for row in conn.execute(vec_sql, q_params):
+                sim = cosine_similarity(
+                    query_vec,
+                    bytes(row["vec"]),
+                    float(row["norm"]),
+                    query_norm=query_norm,
+                )
+                if sim > 0.0:
+                    out.append((sim, int(row["unit_rowid"])))
+            return out
 
-        layer_placeholders = ",".join("?" for _ in layers)
-        where_clauses.append(f"u.layer IN ({layer_placeholders})")
-        params.extend(layers)
-
-        tier_placeholders = ",".join("?" for _ in tiers)
-        where_clauses.append(f"u.tier IN ({tier_placeholders})")
-        params.extend(tiers)
-
-        if source_types:
-            st_placeholders = ",".join("?" for _ in source_types)
-            where_clauses.append(f"u.source_type IN ({st_placeholders})")
-            params.extend(source_types)
-
-        if since is not None:
-            where_clauses.append("(u.updated_at = '' OR substr(u.updated_at, 1, 10) >= ?)")
-            params.append(since)
-
-        if until is not None:
-            where_clauses.append("(u.created_at = '' OR substr(u.created_at, 1, 10) <= ?)")
-            params.append(until)
-
-        vec_sql = f"""
-            SELECT e.unit_rowid, e.norm, e.vec
-            FROM unit_embeddings AS e
-            JOIN indexed_units AS u ON u.unit_rowid = e.unit_rowid
-            WHERE {' AND '.join(where_clauses)}
-        """
-        scored_sem: list[tuple[float, int]] = []
-        for row in conn.execute(vec_sql, params):
-            sim = cosine_similarity(
-                query_vec,
-                bytes(row["vec"]),
-                float(row["norm"]),
-                query_norm=query_norm,
-            )
-            if sim > 0.0:
-                scored_sem.append((sim, int(row["unit_rowid"])))
+        scored_sem = _score_vectors(where_clauses, params)
+        if was_staged and not scored_sem:
+            # Partially embedded corpus: staged lexical hits had no embeddings, retry full scan.
+            scored_sem = _score_vectors(base_where, base_params)
 
         if not scored_sem:
-            return _apply_recency_fallback(
-                lex_hits, limit=limit, recency_weight=recency_weight
-            )
+            return lexical_fallback()
 
         top_sem = heapq.nlargest(candidate_limit, scored_sem, key=lambda pair: pair[0])
 
@@ -2380,7 +2968,7 @@ class SearchIndex:
         fused.sort(key=lambda h: h.doc_id)
         fused.sort(key=lambda h: h.updated_at, reverse=True)
         fused.sort(key=lambda h: h.score, reverse=True)
-        return _dedupe_hits(fused)[:limit]
+        return _dedupe_hits(_apply_status_multipliers(conn, fused))[:limit]
 
 
 def load_scan_from_index(vault_dir: Path, spec: QuerySpec) -> ScanResult | None:
@@ -2493,24 +3081,64 @@ def load_scan_from_index(vault_dir: Path, spec: QuerySpec) -> ScanResult | None:
             key=lambda r: str(r["relpath"]),
         )
         ordered_file_rows = [*archive_winners, *context_rows, *export_rows]
-        selected_relpaths = {str(r["relpath"]) for r in ordered_file_rows}
+        docs_scanned = len(ordered_file_rows)
+        selected_relpaths = [str(r["relpath"]) for r in ordered_file_rows]
+
+        pool_totals: PoolTotals | None = None
+        prefilter = _build_scan_prefilter(spec.matching)
+        if prefilter is not None and selected_relpaths:
+            doc_expr, term_expr = prefilter
+            # CROSS JOIN pins the FTS5 match as the outer loop.
+            fts_join = (
+                "FROM units_fts CROSS JOIN indexed_units AS u ON u.unit_rowid = units_fts.rowid "
+                "WHERE units_fts MATCH ?"
+            )
+            matched = {
+                str(r["relpath"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT u.relpath {fts_join} AND u.layer IN ({layer_ph})",
+                    [doc_expr, *layers_to_load],
+                )
+            }
+            totals_row = conn.execute(
+                "SELECT COUNT(*) AS units, COALESCE(SUM(dl), 0) AS tokens FROM indexed_units "
+                "WHERE relpath IN (SELECT value FROM json_each(?))",
+                (json.dumps(selected_relpaths),),
+            ).fetchone()
+            skipped = [rel for rel in selected_relpaths if rel not in matched]
+            extra_texts: tuple[str, ...] = ()
+            if skipped and term_expr != doc_expr:
+                # Skipped docs can still hold a booster, or one of several required anchors.
+                extra_texts = tuple(
+                    str(r["processed_text"])
+                    for r in conn.execute(
+                        f"SELECT u.processed_text {fts_join} "
+                        "AND u.relpath IN (SELECT value FROM json_each(?))",
+                        (term_expr, json.dumps(skipped)),
+                    )
+                )
+            pool_totals = PoolTotals(
+                unit_count=int(totals_row["units"]),
+                token_count=int(totals_row["tokens"]),
+                extra_texts=extra_texts,
+            )
+            ordered_file_rows = [r for r in ordered_file_rows if str(r["relpath"]) in matched]
+            selected_relpaths = [str(r["relpath"]) for r in ordered_file_rows]
 
         units_by_relpath: dict[str, list[QueryUnit]] = {}
         if selected_relpaths:
             unit_rows = conn.execute(
-                f"""
+                """
                 SELECT relpath, doc_id, unit_idx, layer, role, heading, processed_text,
                        raw_char_count, code_char_count, has_table, list_item_count, has_heading
                 FROM indexed_units
-                WHERE layer IN ({layer_ph})
+                WHERE relpath IN (SELECT value FROM json_each(?))
                 ORDER BY relpath ASC, unit_idx ASC
                 """,
-                layers_to_load,
+                (json.dumps(selected_relpaths),),
             ).fetchall()
             for u in unit_rows:
                 rel = str(u["relpath"])
-                if rel not in selected_relpaths:
-                    continue
                 doc_id = str(u["doc_id"])
                 uidx = int(u["unit_idx"])
                 units_by_relpath.setdefault(rel, []).append(
@@ -2530,6 +3158,14 @@ def load_scan_from_index(vault_dir: Path, spec: QuerySpec) -> ScanResult | None:
                     )
                 )
 
+        statuses: dict[str, str] = (
+            {
+                str(r["relpath"]): str(r["status"])
+                for r in conn.execute("SELECT relpath, status FROM doc_status")
+            }
+            if _has_doc_status(conn)
+            else {}
+        )
         all_docs: list[ScannedDoc] = []
         for row in ordered_file_rows:
             rel = str(row["relpath"])
@@ -2545,6 +3181,7 @@ def load_scan_from_index(vault_dir: Path, spec: QuerySpec) -> ScanResult | None:
                     created_at=str(row["created_at"]),
                     updated_at=str(row["updated_at"]),
                     units=units_by_relpath.get(rel, []),
+                    doc_status=statuses.get(rel, ""),
                 )
             )
 
@@ -2619,17 +3256,22 @@ def load_scan_from_index(vault_dir: Path, spec: QuerySpec) -> ScanResult | None:
                     )
                 )
 
-        units_scanned = sum(len(doc.units) for doc in all_docs)
+        units_scanned = (
+            pool_totals.unit_count
+            if pool_totals is not None
+            else sum(len(doc.units) for doc in all_docs)
+        )
         return ScanResult(
             vault_root=paths.root,
             meta_dir_name=paths.meta_dir.name,
             docs=all_docs,
             claims=claims,
-            docs_scanned=len(all_docs),
+            docs_scanned=docs_scanned,
             units_scanned=units_scanned,
             claims_scanned=len(claims),
             malformed_claims_skipped=malformed_claims_skipped,
             logical_dupes_collapsed=logical_dupes_collapsed,
+            pool_totals=pool_totals,
         )
     except sqlite3.Error:
         return None

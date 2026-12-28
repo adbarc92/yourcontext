@@ -26,7 +26,7 @@ ClaimKind = Literal[
 SubjectKind = Literal["profile", "preferences", "project", "topic", "entity", "general"]
 ContextKind = Literal["profile", "preferences", "project", "topic", "entity", "general", "manual"]
 ManagedBy = Literal["machine", "mixed", "human"]
-ExportTarget = Literal["claude", "agents", "bundle"]
+ExportTarget = Literal["claude", "agents", "bundle", "capsule"]
 
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")

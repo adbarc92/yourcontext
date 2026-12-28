@@ -10,7 +10,7 @@ from functools import lru_cache
 from typing import Literal, cast, get_args
 
 from .atomizer import RawAtom
-from .config import SafePullPolicy
+from .config import DomainProfile, SafePullPolicy
 from .qid import QidRisk, assess_qid
 
 DomainCompartment = Literal[
@@ -262,7 +262,7 @@ _RANK: dict[str, int] = {
     for rank, name in enumerate(("secret_tainted", *_PRECEDENCE, "unclassified", "work"))
 }
 
-_WORK = _rx(
+_SOFTWARE_TERMS: tuple[str, ...] = (
     r"code",
     r"coding",
     r"apis?",
@@ -343,6 +343,125 @@ _WORK = _rx(
     r"bullets?",
     r"tables?",
 )
+_WORK_SOFTWARE = _rx(*_SOFTWARE_TERMS)
+_WORK_GENERAL = _rx(
+    *_SOFTWARE_TERMS,
+    r"blueprints?",
+    r"cabinetry",
+    r"deliverables?",
+    r"milestones?",
+    r"checklists?",
+    r"workflows?",
+    r"sops?",
+    r"briefings?",
+    r"playbooks?",
+    r"schedules?",
+    r"manuscripts?",
+    r"editorial",
+    r"revisions?",
+    r"proposals?",
+    r"clients?",
+    r"stakeholders?",
+    # Plural only: a singular "operation" is often the owner's own surgery.
+    r"operations",
+    r"logistics",
+    r"curriculum",
+    r"syllabus",
+    r"workshops?",
+    r"prototypes?",
+    r"specifications?",
+    r"invoices?",
+)
+_WORK_MEDICAL = _rx(
+    r"clinical",
+    r"triage",
+    r"differential diagnos[ie]s",
+    r"soap",
+    r"charting",
+    r"(?:ward )?rounds",
+    r"pathology",
+    r"radiology",
+    r"pharmacology",
+    r"treatment guidelines?",
+    r"medical literature",
+    r"cme",
+    r"icd",
+    r"cpt",
+    r"protocols?",
+    r"clinics?",
+)
+_WORK_LEGAL = _rx(
+    r"(?:motion )?briefs?",
+    r"discovery",
+    r"dockets?",
+    r"depositions?",
+    r"precedents?",
+    r"statutes?",
+    r"regulatory compliance",
+    r"compliance checklists?",
+    r"contract drafting",
+    r"redlin(?:e|es|ed|ing)",
+    r"counsel",
+    r"filings?",
+    r"arbitration",
+    r"due diligence",
+    r"commercial contracts?",
+    r"opinion letters?",
+    r"closing checklists?",
+)
+_WORK_RESEARCH = _rx(
+    r"hypothes[ie]s",
+    r"methodolog(?:y|ies)",
+    r"literature reviews?",
+    r"peer reviews?",
+    r"manuscripts?",
+    r"datasets?",
+    r"statistical significance",
+    r"p[- ]values?",
+    r"ablations?",
+    r"citations?",
+    r"grant proposals?",
+    r"lab notebooks?",
+    r"protocols?",
+    r"preprints?",
+    r"arxiv",
+    r"symposium",
+    r"thes[ie]s",
+    r"dissertations?",
+    r"experiments?",
+    r"control groups?",
+)
+_WORK_PATTERNS: dict[DomainProfile, re.Pattern[str]] = {
+    "general": _WORK_GENERAL,
+    "software": _WORK_SOFTWARE,
+    "medical": _WORK_MEDICAL,
+    "legal": _WORK_LEGAL,
+    "research": _WORK_RESEARCH,
+}
+# Case-sensitive twins for lowercased ASCII text.
+_ASCII_WORK_PATTERNS: dict[DomainProfile, re.Pattern[str]] = {
+    profile: re.compile(pattern.pattern) for profile, pattern in _WORK_PATTERNS.items()
+}
+
+# Professions whose daily vocabulary overlaps a sensitive compartment.
+_PROFILE_COMPARTMENT: dict[DomainProfile, DomainCompartment] = {
+    "medical": "health",
+    "legal": "legal",
+}
+# The owner's own case stays locked even when it uses professional vocabulary.
+_OWN_MATTER: dict[DomainCompartment, re.Pattern[str]] = {
+    "health": _rx(
+        r"my (?:own )?(?:doctors?|physicians?|therap(?:y|ists?)|psychiatrists?|prescriptions?|"
+        r"medications?|meds|dosages?|diagnos[ie]s|symptoms?|surgery|illness|biopsy|mri|"
+        r"mental health|blood (?:pressure|tests?|work|sugar))",
+        r"i(?:'ve| have)? (?:was|been|got) (?:diagnosed|prescribed|hospitali[sz]ed)",
+    ),
+    "legal": _rx(
+        r"my (?:own )?(?:lawyers?|attorneys?|legal counsel|lawsuits?|divorce|custody|arrest|"
+        r"probation|landlord|lease|(?:immigration|visa) status|court (?:date|case|order|hearing))",
+        r"i(?:'ve| have)? (?:was|been|got) (?:sued|arrested|subpoenaed|divorced)",
+    ),
+}
 
 
 def _sensitive_gate() -> re.Pattern[str]:
@@ -357,7 +476,6 @@ def _sensitive_gate() -> re.Pattern[str]:
 
 _ANY_SENSITIVE_GATE_RE = _sensitive_gate()
 _ASCII_SENSITIVE_GATE = re.compile(_ANY_SENSITIVE_GATE_RE.pattern)
-_ASCII_WORK = re.compile(_WORK.pattern)
 
 
 def _hits(pattern: re.Pattern[str], text: str, *, limit: int | None = None) -> int:
@@ -373,10 +491,14 @@ def _sensitive_scores(
     text: str,
     *,
     strong_only: bool = False,
+    exempt: DomainCompartment | None = None,
     text_lower: str | None = None,
     is_ascii: bool | None = None,
 ) -> tuple[DomainCompartment | None, bool]:
-    """Short-circuit thresholds, but preserve full weighted scores for competing domains."""
+    """Short-circuit thresholds, but preserve full weighted scores for competing domains.
+
+    ``exempt`` skips one compartment; every other sensitive compartment still counts.
+    """
     ascii_flag = text.isascii() if is_ascii is None else is_ascii
     if not (
         _ASCII_SENSITIVE_GATE.search(text.lower() if text_lower is None else text_lower)
@@ -387,6 +509,8 @@ def _sensitive_scores(
     eligible: list[str] = []
     any_hit = False
     for name in _PRECEDENCE:
+        if name == exempt:
+            continue
         if _STRONG[name].search(text):
             eligible.append(name)
             any_hit = True
@@ -482,17 +606,65 @@ class _DocumentRules:
     work_context: bool
     deny_terms: tuple[str, ...]
     psych_terms: tuple[str, ...]
+    work_profile: DomainProfile
+    work_path: bool  # Matched `work_globs` itself, not just the default context globs.
+    work_terms: re.Pattern[str] | None
+    work_pattern: re.Pattern[str]
+    ascii_work_pattern: re.Pattern[str]
+
+
+@lru_cache(maxsize=64)
+def _work_terms_regex(terms: tuple[str, ...]) -> re.Pattern[str] | None:
+    cleaned = [re.escape(_normalize_text(t.strip())) for t in terms if t.strip()]
+    if not cleaned:
+        return None
+    # Lookarounds, not \b: a term may start or end with punctuation, such as "C++".
+    return re.compile(r"(?<!\w)(?:" + "|".join(cleaned) + r")(?!\w)", re.I)
 
 
 def _document_rules(relpath: str, policy: SafePullPolicy) -> _DocumentRules:
     rules = policy.classification
+    work_path = any(_glob_match(relpath, g, ignore_case=False) for g in rules.work_globs)
     return _DocumentRules(
-        _folder_override(relpath, policy),
-        any(_glob_match(relpath, g, ignore_case=True) for g in rules.hard_block_globs),
-        any(_glob_match(relpath, g, ignore_case=False) for g in rules.allow_work_context_globs),
-        tuple(t.strip().casefold() for t in rules.extra_deny_terms if t.strip()),
-        tuple(t.strip().casefold() for t in rules.extra_psych_terms if t.strip()),
+        override=_folder_override(relpath, policy),
+        blocked=any(_glob_match(relpath, g, ignore_case=True) for g in rules.hard_block_globs),
+        work_context=work_path
+        or any(_glob_match(relpath, g, ignore_case=False) for g in rules.allow_work_context_globs),
+        deny_terms=tuple(t.strip().casefold() for t in rules.extra_deny_terms if t.strip()),
+        psych_terms=tuple(t.strip().casefold() for t in rules.extra_psych_terms if t.strip()),
+        work_profile=rules.work_profile,
+        work_path=work_path,
+        work_terms=_work_terms_regex(tuple(rules.work_terms)),
+        work_pattern=_WORK_PATTERNS[rules.work_profile],
+        ascii_work_pattern=_ASCII_WORK_PATTERNS[rules.work_profile],
     )
+
+
+def _matches_work_terms(text: str, rules: _DocumentRules) -> bool:
+    return rules.work_terms is not None and rules.work_terms.search(text) is not None
+
+
+def _matches_profile(text: str, rules: _DocumentRules, text_lower: str | None) -> bool:
+    """``text_lower`` is set only for ASCII text, where it enables the cheaper pattern."""
+    if text_lower is not None:
+        return rules.ascii_work_pattern.search(text_lower) is not None
+    return rules.work_pattern.search(text) is not None
+
+
+def _professional_exemption(
+    text: str, rules: _DocumentRules, text_lower: str | None
+) -> DomainCompartment | None:
+    """Compartment that this text's professional vocabulary must not trigger, if any."""
+    compartment = _PROFILE_COMPARTMENT.get(rules.work_profile)
+    if compartment is None or _OWN_MATTER[compartment].search(text):
+        return None
+    if (
+        rules.work_path
+        or _matches_work_terms(text, rules)
+        or _matches_profile(text, rules, text_lower)
+    ):
+        return compartment
+    return None
 
 
 def _domain(
@@ -511,17 +683,21 @@ def _domain(
     if rules.override is not None:
         return rules.override
     ascii_flag = text.isascii() if is_ascii is None else is_ascii
-    lower = text.lower() if (ascii_flag and text_lower is None) else text_lower
-    sensitive, any_hit = _sensitive_scores(text, text_lower=lower, is_ascii=ascii_flag)
+    lower: str | None = None
+    if ascii_flag:
+        lower = text.lower() if text_lower is None else text_lower
+    sensitive, any_hit = _sensitive_scores(
+        text,
+        exempt=_professional_exemption(text, rules, lower),
+        text_lower=lower,
+        is_ascii=ascii_flag,
+    )
     if sensitive is not None:
         return sensitive
     if not any_hit and (
         rules.work_context
-        or (
-            _ASCII_WORK.search(lower if lower is not None else text.lower())
-            if ascii_flag
-            else _WORK.search(text)
-        )
+        or _matches_work_terms(text, rules)
+        or _matches_profile(text, rules, lower)
     ):
         return "work"
     return "unclassified"
@@ -531,8 +707,16 @@ def _document_prior(text: str, rules: _DocumentRules) -> DomainCompartment | Non
     """Sensitive compartment for a whole document. Secrets never spread from here."""
     if rules.override in SENSITIVE_COMPARTMENTS:
         return rules.override
+    is_ascii = text.isascii()
+    lower = text.lower() if is_ascii else None
     # Moderate cues pile up over long documents, so only strong cues count here.
-    return _sensitive_scores(text, strong_only=True)[0]
+    return _sensitive_scores(
+        text,
+        strong_only=True,
+        exempt=_professional_exemption(text, rules, lower),
+        text_lower=lower,
+        is_ascii=is_ascii,
+    )[0]
 
 
 # Facet 2: epistemic role -----------------------------------------------------------------

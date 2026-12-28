@@ -125,6 +125,7 @@ class ScannedDoc:
     created_at: str
     updated_at: str
     units: list[QueryUnit]
+    doc_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,16 @@ class ScannedClaim:
 
 
 @dataclass(frozen=True)
+class PoolTotals:
+    """Whole-pool BM25 inputs for a scan whose `docs` were prefiltered to likely matches."""
+
+    unit_count: int
+    token_count: int
+    # Units of skipped docs that may still contain a scored term and so count towards its df.
+    extra_texts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ScanResult:
     """Aggregated output from scanning all scoped vault layers read-only."""
 
@@ -157,6 +168,7 @@ class ScanResult:
     claims_scanned: int
     malformed_claims_skipped: int
     logical_dupes_collapsed: int
+    pool_totals: PoolTotals | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +183,7 @@ class _ArchiveCandidate:
     updated_at: str
     size_bytes: int
     body: str
+    doc_status: str = ""
 
 
 def _safe_parse_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
@@ -231,6 +244,10 @@ def _coerce_signal_tier(value: Any, default: SignalTier = "B") -> SignalTier:
         if upper in _VALID_TIERS:
             return upper  # type: ignore[return-value]
     return default
+
+
+def _coerce_doc_status(meta: dict[str, Any]) -> str:
+    return str(meta.get("status") or "").strip().lower()
 
 
 def _fallback_doc_id(prefix: str, relpath: str) -> str:
@@ -839,6 +856,7 @@ def _read_archive_file_for_filter(
         updated_at=updated_at,
         size_bytes=size_bytes,
         body=body,
+        doc_status=_coerce_doc_status(meta),
     )
 
 
@@ -951,6 +969,7 @@ def _scan_archive_layer(paths: VaultPaths, spec: QuerySpec) -> tuple[list[Scanne
                 created_at=cand.created_at,
                 updated_at=cand.updated_at,
                 units=units,
+                doc_status=cand.doc_status,
             )
         )
     return (docs, logical_dupes_collapsed)
@@ -1027,6 +1046,7 @@ def _scan_context_layer(paths: VaultPaths, spec: QuerySpec) -> list[ScannedDoc]:
                         created_at=created_at,
                         updated_at=updated_at,
                         units=units,
+                        doc_status=_coerce_doc_status(meta),
                     )
                 )
     finally:
@@ -1076,6 +1096,7 @@ def _scan_exports_layer(paths: VaultPaths, spec: QuerySpec) -> list[ScannedDoc]:
                 created_at=_coerce_ts_str(meta.get("created_at")),
                 updated_at=_coerce_ts_str(meta.get("updated_at")),
                 units=units,
+                doc_status=_coerce_doc_status(meta),
             )
         )
     return docs

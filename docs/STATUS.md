@@ -2,9 +2,16 @@
 
 ## State summary
 
-`main` (Show HN launch polish) is at `v0.2.0` under the standard **MIT License** and ready for the Dec 27 Show HN launch: all v2 Memory Workspace tracks, 3-layer Surgical Safe-Pull Retrieval, Atlas v2, whole-pipeline performance optimizations (`query_scan` **16.1x**, `index_sync` **2.8x**, `safe_pull_search` **2.5x**+), upgraded 30-second offline demo with live FTS5 + SafePull indexing, adversarial privacy/path-traversal/loopback/OPSEC test suite, and Show HN README onboarding + reproducible benchmark table are verified green (`ruff`, `mypy --strict`, `309 passed`, Atlas map/lint/parity clean).
+`main` is at `v0.2.0` under the **MIT License** with v2 Memory Workspace, 3-layer Surgical Safe-Pull Retrieval, read-only `live_sources` + cache-stable `CAPSULE.md`/`--slice` exports, user-agnostic Domain Profiles (`work_profile`, `work_terms`, `work_globs`), Tier-0 Progressive Router (`route_topics` MCP + `pull route` CLI, `<8 KB`), uniform `doc_status` demotion across all retrieval stacks, decoupled hot-path `sync()` (`safe_pull_search` **1.53 ms** median, `index_fts_search` **5.46 ms**), single-query SafePull SQL, SQLite FTS5 `load_scan_from_index` pre-filtering, and staged zero-copy semantic rerank (`ruff`, `mypy --strict`, `351 passed`, Atlas v2 clean).
 
 ## Session log
+
+### 2026-12-28 — Unified SQLite Router, Tier-0 `route_topics`, User-Agnostic Profiles & Live Sources
+
+- **Live Sources & Cache-Stable Capsules:** Reconciled read-only `live_sources` indexing/health/watcher and deterministic `CAPSULE.md` / `--slice` exports into `main` with zero hardcoded personal vault names.
+- **User-Agnostic Domain Profiles:** Added `work_profile` (`general|software|medical|legal|research`), `work_terms`, and `work_globs` in `safe-pull.toml` (`safe_pull/config.py`, `safe_pull/classifier.py`) with fail-closed `_OWN_MATTER` personal guards.
+- **Tier-0 Progressive Router (`<8 KB`):** Added additive `routing_nodes` table (`index.py`), QID/firewall-gated `SafePullEngine.route_topics()` (`engine.py`), MCP tool `route_topics` (`mcp_server.py`), and `yourcontext pull route` CLI (`cli.py`).
+- **100x Hot-Path & Retrieval Unification:** Decoupled per-query `sync()` in `SafePullEngine._prepare()` (`safe_pull_search` **1.53 ms** median / **654 q/s**), collapsed SafePull double-query + Python withhold loop into single-pass SQLite `WITH hits AS MATERIALIZED` (`_safepull_sql`), propagated `_STATUS_MULTIPLIERS` (`decided`/`active`/`superseded`/`archived`/`closed`) uniformly across `search_fast`, `search_atoms`, `search_hybrid`, and `query` (`scoring.py`), pushed `load_scan_from_index` pre-filtering into `units_fts MATCH` with exact `PoolTotals`, and added zero-copy `vector_view` + staged semantic rerank (`embeddings.py`, `index.py`).
 
 ### 2026-12-25 — Show HN Launch Polish, Perf-Audit & Adversarial Security Suite
 

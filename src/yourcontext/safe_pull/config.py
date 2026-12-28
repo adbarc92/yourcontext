@@ -4,10 +4,13 @@ import os
 import tempfile
 import tomllib
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from yourcontext.vault import resolve_existing_vault_paths
+
+DomainProfile = Literal["general", "software", "medical", "legal", "research"]
 
 DEFAULT_VAULT_POINTER_PATH = Path.home() / ".yourcontext" / "default-vault"
 HARD_CEILINGS: dict[str, int] = {
@@ -41,6 +44,9 @@ class BudgetConfig(BaseModel, validate_assignment=True):
 
 
 class ClassificationConfig(BaseModel):
+    work_profile: DomainProfile = "general"
+    work_terms: list[str] = Field(default_factory=list)
+    work_globs: list[str] = Field(default_factory=list)
     allow_work_context_globs: list[str] = Field(default_factory=lambda: ["20_context/**"])
     hard_block_globs: list[str] = Field(default_factory=list)
     extra_psych_terms: list[str] = Field(default_factory=list)

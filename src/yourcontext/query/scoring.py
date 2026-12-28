@@ -5,10 +5,16 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from yourcontext.models import SignalTier
-from yourcontext.query.scanner import QueryUnit, ScannedClaim, ScannedDoc, ScanResult
+from yourcontext.query.scanner import (
+    PoolTotals,
+    QueryUnit,
+    ScannedClaim,
+    ScannedDoc,
+    ScanResult,
+)
 from yourcontext.query.spec import QuerySpec, WeightedTerm, compile_term_pattern
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -23,6 +29,14 @@ _TABLE_SEP_RE = re.compile(
 _TRIM_MARKER = "\n\n[... excerpt trimmed ...]"
 _SOFT_TABLE_OVERFLOW_FACTOR = 1.5
 _SHINGLE_WIDTH = 5
+# Mirrors `yourcontext.index._STATUS_MULTIPLIERS`, which cannot be imported here (cycle).
+_QUERY_STATUS_MULTIPLIERS: dict[str, float] = {
+    "decided": 1.03,
+    "active": 1.03,
+    "superseded": 0.97,
+    "archived": 0.97,
+    "closed": 0.97,
+}
 
 
 @dataclass(frozen=True)
@@ -202,9 +216,13 @@ def _token_count(text: str) -> int:
 def _compute_pool_stats(
     units: Sequence[QueryUnit],
     matchers: _CompiledMatchers,
+    totals: PoolTotals | None = None,
 ) -> tuple[_PoolStats, list[int]]:
-    n_units = len(units)
-    if n_units == 0:
+    """Return pool statistics and the token length of each unit in *units*.
+
+    With *totals*, *units* is a prefiltered subset and the statistics describe the whole pool.
+    """
+    if not units:
         return (
             _PoolStats(
                 avgdl=1.0,
@@ -219,7 +237,14 @@ def _compute_pool_stats(
     texts = [u.text for u in units]
     texts_lower = [t.lower() for t in texts]
     dls = [len(_TOKEN_RE.findall(t_low)) for t_low in texts_lower]
-    avgdl = max(1.0, sum(dls) / n_units)
+    if totals is None:
+        n_units, n_tokens = len(units), sum(dls)
+    else:
+        n_units, n_tokens = totals.unit_count, totals.token_count
+        # Appended after every scored unit, so pool indices of *units* stay valid.
+        texts.extend(totals.extra_texts)
+        texts_lower.extend(t.lower() for t in totals.extra_texts)
+    avgdl = max(1.0, n_tokens / n_units)
 
     def _idf_and_tfs(ct: _CompiledTerm) -> tuple[float, dict[int, int]]:
         # Fast substring prefilter skips regex on non-matching units; exact tf via findall.
@@ -1017,7 +1042,7 @@ def _score_docs(
     if not all_units:
         return ([], 0)
 
-    stats, dls = _compute_pool_stats(all_units, matchers)
+    stats, dls = _compute_pool_stats(all_units, matchers, scan.pool_totals)
     dl_cursor = 0
     candidates: list[_CandidateDoc] = []
 
@@ -1035,6 +1060,7 @@ def _score_docs(
             else frozenset()
         )
 
+        status_multiplier = _QUERY_STATUS_MULTIPLIERS.get(doc.doc_status, 1.0)
         scored_units: list[_ScoredUnit] = []
         best_score = -math.inf
         for pos, (unit, dl) in enumerate(zip(doc.units, doc_dls, strict=True)):
@@ -1051,6 +1077,9 @@ def _score_docs(
                 pool_idx=doc_start + pos,
             )
             if scored is not None:
+                # Applied after the `min_score` gate: status reorders matches, never drops them.
+                if status_multiplier != 1.0:
+                    scored = replace(scored, score=scored.score * status_multiplier)
                 scored_units.append(scored)
                 if scored.score > best_score:
                     best_score = scored.score

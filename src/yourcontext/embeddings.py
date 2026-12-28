@@ -49,6 +49,14 @@ def unpack_vector(blob: bytes) -> array[float]:
     return arr
 
 
+def vector_view(blob: bytes) -> Sequence[float]:
+    """Read a float32 BLOB in place on little-endian hosts, unpacking a copy elsewhere."""
+    # `memoryview.cast` rejects zero-length views.
+    if blob and sys.byteorder == "little":
+        return memoryview(blob).cast("f")
+    return unpack_vector(blob)
+
+
 def cosine_similarity(
     query_vec: Sequence[float],
     blob: bytes,
@@ -57,7 +65,7 @@ def cosine_similarity(
     query_norm: float | None = None,
 ) -> float:
     """Compute cosine similarity between *query_vec* and a float32 BLOB."""
-    if not query_vec or not blob or norm <= 0.0:
+    if not query_vec or len(blob) != 4 * len(query_vec) or norm <= 0.0:
         return 0.0
     q_norm = (
         math.sqrt(float(math.sumprod(query_vec, query_vec)))
@@ -66,10 +74,7 @@ def cosine_similarity(
     )
     if q_norm <= 0.0:
         return 0.0
-    arr = unpack_vector(blob)
-    if len(arr) != len(query_vec):
-        return 0.0
-    dot = float(math.sumprod(query_vec, arr))
+    dot = float(math.sumprod(query_vec, vector_view(blob)))
     sim = dot / (q_norm * norm)
     return max(-1.0, min(1.0, sim))
 

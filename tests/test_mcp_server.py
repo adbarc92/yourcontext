@@ -265,6 +265,7 @@ def test_mcp_protocol_lifecycle_and_errors(tmp_path: Path) -> None:
         "get_profile",
         "get_topic_brief",
         "list_context_topics",
+        "route_topics",
     ]
 
     unknown_resp = handle_jsonrpc_message(

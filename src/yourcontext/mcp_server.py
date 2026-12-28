@@ -98,6 +98,13 @@ class _ListContextTopics(_ToolArgs):
     """List clean work topics, aggregate compartment and role counts, and claim count."""
 
 
+class _RouteTopics(_ToolArgs):
+    """Start here: compact map of clean work notes, slices and live sources, under 8 KB."""
+
+    query: str | None = None
+    max_bytes: Annotated[int, Field(ge=1, le=8192)] = 8192
+
+
 _TOOLS: dict[str, type[_ToolArgs]] = {
     "search_work": _SearchWork,
     "fetch_work": _FetchWork,
@@ -107,6 +114,7 @@ _TOOLS: dict[str, type[_ToolArgs]] = {
     "get_profile": _GetProfile,
     "get_topic_brief": _GetTopicBrief,
     "list_context_topics": _ListContextTopics,
+    "route_topics": _RouteTopics,
 }
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -285,6 +293,8 @@ def _call_tool(name: str, args: _ToolArgs, ctx: McpServerContext) -> tuple[str, 
         result = engine.fetch_work(**args.model_dump())
     elif isinstance(args, _FetchFacet):
         result = engine.fetch_facet(**args.model_dump())
+    elif isinstance(args, _RouteTopics):
+        result = engine.route_topics(query=args.query, max_bytes=args.max_bytes)
     elif isinstance(args, (_LegacyRequest, _ListContextTopics)):
         output, key = _legacy_tool(args, ctx)
         _record_audit(ctx, name, key, output)
