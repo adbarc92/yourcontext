@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from yourcontext.config import load_config
+from yourcontext.live_sources import (
+    LiveSourceHealth,
+    fit_live_sources_markdown,
+    inspect_live_source_health,
+)
 from yourcontext.models import ExportTarget, parse_frontmatter_doc
 from yourcontext.vault import resolve_vault_paths
 
-ExportFormat = Literal["claude", "agents", "bundle", "all"]
+ExportFormat = Literal["claude", "agents", "bundle", "capsule", "all"]
 
 _FENCE_COMMENT_RE = re.compile(
     r"<!--\s*(?:yourcontext|manual):(?:begin|end)\s*-->\s*\n?",
@@ -22,6 +28,7 @@ _TARGET_SPECS: dict[ExportTarget, tuple[str, str]] = {
     "claude": ("CLAUDE.md", "Compiled Context for Claude (`CLAUDE.md`)"),
     "agents": ("AGENTS.md", "Compiled Model-Agnostic Agent Context (`AGENTS.md`)"),
     "bundle": ("context-bundle.md", "Compiled Full Context Bundle"),
+    "capsule": ("CAPSULE.md", "Portable Context Capsule (`CAPSULE.md`)"),
 }
 
 
@@ -137,12 +144,16 @@ def _render_overflow_rows(omitted: list[_ContextEntry], max_bytes: int) -> str:
     return "\n".join([table_header, *rows])
 
 
-def _assemble_sections(header: str, included: list[_ContextEntry], overflow_text: str) -> str:
+def _assemble_sections(
+    header: str, included: list[_ContextEntry], overflow_text: str, appendix: str = ""
+) -> str:
     sections: list[str] = [header]
     for item in included:
         sections.append(item.body)
     if overflow_text:
         sections.append(overflow_text)
+    if appendix:
+        sections.append(appendix)
     return "\n\n---\n\n".join(sections).rstrip() + "\n"
 
 
@@ -151,6 +162,7 @@ def _compile_target(
     entries: list[_ContextEntry],
     budget_bytes: int,
     exports_dir: Path,
+    live_health: Sequence[LiveSourceHealth] = (),
 ) -> ExportResult:
     filename, title = _TARGET_SPECS[target]
     header = (
@@ -159,7 +171,9 @@ def _compile_target(
         f"(budget: {budget_bytes:,} bytes)."
     )
 
-    matching = [e for e in entries if target in e.targets]
+    # Context files written before `capsule` existed opt in through their `bundle` target.
+    accepted: set[str] = {"capsule", "bundle"} if target == "capsule" else {target}
+    matching = [e for e in entries if accepted & e.targets]
     # Deterministic ordering: priority ASC, updated_at DESC, relpath ASC
     matching.sort(key=lambda e: e.relpath)
     matching.sort(key=lambda e: e.updated_at, reverse=True)
@@ -177,6 +191,14 @@ def _compile_target(
     # so "\n\n---\n\n".join(sections).rstrip() + "\n" equals header_bytes + 1 + sum(sep + body).
     current_bytes = len(header.rstrip().encode("utf-8")) + 1
 
+    # Reserve the live-source table up front, capped at half the budget so context still fits.
+    appendix = fit_live_sources_markdown(
+        live_health,
+        min(budget_bytes // 2, budget_bytes - current_bytes - separator_overhead),
+    )
+    if appendix:
+        current_bytes += separator_overhead + len(appendix.encode("utf-8"))
+
     for idx, candidate in enumerate(matching):
         has_more = bool(omitted) or (idx + 1 < len(matching))
         margin = (reserved_overflow + separator_overhead) if has_more else 0
@@ -193,10 +215,10 @@ def _compile_target(
         avail_for_overflow = budget_bytes - base_bytes - separator_overhead
         overflow_text = _render_overflow_rows(omitted, avail_for_overflow)
 
-    final_text = _assemble_sections(header, included, overflow_text)
-    # Final hard budget guard
+    final_text = _assemble_sections(header, included, overflow_text, appendix)
+    # Final hard budget guard (one byte is kept for the trailing newline)
     if len(final_text.encode("utf-8")) > budget_bytes:
-        final_bytes = final_text.encode("utf-8")[:budget_bytes]
+        final_bytes = final_text.encode("utf-8")[: budget_bytes - 1]
         final_text = final_bytes.decode("utf-8", errors="ignore").rstrip() + "\n"
 
     out_path = exports_dir / filename
@@ -218,8 +240,15 @@ def run_export(
     vault_dir: Path,
     *,
     fmt: ExportFormat = "all",
+    budget_bytes_override: int | None = None,
 ) -> list[ExportResult]:
-    """Deterministically compile `20_context/` into budgeted `30_exports/` files."""
+    """Deterministically compile `20_context/` into budgeted `30_exports/` files.
+
+    `fmt="all"` covers claude, agents, and bundle; `capsule` must be requested explicitly.
+    `budget_bytes_override` replaces the configured budget of every selected target.
+    """
+    if budget_bytes_override is not None and budget_bytes_override < 1:
+        raise ValueError("budget_bytes_override must be at least 1.")
     paths = resolve_vault_paths(vault_dir)
     if not paths.config_path.is_file():
         raise FileNotFoundError(
@@ -230,9 +259,19 @@ def run_export(
         "claude": cfg.pipeline.export_claude_budget_bytes,
         "agents": cfg.pipeline.export_agents_budget_bytes,
         "bundle": cfg.pipeline.export_bundle_budget_bytes,
+        "capsule": cfg.pipeline.export_capsule_budget_bytes,
     }
+    if budget_bytes_override is not None:
+        budgets = dict.fromkeys(budgets, budget_bytes_override)
     targets: tuple[ExportTarget, ...] = (
         ("claude", "agents", "bundle") if fmt == "all" else (fmt,)
     )
     entries = _load_context_entries(paths.context_dir)
-    return [_compile_target(t, entries, budgets[t], paths.exports_dir) for t in targets]
+    live_health = (
+        [inspect_live_source_health(source) for source in cfg.live_sources]
+        if fmt == "capsule"
+        else []
+    )
+    return [
+        _compile_target(t, entries, budgets[t], paths.exports_dir, live_health) for t in targets
+    ]

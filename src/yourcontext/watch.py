@@ -9,9 +9,11 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from yourcontext.adapters import SourceAdapter, get_default_adapters
-from yourcontext.config import DEFAULT_NOISE_DIRS, RawMode
+from yourcontext.config import DEFAULT_NOISE_DIRS, LiveSourceConfig, RawMode
+from yourcontext.export import run_export
 from yourcontext.index import SearchIndex
 from yourcontext.ingest import run_ingest
+from yourcontext.live_sources import collect_live_files, live_source_root
 from yourcontext.tier import run_tier
 from yourcontext.triage import run_triage
 
@@ -81,8 +83,21 @@ class VaultWatcher:
         *,
         adapters: Sequence[SourceAdapter] | None = None,
         noise_dirs: Sequence[str] | None = None,
+        live_sources: Sequence[LiveSourceConfig] | None = None,
+        refresh_exports: bool = False,
     ) -> None:
+        """Watch `watch_paths` for ingestion and `live_sources` for in-place reindexing.
+
+        `live_sources` only selects what triggers a sync; `SearchIndex.sync()` itself indexes
+        the live sources declared in the vault's `config.toml`.
+        """
         self.vault_dir = vault_dir.resolve()
+        self._live_sources: tuple[LiveSourceConfig, ...] = tuple(live_sources or ())
+        self._refresh_exports = refresh_exports
+        # Never ingest from a read-only live source, even if a watch path overlaps it.
+        self._read_only_roots: tuple[Path, ...] = tuple(
+            live_source_root(source) for source in self._live_sources if source.read_only
+        )
         self.raw_mode: RawMode = raw_mode
         self._adapters: tuple[SourceAdapter, ...] = (
             tuple(adapters) if adapters is not None else get_default_adapters()
@@ -108,8 +123,18 @@ class VaultWatcher:
         self.watch_paths: tuple[Path, ...] = tuple(safe_paths)
 
         self._snapshot: dict[str, tuple[int, int]] = {}
+        self._live_snapshot: dict[str, tuple[int, int]] = {}
         self._cycle: int = 0
         self._last_index_units: int = 0
+
+    def _is_ingest_blocked(self, path: Path) -> bool:
+        return any(
+            _is_same_or_under(path, root) for root in (self.vault_dir, *self._read_only_roots)
+        )
+
+    def _scan_live_snapshot(self) -> dict[str, tuple[int, int]]:
+        live_files = collect_live_files(self._live_sources, self.vault_dir)
+        return {key: (mtime_ns, size) for key, (_, mtime_ns, size) in live_files.items()}
 
     def _scan_snapshot(self) -> dict[str, tuple[int, int]]:
         """Build a lightweight `{path_str: (mtime_ns, size_bytes)}` snapshot."""
@@ -118,11 +143,9 @@ class VaultWatcher:
             try:
                 if not root.exists():
                     continue
-                if root.is_symlink() or root.is_junction():
+                if root.is_symlink() or root.is_junction() or self._is_ingest_blocked(root):
                     continue
                 if root.is_file():
-                    if _is_same_or_under(root, self.vault_dir):
-                        continue
                     st = root.stat()
                     snapshot[str(root)] = (st.st_mtime_ns, st.st_size)
                     continue
@@ -138,7 +161,7 @@ class VaultWatcher:
                     try:
                         if dpath.is_symlink() or dpath.is_junction():
                             continue
-                        if _is_same_or_under(dpath.resolve(), self.vault_dir):
+                        if self._is_ingest_blocked(dpath.resolve()):
                             continue
                     except OSError:
                         continue
@@ -166,7 +189,10 @@ class VaultWatcher:
             path_str for path_str, sig in current.items() if self._snapshot.get(path_str) != sig
         ]
         removed = [path_str for path_str in self._snapshot if path_str not in current]
-        changed_files = len(added_or_modified) + len(removed)
+        live_current = self._scan_live_snapshot()
+        # Symmetric difference of (path, signature) pairs covers adds, edits, and deletions.
+        live_changed = {key for key, _ in live_current.items() ^ self._live_snapshot.items()}
+        changed_files = len(added_or_modified) + len(removed) + len(live_changed)
 
         if changed_files == 0:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -193,8 +219,11 @@ class VaultWatcher:
 
         with SearchIndex(self.vault_dir) as idx:
             sync_stats = idx.sync()
+        if live_changed and self._refresh_exports:
+            run_export(self.vault_dir, fmt="capsule")
 
         self._snapshot = current
+        self._live_snapshot = live_current
         self._last_index_units = sync_stats.units_indexed
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return WatchCycleStats(

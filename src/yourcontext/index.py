@@ -15,6 +15,7 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Literal, cast
@@ -31,6 +32,7 @@ from yourcontext.embeddings import (
     recency_boost,
     unpack_vector,
 )
+from yourcontext.live_sources import LIVE_PREFIX, collect_live_files, load_live_sources
 from yourcontext.llm import LlmClientError
 from yourcontext.models import Claim, SignalTier
 from yourcontext.query.scanner import (
@@ -775,10 +777,25 @@ class SearchIndex:
     ) -> None:
         self.close()
 
+    def _collect_files(self) -> tuple[_FileSnapshot, dict[str, Path]]:
+        """Snapshot vault files plus live sources, with the absolute path of each live file."""
+        discovered = _collect_vault_files(self.paths)
+        live_paths: dict[str, Path] = {}
+        sources = load_live_sources(self.paths.config_path)
+        if sources:
+            live_files = collect_live_files(sources, self.paths.root)
+            for relpath, (path, mtime_ns, size_bytes) in live_files.items():
+                discovered[relpath] = (mtime_ns, size_bytes, "archive")
+                live_paths[relpath] = path
+        return discovered, live_paths
+
     def sync(
         self, vault_dir: Path | None = None, *, policy_hash: str | None = None
     ) -> IndexSyncStats:
-        """Incrementally sync `10_archive/`, `20_context/`, `30_exports/`, and `claims.jsonl`."""
+        """Incrementally sync vault layers, `claims.jsonl`, and configured live sources.
+
+        Live sources are read in place and stored in the archive layer as `live:<ns>:<relpath>`.
+        """
         t0 = time.perf_counter()
         if vault_dir is not None:
             resolved = vault_dir.resolve()
@@ -788,7 +805,7 @@ class SearchIndex:
                 self.paths = resolve_existing_vault_paths(self.vault_dir)
                 self.db_path = self.paths.meta_dir / "search.sqlite"
 
-        discovered = _collect_vault_files(self.paths)
+        discovered, live_paths = self._collect_files()
         # Hash before loading so a concurrent edit is caught by the next sync, never missed.
         if policy_hash is None:
             policy_hash = _policy_fingerprint(self.paths.meta_dir / _SAFE_PULL_POLICY_FILENAME)
@@ -862,7 +879,7 @@ class SearchIndex:
         conn.execute("BEGIN IMMEDIATE")
         try:
             # Re-scan filesystem under the writer lock so concurrent syncs never drop new files.
-            discovered = _collect_vault_files(self.paths)
+            discovered, live_paths = self._collect_files()
             policy_hash = _policy_fingerprint(self.paths.meta_dir / _SAFE_PULL_POLICY_FILENAME)
             # Recheck under the writer lock in case another process synced first.
             existing = _indexed_files(conn)
@@ -911,7 +928,11 @@ class SearchIndex:
                     chunk = changed_paths[chunk_start : chunk_start + _PREFETCH_CHUNK_SIZE]
                     prefetched_texts: dict[str, str] = {}
                     if pool is not None:
-                        md_chunk = [rel for rel in chunk if discovered[rel][2] != "claims"]
+                        md_chunk = [
+                            rel
+                            for rel in chunk
+                            if discovered[rel][2] != "claims" and rel not in live_paths
+                        ]
                         if md_chunk:
                             md_paths = [self.paths.root / rel for rel in md_chunk]
                             for rel, text in zip(
@@ -922,7 +943,23 @@ class SearchIndex:
                     for relpath in chunk:
                         mtime_ns, size_bytes, layer = discovered[relpath]
                         prev = existing.get(relpath)
-                        file_path = self.paths.root / relpath
+                        raw_text = prefetched_texts.pop(relpath, None)
+                        live_path = live_paths.get(relpath)
+                        if live_path is None:
+                            file_path = self.paths.root / relpath
+                        else:
+                            file_path = live_path
+                            try:
+                                raw_text = _read_utf8_text(live_path)
+                            except OSError:
+                                # Another app may lock or delete a live file mid-sync: drop it now
+                                # and retry on the next sync instead of failing the whole vault.
+                                for table in ("indexed_units", "indexed_files"):
+                                    conn.execute(
+                                        f"DELETE FROM {table} WHERE relpath = ?", (relpath,)
+                                    )
+                                files_removed += 1 if prev is not None else 0
+                                continue
                         if prev is not None:
                             files_updated += 1
                         else:
@@ -955,7 +992,7 @@ class SearchIndex:
                                 policy=policy,
                                 vault_salt=vault_salt,
                                 next_unit_rowid=next_unit_rowid,
-                                raw_text=prefetched_texts.pop(relpath, None),
+                                raw_text=raw_text,
                             )
             finally:
                 if pool is not None:
@@ -1056,6 +1093,14 @@ class SearchIndex:
             source_subdir = ""
             source_type = "export"
             logical_id = None
+        elif relpath.startswith(LIVE_PREFIX):
+            # Frontmatter ids are not unique across external vaults; derive the id from relpath.
+            meta = {key: value for key, value in meta.items() if key != "id"}
+            fallback_prefix = "live"
+            signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
+            source_subdir = "live"
+            source_type = "live"
+            logical_id = None
         else:
             fallback_prefix = "doc"
             signal_tier = _coerce_signal_tier(meta.get("signal_tier"), default="B")
@@ -1069,6 +1114,9 @@ class SearchIndex:
 
         created_at = _coerce_ts_str(meta.get("created_at"))
         updated_at = _coerce_ts_str(meta.get("updated_at"))
+        if not updated_at and relpath.startswith(LIVE_PREFIX):
+            modified = datetime.fromtimestamp(mtime_ns / 1e9, tz=UTC)
+            updated_at = modified.strftime("%Y-%m-%dT%H:%M:%SZ")
         doc_id, title = _resolve_doc_identity(
             meta,
             body,
@@ -1212,11 +1260,16 @@ class SearchIndex:
 
         if not placed:
             return
+        # Policy globs match whole path segments, so expose `live/<ns>/<relpath>` to them;
+        # otherwise `**/Health/**` would miss a top-level `live:<ns>:Health/` folder.
+        policy_relpath = (
+            relpath.replace(":", "/", 2) if relpath.startswith(LIVE_PREFIX) else relpath
+        )
         classifications = classify_document_atoms(
             [atom for _, _, atom in placed],
             doc_text=body,
             doc_title=title,
-            relpath=relpath,
+            relpath=policy_relpath,
             layer=layer,
             policy=policy,
         )

@@ -646,7 +646,7 @@ def _merge_split_ownership_file(
             valid_targets: list[ExportTarget] = [
                 cast(ExportTarget, t)
                 for t in raw_targets
-                if isinstance(t, str) and t in {"claude", "agents", "bundle"}
+                if isinstance(t, str) and t in {"claude", "agents", "bundle", "capsule"}
             ]
         else:
             valid_targets = ["claude", "agents", "bundle"]
