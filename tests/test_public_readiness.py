@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -11,20 +13,6 @@ import typer.core
 import typer.main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-FORBIDDEN_PERSONAL_MARKERS: tuple[str, ...] = (
-    "barclay",
-    "nexus",
-    "majorprojects",
-    "llm-suite",
-    "ytpipe",
-    "35.6 gb",
-    "35.83 gb",
-    "privatevault",
-    "c:\\users",
-    "e:\\",
-    "rtx 3080",
-)
 
 
 def test_public_files_exist_and_pyproject_metadata_is_complete() -> None:
@@ -53,7 +41,13 @@ def test_public_files_exist_and_pyproject_metadata_is_complete() -> None:
     assert project.get("urls")
 
 
-def test_public_docs_contain_zero_personal_references() -> None:
+def test_tracked_public_snapshot() -> None:
+    subprocess.run(
+        [sys.executable, "scripts/check_public_snapshot.py"], cwd=REPO_ROOT, check=True
+    )
+
+
+def test_public_docs_use_current_name() -> None:
     public_files = [
         REPO_ROOT / "README.md",
         REPO_ROOT / "LICENSE",
@@ -66,30 +60,12 @@ def test_public_docs_contain_zero_personal_references() -> None:
     ]
     for path in public_files:
         content_lower = path.read_text(encoding="utf-8").lower()
-        for marker in FORBIDDEN_PERSONAL_MARKERS:
-            assert marker not in content_lower, (
-                f"Personal marker {marker!r} leaked into {path.name}"
-            )
         assert "ctxvault" not in content_lower, (
             f"Stale working name 'ctxvault' found in {path.name}"
         )
         assert "ctx-vault" not in content_lower, (
             f"Stale working name 'ctx-vault' found in {path.name}"
         )
-
-
-def test_design_specs_and_plans_contain_zero_internal_leaks() -> None:
-    superpowers_dir = REPO_ROOT / "docs" / "superpowers"
-    if not superpowers_dir.exists():
-        return
-    paths = sorted(superpowers_dir.rglob("*.md"))
-    assert paths
-    for path in paths:
-        content_lower = path.read_text(encoding="utf-8").lower()
-        for marker in (*FORBIDDEN_PERSONAL_MARKERS, "e:/"):
-            assert marker not in content_lower, (
-                f"Internal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
-            )
 
 
 def test_readme_covers_demo_guided_run_chatgpt_cross_platform_and_models() -> None:
@@ -110,13 +86,6 @@ def test_readme_covers_demo_guided_run_chatgpt_cross_platform_and_models() -> No
 # ---------------------------------------------------------------------------
 # `yourcontext query` surface: docs, source, fixtures, and share-safe outputs
 # ---------------------------------------------------------------------------
-
-# Identity markers that must never appear anywhere in source or tests. Generic drive
-# prefixes (`c:\users`, `e:\`) are excluded here only because the query redaction tests
-# legitimately use synthetic Windows paths as canaries; docs and src still forbid them.
-IDENTITY_MARKERS: tuple[str, ...] = tuple(
-    m for m in FORBIDDEN_PERSONAL_MARKERS if m not in ("c:\\users", "e:\\")
-)
 
 _QUERY_ANCHOR = "zephyrquill"
 _QUERY_TITLE_CANARY = "QUERY_TITLE_CANARY_DO_NOT_SHARE"
@@ -186,31 +155,6 @@ def test_cli_help_text_does_not_advertise_stale_ctxvault_name() -> None:
                 assert "ctxvault" not in (param.help or "").lower(), (
                     f"`{name} {param.opts[0]}` help advertises ctxvault"
                 )
-
-
-def test_query_source_and_tests_contain_zero_personal_references() -> None:
-    src_files = sorted(
-        p
-        for p in (REPO_ROOT / "src").rglob("*")
-        if p.is_file() and p.suffix in {".py", ".html", ".md", ".toml", ".yaml"}
-    )
-    assert any(p.parent.name == "query" for p in src_files)
-    for path in src_files:
-        content_lower = path.read_text(encoding="utf-8").lower()
-        for marker in FORBIDDEN_PERSONAL_MARKERS:
-            assert marker not in content_lower, (
-                f"Personal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
-            )
-
-    this_file = Path(__file__).resolve()
-    test_files = sorted(p for p in (REPO_ROOT / "tests").rglob("*.py") if p != this_file)
-    assert any(p.name.startswith("test_query_") for p in test_files)
-    for path in test_files:
-        content_lower = path.read_text(encoding="utf-8").lower()
-        for marker in IDENTITY_MARKERS:
-            assert marker not in content_lower, (
-                f"Personal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
-            )
 
 
 def _seed_synthetic_query_vault(vault: Path) -> None:
@@ -346,20 +290,3 @@ def test_query_share_safe_outputs_leak_no_vault_structure_or_pii(tmp_path: Path)
 
     # Read-only: the query never mutates archived sources.
     assert _tree_bytes(vault / "10_archive") == archive_before
-
-
-def test_scripts_and_top_level_docs_contain_zero_personal_references() -> None:
-    extra_markers = (*FORBIDDEN_PERSONAL_MARKERS, "c:/users", "e:/")
-    targets = [
-        *(REPO_ROOT / "scripts").rglob("*.py"),
-        *(REPO_ROOT / "docs").glob("*.md"),
-    ]
-    assert targets
-    for path in sorted(targets):
-        if not path.is_file():
-            continue
-        content_lower = path.read_text(encoding="utf-8").lower()
-        for marker in extra_markers:
-            assert marker not in content_lower, (
-                f"Personal marker {marker!r} leaked into {path.relative_to(REPO_ROOT)}"
-            )

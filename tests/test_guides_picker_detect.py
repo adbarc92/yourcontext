@@ -38,11 +38,12 @@ def test_provider_guides_cover_all_major_providers_and_doc_exists() -> None:
 
 
 def test_cloud_sync_path_warning_detector() -> None:
-    assert check_cloud_sync_path(Path("/Users/alex/OneDrive/MyVault")) is not None
-    assert check_cloud_sync_path(Path("C:/Users/alex/Dropbox/Vault")) is not None
-    assert check_cloud_sync_path(Path("/Users/alex/Library/Mobile Documents/iCloud")) is not None
-    assert check_cloud_sync_path(Path("/Users/alex/Google Drive/Vault")) is not None
-    assert check_cloud_sync_path(Path("/Users/alex/my-local-vault")) is None
+    home = Path("/Users/demo-user")
+    assert check_cloud_sync_path(home / "OneDrive/MyVault") is not None
+    assert check_cloud_sync_path(Path("C:/Users/demo-user/Dropbox/Vault")) is not None
+    assert check_cloud_sync_path(home / "Library/Mobile Documents/iCloud") is not None
+    assert check_cloud_sync_path(home / "Google Drive/Vault") is not None
+    assert check_cloud_sync_path(home / "my-local-vault") is None
 
 
 def test_pick_folder_uses_tkinter_when_available_and_handles_headless_fallback(

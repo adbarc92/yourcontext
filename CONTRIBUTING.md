@@ -49,10 +49,11 @@ uv run python -m mypy src tests
   will fix import order and most style issues.
 - **mypy:** `strict = true`. New code needs full type annotations.
 
-`tests/test_public_readiness.py` also checks that the public docs (`README.md`, `LICENSE`,
-`SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `pyproject.toml`) contain no
-personal paths or identifying details. Keep examples generic (`~/yourcontext-vault`,
-`$HOME\yourcontext-vault`, `~/exports`).
+Run `uv run python scripts/check_public_snapshot.py` from the repository root to check
+the working copies of all tracked files, including tests. The readiness suite runs
+the same check. For local checks, set `YOURCONTEXT_PRIVATE_PATTERNS` to one
+case-insensitive regular expression per line. Keep those patterns out of Git.
+Use generic paths like `/home/demo-user` in examples.
 
 ## Project layout
 

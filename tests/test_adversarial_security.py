@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import re
 import zipfile
 from pathlib import Path
 from urllib.parse import urlencode
@@ -348,7 +349,23 @@ def test_demo_cli_produces_indexed_safepull_vault_offline(tmp_path: Path) -> Non
     assert res.exit_code == 0, res.output
     vault_dir = demo_dir / "vault"
     assert (vault_dir / ".yourcontext" / "search.sqlite").is_file()
-    assert "SafePull" in res.output or "Indexed" in res.output
+    assert re.search(r"SafePull work hits \(sample\)\s+│\s+[1-9]\d*", res.output)
+
+    # A mixed query must actually match both locked compartments before filtering.
+    query = "FastAPI prescription mortgage"
+    with SearchIndex(vault_dir) as index, SafePullEngine(vault_dir, read_only_audit=True) as engine:
+        candidates = index.search_atoms(query)
+        domains = {atom.domain_compartment for atom in candidates}
+        assert {"work", "health", "finance"} <= domains
+
+        result = engine.search_work(query)
+        work = {atom.handle for atom in candidates if atom.domain_compartment == "work"}
+        assert result.handles and set(result.handles) <= work
+        assert "FastAPI" in result.text
+        for domain in ("health", "finance"):
+            assert result.withheld[f"locked_{domain}"] > 0
+        for term in ("prescription", "blood pressure", "mortgage", "tax return"):
+            assert term not in result.text.lower()
 
 
 def test_atomizer_strips_utf8_bom_without_frontmatter() -> None:

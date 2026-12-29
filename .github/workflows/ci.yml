@@ -10,6 +10,8 @@ jobs:
   verify:
     name: "Test, Lint & Typecheck (${{ matrix.os }}, Python ${{ matrix.python-version }})"
     runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
@@ -32,10 +34,16 @@ jobs:
         run: uv sync --frozen
 
       - name: Lint (ruff)
-        run: uv run python -m ruff check .
+        run: uv run --frozen python -m ruff check .
 
       - name: Typecheck (mypy --strict)
-        run: uv run python -m mypy src tests
+        run: uv run --frozen python -m mypy src tests
 
       - name: Unit & E2E tests (synthetic fixtures only)
-        run: uv run python -m pytest -v
+        run: uv run --frozen python -m pytest -v --junitxml=pytest.xml
+
+      - name: Fail on skipped tests
+        run: >-
+          uv run --frozen python -c "import sys, xml.etree.ElementTree as ET;
+          skipped = ET.parse('pytest.xml').findall('.//testcase/skipped');
+          sys.exit(f'{len(skipped)} skipped tests' if skipped else 0)"

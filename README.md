@@ -25,13 +25,15 @@ assistant can read.
 You need Python 3.12+ and [uv](https://docs.astral.sh/uv/getting-started/installation/).
 None of these steps need a local LLM.
 
-**Try the 30-second offline synthetic demo first** (builds a complete sample vault with
-`CLAUDE.md`, `AGENTS.md`, FTS5 index, and SafePull work-vs-sensitive isolation without
-touching your files):
+The first `uvx` install needs internet access to download yourcontext and its dependencies.
+The demo itself runs entirely offline. It builds a sample vault from synthetic data
+and shows which notes SafePull keeps out of work searches.
 
 ```bash
 uvx --from git+https://github.com/adbarc92/yourcontext yourcontext demo
 ```
+
+You can check your setup with the [OwnGround readiness grader](https://ownground.ai/readiness-grader).
 
 **Then run on your own exports — macOS / Linux (`bash` / `zsh`):**
 
@@ -145,7 +147,8 @@ Your privacy, the whole way through:
 ## ⚡ Try it in 30 seconds (no LLM needed)
 
 `yourcontext demo` runs the full pipeline on built-in **synthetic** sample data and shows the
-resulting vault and exports. It doesn't need a model server and never touches your files.
+resulting vault and exports. The first `uvx` install needs internet access. The demo runs
+offline without a model server or your own exports.
 
 **macOS / Linux (`bash` / `zsh`):**
 
